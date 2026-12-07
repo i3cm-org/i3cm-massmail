@@ -16,7 +16,7 @@ With the hand-over to `mail` ([0005](0005-a-thin-layer-over-mail.md)) the module
 
 ## Alternatives considered
 
-- **Store the built parts of every row before the approval and hand over the stored ones:** one stored content per row in every building call, which is what makes the building calls of the first version too slow for the kernel's time per order.
+- **Store the built parts of every row before the approval and hand over the stored ones:** one stored content per row in every building call, which is what makes the building calls of the current implementation too slow for the kernel's time per order.
 - **Lock the letterhead and the assets after the approval:** a letterhead is shared by mailings, and frozen parts would make a mailing impossible to delete ([0011](0011-the-module-freezes-nothing.md)).
 
 ## Consequences

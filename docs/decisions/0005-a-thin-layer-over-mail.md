@@ -5,7 +5,7 @@
 
 ## Context
 
-The first version of the module queued its own deliveries for a sending drone and kept the built messages itself. The `mail` module already stores, sends and files mails with rooms and rights per mailbox. Two sending paths mean two places for retries, cancelling and the record of what went out.
+The current implementation (on `main`) queued its own deliveries for a sending drone and kept the built messages itself. The `mail` module already stores, sends and files mails with rooms and rights per mailbox. Two sending paths mean two places for retries, cancelling and the record of what went out.
 
 ## Decision
 

@@ -82,7 +82,7 @@ i3cm-ses-events --dry-run FILE
 
 | Option | Meaning |
 |---|---|
-| `--server` | Base URL of the kernel. It must be `https`; `http` is accepted only for `localhost`, `127.0.0.1` and `::1` |
+| `--server` | Base URL of the kernel. It must be `https`; `http` is accepted only for `localhost` and `127.0.0.1` |
 | `--token-file` | The file with the drone's token; its account needs the profile `massmail:eventSink`. On Unix the reader refuses a file that group or others can read: `chmod 600` it. An empty or unreadable file is refused as well |
 | `--queue-url` | The SQS queue; `--region` if it cannot be read from the URL |
 | `--wait` | Long-poll time per receive, 0 to 20 seconds (default 20) |

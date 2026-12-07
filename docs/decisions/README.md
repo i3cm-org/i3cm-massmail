@@ -3,9 +3,9 @@
 Decisions that shape the module, in the format of MADR (Markdown Architectural Decision Records).
 Each record states its context, the decision, the alternatives considered and the consequences. A
 record is not rewritten in substance: a later decision supersedes it and the old record points to
-its successor. "Implementation planned" marks a decision taken for the next milestone that is not
-yet on `main`. "Proposed" marks a decision that is specified, or only decided in direction, and
-not built; its record says which.
+its successor. "Implementation planned" marks a confirmed decision that is not yet built on `main`. "Proposed"
+marks a decision that is not yet confirmed: specified, or only decided in direction; its record
+says which.
 
 New records start from [the template](0000-template.md).
 

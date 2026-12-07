@@ -5,7 +5,7 @@
 
 ## Context
 
-The first version of the module converts SVG images to PNG when it builds a mail. The `mail` module, which writes the message from the next milestone on, builds without SVG support and refuses an SVG in a letterhead and as an image part of a mail.
+The current implementation (on `main`) converts SVG images to PNG when it builds a mail. The `mail` module, which writes the message from the next milestone on, builds without SVG support and refuses an SVG in a letterhead and as an image part of a mail.
 
 ## Decision
 

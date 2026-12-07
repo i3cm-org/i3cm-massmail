@@ -5,7 +5,7 @@
 
 ## Context
 
-When the module becomes a layer over `mail` ([0005](0005-a-thin-layer-over-mail.md)), someone has to call `mail:sendRendered` for every package of an approved mailing. `mail` checks at each call that the mailing is approved, that the caller is the mailing's `dispatcher` and that the caller may create mails in the room of the mailbox. The first version of this module had a profile `dispatcher` for a separate sending account, with a write right under a condition.
+When the module becomes a layer over `mail` ([0005](0005-a-thin-layer-over-mail.md)), someone has to call `mail:sendRendered` for every package of an approved mailing. `mail` checks at each call that the mailing is approved, that the caller is the mailing's `dispatcher` and that the caller may create mails in the room of the mailbox. The current implementation (on `main`) has a profile `dispatcher` for a separate sending account, with a write right under a condition.
 
 ## Decision
 
@@ -22,4 +22,4 @@ When the module becomes a layer over `mail` ([0005](0005-a-thin-layer-over-mail.
 
 ## Consequences
 
-One person stands for a mailing from the approval to the last package, and the kernel's history shows it. That person needs rights in `mail` besides `massmail:approver`. If the person loses them or the account is deactivated, the generator rests and nobody else may continue; whether a second approver may take over with a new approval is open. The generator runs once a minute, so a large mailing takes its time (with the default package of 20 rows, 2000 rows in 100 minutes); a loop by hand is faster.
+One person stands for a mailing from the approval to the last package, and the kernel's history shows it. That person needs rights in `mail` besides `massmail:approver`. If the person loses them or the account is deactivated, the generator rests; the module offers no way for another person to continue it (the kernel lets a tenant admin resume a resting generator, which runs again in the approver's identity); whether a second approver may take over with a new approval is open. The generator runs once a minute, so a large mailing takes its time (with the default package of 20 rows, 2000 rows in 100 minutes); a loop by hand is faster.

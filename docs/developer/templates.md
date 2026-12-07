@@ -8,7 +8,7 @@ milestone changes.
 
 `subject`, `body`, the own text part `text`, `preheader` and both parts of the letterhead are
 [MiniJinja](https://docs.rs/minijinja) templates. The names are the column names of the recipient
-list.
+list. A name must be a valid MiniJinja identifier (letters, digits and `_`, not starting with a digit); a column such as `E-Mail` or one with a space cannot be used as a placeholder, so rename it in the list.
 
 | Write | Meaning |
 |---|---|

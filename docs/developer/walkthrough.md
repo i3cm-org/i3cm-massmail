@@ -98,7 +98,11 @@ loaded line is taken; `"row": {"to": "x@example.org", …}` previews values of y
 ## 5. `renderBatch` and `progress`
 
 ```sh
-until [ "$(op renderBatch "{\"id\": \"$MAILING\"}" | tee /dev/stderr | jq -r .left)" = 0 ]; do :; done
+while :; do
+  r=$(op renderBatch "{\"id\": \"$MAILING\"}"); echo "$r" >&2
+  [ "$(echo "$r" | jq -r .left)" = 0 ] && break
+  echo "$r" | jq -e .error_id >/dev/null && break   # stop on an error
+done
 op progress "{\"id\": \"$MAILING\"}"
 ```
 
@@ -198,7 +202,7 @@ The same `eventKey` again answers `{"event": …, "delivery": …, "duplicate": 
 
 ## Next milestone
 
-**Planned (next milestone):** steps 1 to 5 stay, with `loadRecipients` repeated until `left` is 0.
+**Planned (next milestone):** the flow of steps 1 to 5 stays, with these changes: `loadRecipients` is repeated until `left` is 0; `createMailing` no longer takes `onBehalfOf`; `preview` returns no `.eml` and no `rcpt`; restarting the render is a call of its own; `progress` counts the new states.
 `approve` then starts the hand-over to the `mail` module in the approver's identity, and the calls
 of the sending drone and `recordEvent` are gone
 ([operations](operations.md#planned-interface-next-milestone)).
