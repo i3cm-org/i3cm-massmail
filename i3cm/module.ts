@@ -73,16 +73,17 @@ export const filters: Record<string, FilterDef> = {
  * - `preview {id, line? | row?}`: the mail of one row as it would be handed to `mail`
  *   (`subject`, `html`, `text`, `images`, `to`, `cc`, `bcc`, `attachments`, `size`, `warnings`);
  *   stores nothing;
- * - `renderBatch {id, limit?}`: checks up to `limit` (25, also the most) pending rows and
- *   records the result at each, no message (system); call until `left` is 0; after a change of
- *   the mailing a call first only sets checked rows back to `pending` (`restarted`);
- * - `progress {id}`: rows by status;
+ * - `renderBatch {id, limit?}`: checks the next rows after `checkedSeq`, up to `limit` (25, also
+ *   the most), and records the result at each, no message (system); call until `left` is 0;
+ *   after a change of the mailing a call first only sets up to 50 checked rows back to `pending`
+ *   (`restarted`, `left` the rows still to check);
+ * - `progress {id}`: rows by status, `loaded` and `checked`;
  * - `approve {id, count}`: only when all rows are checked, none failed, nothing changed and
  *   `count` is their number; creates the approval (caller) and sets the mailing to `approved`
  *   (system); queues nothing;
  * - `cancel {id}`: sets the mailing to `cancelled` (system); rows are not written;
  * - `checkMailing` (hook only): for everyone but the carrier, a new mailing is a `draft` created
- *   by the caller; `status`, `createdBy`, `renderedHash`, `approvedBy`, `approvedAt`,
+ *   by the caller; `status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`, `approvedAt`,
  *   `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`, `listOptions`,
  *   `handedSeq`, `handedAt` and `generator` are written by the module only; `fourEyes` cannot be
  *   switched off; an approved or cancelled mailing, its mailbox and its letterhead cannot change

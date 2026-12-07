@@ -1586,6 +1586,11 @@ fn the_declaration_fits_kernel_0_12() {
     ] {
         assert!(delivery.contains(a), "Delivery lacks {a}");
     }
+    let mailing = &types
+        [types.find("export class Mailing").unwrap()..types.find("export class Delivery").unwrap()];
+    for a in ["loaded?: Int", "listOptions?: string", "checkedSeq?: Int"] {
+        assert!(mailing.contains(a), "Mailing lacks {a}");
+    }
     assert!(!delivery.contains("@hasContent"));
     assert!(module.contains("handFailed"));
     // from step 3: the hook checkRow on create, update and delete of a row, run as a hook only

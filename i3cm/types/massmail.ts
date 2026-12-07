@@ -44,12 +44,15 @@ export class Asset {
  * the fixed lists `to`, `cc`, `bcc`. `skipColumn`: a row with `nein`, `no`, `false` or `0` there
  * is left out. `attachmentColumn`: the name of an asset (role `file`) to attach. With
  * `redirectTo` every mail goes to that one address instead, its subject marked `[TEST to …]`.
- * `sesConfigurationSet` adds the SES headers: the configuration set, and the tags
- * `massmail-mailing` and `massmail-delivery`, which name the mailing and the row of a mail.
+ * `sesConfigurationSet` adds the header `X-SES-MESSAGE-TAGS` to every mail, with the tags
+ * `massmail-mailing` and `massmail-delivery`, which name the mailing and the row of a mail; the
+ * header `X-SES-CONFIGURATION-SET` with its value is to go with each package handed to `mail`
+ * once the hand-over is built.
  * `maxMailSizeKb` (1 to 2048, default 2048) limits one mail as the module `mail` counts it.
  *
  * `status`: `draft` (template and list may still change; mails are checked), `rendering` (a
- * `renderBatch` left rows pending), `approved` (`approvedBy`, `approvedAt`) or `cancelled`.
+ * `renderBatch` left rows to check), `approved` (`approvedBy`, `approvedAt`) or `cancelled`.
+ * `checkedSeq`: every row up to this `seq` is checked, every row after it is `pending`.
  * `renderedHash` is the fingerprint of everything the checked mails came from; a change of
  * template, letterhead, assets, list, mailbox or its sender address makes `approve` refuse and the
  * next `renderBatch` start over. With `fourEyes` the author may not approve; once on, it stays on.
@@ -60,9 +63,9 @@ export class Asset {
  * mailing over to the module `mail`, and not set yet: `dispatcher` (the account that hands it
  * over), `sender` (the sender address at the approval), `handedSeq` and `handedAt` (how far the
  * rows are handed over), `generator` (the time order that hands them over). The state attributes
- * (`status`, `createdBy`, `renderedHash`, `approvedBy`, `approvedAt`, `dispatcher`, `columns`,
- * `rows`, `skipped`, `listSha256`, `sender`, `loaded`, `listOptions`, `handedSeq`, `handedAt`,
- * `generator`) are written by the module only; an approved or cancelled mailing does not change.
+ * (`status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`, `approvedAt`, `dispatcher`,
+ * `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`, `listOptions`, `handedSeq`,
+ * `handedAt`, `generator`) are written by the module only; an approved or cancelled mailing does not change.
  */
 @ns("massmail")
 @hasContent()
@@ -98,6 +101,7 @@ export class Mailing {
   skipped?: Int;
   listSha256?: string;
   renderedHash?: string;
+  checkedSeq?: Int;
   approvedBy?: string;
   approvedAt?: DateTime;
   dispatcher?: string;
