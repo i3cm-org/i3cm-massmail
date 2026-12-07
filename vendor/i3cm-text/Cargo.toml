@@ -1,5 +1,6 @@
 # Temporary copy of crates/i3cm-text from i3cm-org/i3cm-base 0.11.3 with an early version of the
-# feature `mail`; the module moves to the kernel's feature `compose` and this copy goes away.
+# feature `mail`; the module moves to the kernel's feature `merge` (the mail merge, built on
+# `compose`) and this copy goes away.
 [package]
 name = "i3cm-text"
 version = "0.11.3"

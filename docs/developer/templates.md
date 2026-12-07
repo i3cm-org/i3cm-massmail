@@ -1,0 +1,106 @@
+# Templates and lists
+
+How the subject, the body and the letterhead of a mailing are written, and what the recipient list
+must look like. This describes what is on `main`; the notes at the end name what the next
+milestone changes.
+
+## Placeholders
+
+`subject`, `body`, the own text part `text`, `preheader` and both parts of the letterhead are
+[MiniJinja](https://docs.rs/minijinja) templates. The names are the column names of the recipient
+list.
+
+| Write | Meaning |
+|---|---|
+| `{{ vorname }}` | The value of the column `vorname` in this row |
+| `{% if funktion %} … {% endif %}` | The part in between only for rows where the column is not empty |
+| `{% if a %} … {% else %} … {% endif %}` | One of two parts |
+
+- **Every column a template names must exist in the list.** `createMailing` returns the names it
+  found as `fields`; `loadRecipients` refuses a list that lacks one (`massmail.missing_columns`).
+  An empty cell is fine, a missing column is not.
+- **A value never brings markup of its own.** In a Markdown body every punctuation character of a
+  value is escaped, in an HTML body and in the letterhead `<`, `>`, `&` and quotes are. A cell
+  `*Stern*` or `<b>Meier</b>` appears in the mail exactly as typed. The subject and the text part
+  take values as they are.
+- **Values are single lines.** Line breaks and other control characters in a cell are removed when
+  the list is loaded.
+- `placeholders: false` on the mailing takes `body` and `text` literally (for a body that contains
+  `{{` itself). The subject and the letterhead are always filled.
+
+## The body
+
+`format` says what `body` is:
+
+| `format` | Body | HTML part | Text part |
+|---|---|---|---|
+| `md` (default) | Markdown (CommonMark with tables, strikethrough and task lists) | Converted from the Markdown | Derived from the HTML, wrapped at `textWidth` (default 78) |
+| `html` | HTML; with a letterhead only the content of `<body>` is used and what the `<head>` adds is kept | The body itself | Derived from the HTML |
+| `txt` | Plain text | The text as HTML (blank line = paragraph, links clickable), only when there is a letterhead | The text itself |
+
+`text` replaces the derived text part with one of your own. `parts: "text"` sends no HTML part at
+all. `preheader` is a short text that mail programs show next to the subject.
+
+## The letterhead
+
+A `massmail:Letterhead` is the frame of every mail:
+
+- `html`: a full HTML document that contains `{{ content }}` exactly where the body goes. It may
+  use the columns of the list like the body does.
+- `txt` (optional): the same for the text part, again with `{{ content }}`. Without it the text
+  part has no frame.
+
+A letterhead without `{{ content }}` is refused (`massmail.bad_template`).
+
+## Images, stylesheets, fonts and attachments
+
+Nothing is fetched from the network when a mail is built. Every file a template names is a
+`massmail:Asset` of the mailing or of its letterhead, found by its `name`:
+
+| In the template | Asset |
+|---|---|
+| `<img src="logo.png">` or `![Logo](logo.png)` | `name: "logo.png"`, `role: "asset"`; embedded in the mail (or linked, with `images: "link"`) |
+| `<link rel="stylesheet" href="style.css">` | `name: "style.css"`, `role: "asset"`; the rules are written into the elements, as mail programs need it |
+| a font used by text in an SVG image | `name` ending in `.ttf`, `.otf` or `.ttc`, `role: "asset"` |
+| a file for every mail | `role: "attachment"` |
+| a file for some rows | `role: "file"`; the row names it in the column given as `attachmentColumn` |
+
+- `logo.png`, `./logo.png` and `/logo.png` name the same asset. An asset of the mailing wins over
+  one of the letterhead with the same name.
+- An asset counts only when its `ownerId` is the id of the mailing or letterhead **and** it is
+  linked to it (`massmail:Asset.mailing` or `massmail:Asset.letterhead`).
+- A reference to `http://` or `https://` is an error, unless the mailing has `images: "link"`.
+- Scripts and other active content are removed from the HTML; `warnings` of `preview` and of the
+  delivery say what was removed or looks wrong (a missing `alt` text, an HTML part above 102 KB).
+- SVG images are converted to PNG.
+
+## Recipients
+
+| Setting of the mailing | Meaning |
+|---|---|
+| `toColumns`, `ccColumns`, `bccColumns` | Columns that hold addresses. A cell may hold several, separated by `;` |
+| `to`, `cc`, `bcc` | Addresses every mail goes to as well |
+| `skipColumn` | A row with `nein`, `no`, `false` or `0` in this column is left out |
+| `attachmentColumn` | The column that names an asset of role `file` to attach; an empty cell attaches nothing |
+| `redirectTo` | Test mode: every mail goes to this one address only, its subject marked `[TEST to <original recipients>]` |
+
+Every row needs at least one To address. A mailing needs `toColumns` or `to`.
+
+## The list
+
+| Format | Rules |
+|---|---|
+| CSV | The first line is the header. The delimiter is detected (or given as `delimiter`); UTF-8, with or without byte order mark |
+| XLSX, XLS, ODS | The first row of the first sheet (or of `sheet`) is the header |
+| JSON | A flat array of objects; the keys are the columns |
+
+Empty rows are left out. The list has at most 2000 rows and 16 MiB. A list with one unusable row
+(a bad address, no To address) is refused as a whole and the error names the lines; fix them or
+mark them in the skip column.
+
+## What the next milestone changes
+
+**Planned (next milestone):** the template language stays. Line breaks inside a cell are kept, and
+a template decides what to do with them (as line breaks or as one line). SVG images are refused at
+their row instead of converted. The file name of an attachment in the mail is the file name of the
+asset's content, not its `name`. Address cells may also be separated by `,`.

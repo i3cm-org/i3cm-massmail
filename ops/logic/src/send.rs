@@ -1,5 +1,5 @@
-//! The contract with the SMTP drone of i3cm-drones (`--mode job --worker smtp`): `sendJob` hands
-//! out one queued delivery, `sent` takes the report. The module itself never sends.
+//! The contract with the sending drone (an SMTP drone that works one job at a time): `sendJob`
+//! hands out one queued delivery, `sent` takes the report. The module itself never sends.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;

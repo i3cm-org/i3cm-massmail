@@ -14,5 +14,7 @@ csv = "1.4"
 lettre = { version = "0.11", default-features = false, features = ["builder"] }
 serde_json = "1"
 sha2 = "0.10"
-# i3cm-text of kernel v0.11.3 with the mail pipeline (feature `mail`); patched in ../Cargo.toml
+# The mail pipeline of i3cm-text (feature `mail`). The git source names kernel v0.11.3, which does
+# not carry that feature: `[patch]` in ../Cargo.toml replaces the crate with the copy in
+# ../../vendor/i3cm-text. Planned: the kernel's own feature `merge`, without patch and copy.
 i3cm-text = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "18c3dc5dc4cad75951bb1e0b09d6408f28e33335", default-features = false, features = ["mail"] }

@@ -1,5 +1,5 @@
-//! The one call the drone makes to i3cm: `massmail:recordEvent`. A small client until the
-//! drones' `core-client` is part of the kernel.
+//! The one call the drone makes to i3cm: `massmail:recordEvent`. A small client of its own; the
+//! kernel's client library for drones is meant to replace it.
 
 use std::time::Duration;
 

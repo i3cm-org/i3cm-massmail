@@ -1,7 +1,7 @@
 # 0002 — Only a person approves a mailing
 
 - Status: accepted
-- Date: 2026-12-04
+- Date: 2026-12-05
 
 ## Context
 

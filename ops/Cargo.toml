@@ -13,6 +13,7 @@ opt-level = "s"
 lto = true
 strip = true
 
-# Until the kernel carries the feature `mail` of i3cm-text.
+# The copy in ../vendor carries the feature `mail`, an early form of the kernel's feature `merge`
+# of i3cm-text; the patch goes away when the module moves to `merge`.
 [patch."https://github.com/i3cm-org/i3cm-base.git"]
 i3cm-text = { path = "../vendor/i3cm-text" }

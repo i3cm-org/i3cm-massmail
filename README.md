@@ -28,10 +28,16 @@ mailing; nothing is queued for sending before that approval, and an agent cannot
 drone delivers the queued mails, and the event reader in `crates/ses-events` records what Amazon SES
 reports afterwards (deliveries, bounces, complaints).
 
-For the next milestone the module becomes a thin layer over the `mail` module: the approved mails
-are handed to `mail:sendRendered` in packages and built with the kernel's `compose` function, and
-the SES events move into a module of their own (`mail-ses`). See
-[docs/architecture.md](docs/architecture.md#next-milestone).
+What is described above is on `main`: module version `0.1.0`, built against kernel `v0.11.3`, not
+released yet.
+
+**Planned (next milestone)**, specified and not built: the module becomes a thin layer over the
+`mail` module. The approved mails are handed to `mail:sendRendered` in packages, in the identity
+of the person who approved, and are built with the kernel's mail merge (`i3cm-text`, feature
+`merge`). The own sending queue and the SES events leave the module; for the events a new module,
+`mail-ses`, is built. See [docs/architecture.md](docs/architecture.md#next-milestone) and the
+[planned interface](docs/developer/operations.md#planned-interface-next-milestone). The letterhead
+becomes an object shared with single mails in a later milestone.
 
 | You want to | Read |
 |---|---|
@@ -39,7 +45,8 @@ the SES events move into a module of their own (`mail-ses`). See
 | Set up mailings and rights in a tenant | [docs/tenant-admin/README.md](docs/tenant-admin/README.md) |
 | Run the module and the event reader | [docs/operator/README.md](docs/operator/README.md) |
 | Call the operations, read the types | [docs/developer/types.md](docs/developer/types.md), [docs/developer/operations.md](docs/developer/operations.md) |
-| Try it | [examples/club-invitation](examples/club-invitation) |
+| Write a template, a letterhead, a list | [docs/developer/templates.md](docs/developer/templates.md) |
+| Try it, call by call with `curl` | [docs/developer/walkthrough.md](docs/developer/walkthrough.md) with [examples/club-invitation](examples/club-invitation/README.md) |
 
 ## License
 

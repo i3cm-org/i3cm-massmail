@@ -1,7 +1,7 @@
 # 0007 — The module holds no credentials and opens no connection
 
 - Status: accepted
-- Date: 2026-12-03
+- Date: 2026-12-04
 
 ## Context
 

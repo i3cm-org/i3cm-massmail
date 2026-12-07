@@ -52,8 +52,8 @@ export class Asset {
  * `cancelled`. `renderedHash` is the fingerprint of everything the built mails came from; a
  * change of template, letterhead, assets, list or mailbox makes `approve` refuse and the next
  * `renderBatch` start over. With `fourEyes` the author may not approve; once on, it stays on.
- * `dispatcher` is the account that may deliver the approved mails (the module `mail`
- * checks it at `sendRendered`). The state attributes (`status`, `createdBy`, `renderedHash`,
+ * `dispatcher` is reserved for the account that may hand the approved mails over to the module
+ * `mail`; nothing sets it yet. The state attributes (`status`, `createdBy`, `renderedHash`,
  * `approvedBy`, `approvedAt`, `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`) are
  * written by the module only; an approved or cancelled mailing does not change.
  */

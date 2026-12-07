@@ -1,7 +1,7 @@
 # 0001 — One function builds every mail
 
 - Status: accepted (implementation planned)
-- Date: 2026-12-04
+- Date: 2026-12-05
 
 ## Context
 
@@ -10,7 +10,7 @@ Mails are built in several places: single mails and drafts of the `mail` module,
 ## Decision
 
 1. Every mail is built by one function of the kernel crate `i3cm-text` (`compose`): body in Markdown, text or HTML, optionally framed by a letterhead, to the HTML and text parts, then to the finished message.
-2. The module fills its template per row and passes the result to that function; it has no rendering or MIME code of its own.
+2. The module fills its template per row with the mail merge of the same crate (feature `merge`, which builds on `compose`); it has no rendering or MIME code of its own.
 3. Until the kernel carries that function, the module uses an early version of the same code, copied into `vendor/`; the copy goes away with the switch.
 
 ## Alternatives considered

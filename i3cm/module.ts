@@ -64,7 +64,7 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["keeper"] }
  * The work list of the SMTP drone. `needsSend`: queued deliveries; it serves events and is the
  * condition of the `dispatcher` write right. `readyToSend`: those whose wait after a `retry` is
  * over (it uses `now()`, so it is polled, taken by lock). `bounced` and `complained`: deliveries
- * the provider reported, for the suppression list of step 2.
+ * the provider reported; the data a suppression list would start from (the module keeps none).
  */
 export const filters: Record<string, FilterDef> = {
   needsSend: { type: "massmail:Delivery", where: "status = 'queued'" },
