@@ -8,7 +8,10 @@
 //!    columns); assets (images, stylesheets, fonts, attachments) are `massmail:Asset` objects,
 //!    part of the mailing or of a letterhead, written through the API.
 //! 2. `loadRecipients` reads the recipient list (CSV, XLSX, ODS, JSON), checks its columns
-//!    against the template and stores one row (`massmail:Delivery`) per recipient.
+//!    against the template and stores one row (`massmail:Delivery`) per recipient, at most 40 per
+//!    call, numbered by `seq` (rows naming the same file one after the other). Rows are fixed
+//!    once loaded: the hook `checkRow` refuses every create, change and delete of a row by anyone
+//!    but the module.
 //! 3. `preview` builds the mail of one row and stores nothing.
 //! 4. `renderBatch` checks the rows, a limited number per call, until nothing is left: it builds
 //!    the entry each row would hand to the module `mail` (`entry`, with the kernel's mail merge
@@ -33,7 +36,7 @@ pub mod recipients;
 use serde_json::{Map, Value, json};
 
 pub use mailing::{
-    approve, cancel, check_mailing, create_mailing, load_recipients, preview, progress,
+    approve, cancel, check_mailing, check_row, create_mailing, load_recipients, preview, progress,
     render_batch,
 };
 
@@ -106,7 +109,8 @@ pub fn status(id: &str) -> u16 {
         | "massmail.render_failed_rows"
         | "massmail.mailing_fixed"
         | "massmail.not_approved"
-        | "massmail.loading" => 409,
+        | "massmail.loading"
+        | "massmail.module_only" => 409,
         "massmail.human_required" => 403,
         "massmail.not_a_mailing"
         | "massmail.not_dispatcher"

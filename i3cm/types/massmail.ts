@@ -53,13 +53,16 @@ export class Asset {
  * `renderedHash` is the fingerprint of everything the checked mails came from; a change of
  * template, letterhead, assets, list, mailbox or its sender address makes `approve` refuse and the
  * next `renderBatch` start over. With `fourEyes` the author may not approve; once on, it stays on.
- * Reserved for handing an approved mailing over to the module `mail`, and not set yet:
- * `dispatcher` (the account that hands it over), `sender` (the sender address at the approval),
- * `loaded` and `listOptions` (loading the list in portions), `handedSeq` and `handedAt` (how far
- * the rows are handed over), `generator` (the time order that hands them over). The state
- * attributes (`status`, `createdBy`, `renderedHash`, `approvedBy`, `approvedAt`, `dispatcher`,
- * `columns`, `rows`, `skipped`, `listSha256`) are written by the module only; an approved or
- * cancelled mailing does not change.
+ * The list is loaded in portions: `loaded` counts the rows created so far (complete when it is
+ * `rows`), `listOptions` keeps, as JSON, the reading options of the list and the column settings
+ * (`toColumns`, `ccColumns`, `bccColumns`, `skipColumn`, `attachmentColumn`) of the first call;
+ * while the list is being loaded these columns cannot change. Reserved for handing an approved
+ * mailing over to the module `mail`, and not set yet: `dispatcher` (the account that hands it
+ * over), `sender` (the sender address at the approval), `handedSeq` and `handedAt` (how far the
+ * rows are handed over), `generator` (the time order that hands them over). The state attributes
+ * (`status`, `createdBy`, `renderedHash`, `approvedBy`, `approvedAt`, `dispatcher`, `columns`,
+ * `rows`, `skipped`, `listSha256`, `sender`, `loaded`, `listOptions`, `handedSeq`, `handedAt`,
+ * `generator`) are written by the module only; an approved or cancelled mailing does not change.
  */
 @ns("massmail")
 @hasContent()
@@ -111,8 +114,10 @@ export class Mailing {
 /**
  * One row of a mailing's list and the result of checking its mail. `values` is the row (JSON
  * object of column to value), `line` its line in the list, `seq` its number in the order rows
- * are handed over (1 to the number of rows, without gaps). The row holds no message: the mail is
- * built by the module `mail` when the row is handed over.
+ * are checked and handed over (1 to the number of rows, without gaps; rows naming no file first,
+ * then by the file they name, then by line). The row holds no message: the mail is built by the
+ * module `mail` when the row is handed over. Rows are fixed once loaded: only the module creates,
+ * changes or deletes them (hook `checkRow`); deleting the mailing deletes them.
  *
  * `status`: `pending` → `rendered` (checked: `subject`, `bytes` as `mail` counts them,
  * `warnings`, `file` the normalized name of the file the row attaches, `partsHash` the fingerprint

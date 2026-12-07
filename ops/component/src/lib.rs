@@ -97,6 +97,7 @@ impl Guest for Massmail {
             "approve" => m::approve,
             "cancel" => m::cancel,
             "checkMailing" => m::check_mailing,
+            "checkRow" => m::check_row,
             other => {
                 return Err(m::error(
                     "massmail.unknown_operation",

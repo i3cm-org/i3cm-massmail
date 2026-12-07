@@ -10,6 +10,10 @@
 //!   its calls failed, everything it wrote is undone. It counts the objects the job wrote.
 //! - **Clock:** `now()` reads a clock the test sets ([`Fake::set_now`]) and that may advance by a
 //!   fixed step on every reading ([`Fake::set_tick`]).
+//! - **Hooks:** a test may register `before` hooks on a type ([`Fake::hook`]); they run for every
+//!   `create`, `update` and `delete` of an object of that type in an order, in the identity of the
+//!   order (the carrier for `order_as_system`), and a refusal aborts the order. Without a
+//!   registered hook none runs.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -85,6 +89,12 @@ pub(crate) struct Kernel {
     pub generators: BTreeMap<String, Value>,
 }
 
+/// A hook handler of the module, as the component dispatches it.
+pub(crate) type HookFn = fn(&dyn Host, &Value) -> Result<Value, String>;
+
+/// The account the fake gives the carrier `system`.
+pub(crate) const CARRIER: &str = "massmail:system";
+
 /// The fake kernel; `may` answers from `denied` (arts refused), `me` is the caller.
 pub(crate) struct Fake {
     pub k: RefCell<Kernel>,
@@ -106,6 +116,8 @@ pub(crate) struct Fake {
     pub last_writes: RefCell<usize>,
     /// How often the content of each object was read.
     pub content_reads: RefCell<BTreeMap<String, usize>>,
+    /// `before` hooks: type, event (`create`, `update`, `delete`), handler.
+    hooks: RefCell<Vec<(String, String, HookFn)>>,
 }
 
 fn end_of(reference: &str) -> (&str, String) {
@@ -144,6 +156,7 @@ impl Fake {
             failure: RefCell::new(None),
             last_writes: RefCell::new(0),
             content_reads: RefCell::new(BTreeMap::new()),
+            hooks: RefCell::new(vec![]),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -290,8 +303,68 @@ impl Fake {
         Ok(object_view(id, o))
     }
 
+    /// Register a `before` hook on `create`, `update` or `delete` of type `t`.
+    pub fn hook(&self, t: &str, on: &str, f: HookFn) {
+        self.hooks.borrow_mut().push((t.into(), on.into(), f));
+    }
+
+    /// The registered hooks for every operation of an order, before anything is written, as the
+    /// kernel runs them: in the identity of the order, with `{phase, on, type, id, op}`.
+    fn run_hooks(&self, system: bool, ops: &Value) -> Result<(), String> {
+        let hooks = self.hooks.borrow().clone();
+        if hooks.is_empty() {
+            return Ok(());
+        }
+        for op in ops.get("ops").unwrap_or(ops).as_array().unwrap() {
+            let id = op["id"]
+                .as_str()
+                .or_else(|| op["ref"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            let (on, types): (&str, Vec<String>) = match op["op"].as_str().unwrap_or_default() {
+                "create" | "attach" => (
+                    "create",
+                    op["types"].as_object().unwrap().keys().cloned().collect(),
+                ),
+                "update" => (
+                    "update",
+                    op["types"].as_object().unwrap().keys().cloned().collect(),
+                ),
+                "delete" => (
+                    "delete",
+                    self.k
+                        .borrow()
+                        .objects
+                        .get(&id)
+                        .map(|o| o.parts.keys().cloned().collect())
+                        .unwrap_or_default(),
+                ),
+                "detach" => ("delete", vec![op["type"].as_str().unwrap().to_string()]),
+                _ => continue,
+            };
+            for (t, hon, f) in &hooks {
+                if hon != on || !types.contains(t) {
+                    continue;
+                }
+                let caller = self.me();
+                if system {
+                    *self.me.borrow_mut() = CARRIER.into();
+                }
+                let r = f(
+                    self,
+                    &json!({ "phase": "before", "on": on, "type": t, "id": id, "op": op }),
+                );
+                *self.me.borrow_mut() = caller;
+                r?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn apply(&self, system: bool, ops: &Value) -> Result<Value, String> {
-        let r = self.apply_inner(system, ops);
+        let r = self
+            .run_hooks(system, ops)
+            .and_then(|()| self.apply_inner(system, ops));
         r.map_err(|e| self.fail(e))
     }
 
@@ -857,7 +930,7 @@ impl Host for Fake {
         self.me.borrow().clone()
     }
     fn is_system(&self) -> Result<bool, String> {
-        Ok(*self.me.borrow() == "massmail:system")
+        Ok(*self.me.borrow() == CARRIER)
     }
     fn rooms(&self) -> Result<Value, String> {
         Ok(json!({ "massmail": "r1" }))

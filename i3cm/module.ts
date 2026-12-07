@@ -64,10 +64,12 @@ export const filters: Record<string, FilterDef> = {
  * - `createMailing {name, mailbox, subject, body, letterhead?, room?, …}`: a mailing in `draft`;
  *   checks the template, the letterhead and the sender address first; returns `{mailing, fields}`
  *   (the columns the template uses). `onBehalfOf` is refused; `maxMailSizeKb` is 1 to 2048;
- * - `loadRecipients {id, upload, filename?, mediaType?, format?, delimiter?, sheet?}`: reads the
- *   list (CSV, XLSX, ODS, JSON; at most 2000 rows), checks columns and addresses of every row,
- *   stores the list as the mailing's content and one `pending` row per recipient, numbered by
- *   `seq` (system);
+ * - `loadRecipients {id, upload?, filename?, mediaType?, format?, delimiter?, sheet?}`: loads the
+ *   list in portions of at most 40 rows per call; call until `left` is 0. The first call (with
+ *   `upload`) reads the whole list (CSV, XLSX, ODS, JSON; at most 2000 rows), checks columns and
+ *   addresses of every row, stores it as the mailing's content and keeps its reading options and
+ *   column settings (`listOptions`); every call creates the next `pending` rows (system), numbered
+ *   by `seq`: rows naming no file first, then by the file they name, then by line;
  * - `preview {id, line? | row?}`: the mail of one row as it would be handed to `mail`
  *   (`subject`, `html`, `text`, `images`, `to`, `cc`, `bcc`, `attachments`, `size`, `warnings`);
  *   stores nothing;
@@ -81,9 +83,13 @@ export const filters: Record<string, FilterDef> = {
  * - `cancel {id}`: sets the mailing to `cancelled` (system); rows are not written;
  * - `checkMailing` (hook only): for everyone but the carrier, a new mailing is a `draft` created
  *   by the caller; `status`, `createdBy`, `renderedHash`, `approvedBy`, `approvedAt`,
- *   `dispatcher`, `columns`, `rows`, `skipped` and `listSha256` are written by the module only;
- *   `fourEyes` cannot be switched off; an approved or cancelled mailing, its mailbox and its
- *   letterhead cannot change (`massmail.mailing_fixed`).
+ *   `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`, `listOptions`,
+ *   `handedSeq`, `handedAt` and `generator` are written by the module only; `fourEyes` cannot be
+ *   switched off; an approved or cancelled mailing, its mailbox and its letterhead cannot change
+ *   (`massmail.mailing_fixed`); while the list is being loaded the address columns, `skipColumn`
+ *   and `attachmentColumn` cannot change (`massmail.loading`);
+ * - `checkRow` (hook only): rows are created, changed and deleted by the module only, in every
+ *   state of the mailing (`massmail.module_only`); rows deleted with their mailing run no hook.
  *
  * `approve` is for persons only (`base:PersonAccount`, else `massmail.human_required`) who may
  * create a `massmail:Approval` (profile `approver`).
@@ -97,9 +103,13 @@ export const operations: OperationDef[] = [
   { name: "approve", impersonates: ["system"] },
   { name: "cancel", impersonates: ["system"] },
   { name: "checkMailing", impersonates: ["system"], hookOnly: true },
+  { name: "checkRow", impersonates: ["system"], hookOnly: true },
 ];
 
-/** The state of a mailing is the module's; an approved mailing is fixed (see `checkMailing`). */
+/**
+ * The state of a mailing is the module's; an approved mailing is fixed (see `checkMailing`). Rows
+ * are the module's (see `checkRow`); attaching and detaching the type run the same hooks.
+ */
 export const hooks: HookDef[] = [
   { type: "massmail:Mailing", on: "create", phase: "before", op: "checkMailing" },
   { type: "massmail:Mailing", on: "update", phase: "before", op: "checkMailing" },
@@ -107,4 +117,7 @@ export const hooks: HookDef[] = [
   { type: "massmail:Mailing", on: "unlink", end: "mailbox", phase: "before", op: "checkMailing" },
   { type: "massmail:Mailing", on: "link", end: "letterhead", phase: "before", op: "checkMailing" },
   { type: "massmail:Mailing", on: "unlink", end: "letterhead", phase: "before", op: "checkMailing" },
+  { type: "massmail:Delivery", on: "create", phase: "before", op: "checkRow" },
+  { type: "massmail:Delivery", on: "update", phase: "before", op: "checkRow" },
+  { type: "massmail:Delivery", on: "delete", phase: "before", op: "checkRow" },
 ];

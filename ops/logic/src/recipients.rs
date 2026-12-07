@@ -259,15 +259,28 @@ pub fn is_skip_value(v: &str) -> bool {
     )
 }
 
-/// Trim values and remove control characters (they must never reach a header or the markup).
+/// One value of a list as it is kept: line breaks stay (`\r\n` and `\r` become `\n`), tabs become
+/// spaces, other control characters are removed, and the value is trimmed. Address columns are
+/// made one line before they are checked ([`parse_addresses`]); a subject or header with a line
+/// break fails its row.
+pub fn sanitize_value(v: &str) -> String {
+    let v = v.replace("\r\n", "\n").replace('\r', "\n");
+    let v: String = v
+        .chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\n'),
+            '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    v.trim().to_string()
+}
+
+/// Every value of a row through [`sanitize_value`].
 pub fn sanitize(row: &Row) -> Row {
     row.iter()
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                v.trim().chars().filter(|c| !c.is_control()).collect(),
-            )
-        })
+        .map(|(k, v)| (k.clone(), sanitize_value(v)))
         .collect()
 }
 
@@ -308,6 +321,19 @@ mod tests {
         assert_eq!(t.rows[0].1["N"], "1");
         assert_eq!(t.rows[1].1["Name"], "");
         assert!(read_table(b"A,A\n1,2\n", "csv", None, None).is_err());
+    }
+
+    #[test]
+    fn sanitize_keeps_line_breaks() {
+        assert_eq!(
+            sanitize_value("  Line 1\r\nLine 2\rLine 3\n\tend\u{7} "),
+            "Line 1\nLine 2\nLine 3\n end"
+        );
+        // an address cell is one line before it is checked
+        assert_eq!(
+            parse_addresses("Ann\n<a@x.example>;\nb@x.example").unwrap(),
+            vec!["a@x.example", "b@x.example"]
+        );
     }
 
     #[test]

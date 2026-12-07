@@ -1,6 +1,7 @@
 //! Mailings: template, recipients, preview, checking the mails in batches, approval, cancelling,
 //! progress.
 
+use i3cm_text::compose::normalize_name;
 use i3cm_text::merge::{Format, Images, Letterhead, Template};
 use serde_json::{Map, Value, json};
 
@@ -10,6 +11,8 @@ use crate::*;
 
 /// Rows of one mailing.
 pub const MAX_ROWS: usize = 2000;
+/// Rows one `loadRecipients` creates.
+pub const LOAD_BATCH: usize = 40;
 /// Rows one `renderBatch` checks: default and limit.
 pub const RENDER_BATCH: usize = 25;
 /// Rows one `renderBatch` sets back to `pending` after a change.
@@ -400,11 +403,153 @@ pub fn create_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> 
     Ok(json!({ "mailing": r.get("m").cloned().unwrap_or(Value::Null), "fields": fields }))
 }
 
-/// `loadRecipients {id, upload, filename?, mediaType?, format?, delimiter?, sheet?}`: reads the
-/// list, checks its columns against the template and the addresses of every row, stores it as the
-/// mailing's content and one row (`massmail:Delivery`, state `pending`, numbered by `seq` in the
-/// order of the list) per recipient. Only for a mailing in `draft` without a list; the caller
-/// needs write on the mailing; the rows are written by the carrier.
+/// The reading options of a list and the inputs of the mailing that decide which rows it gives
+/// and in which order, as the first `loadRecipients` found them (`listOptions`). Every following
+/// call reads the list with these, not with the mailing's current values, so that the rows and
+/// their numbers stay the same; the hook `checkMailing` keeps the columns fixed while loading.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ListOptions {
+    pub format: String,
+    pub delimiter: Option<char>,
+    pub sheet: Option<String>,
+    pub to_columns: Vec<String>,
+    pub cc_columns: Vec<String>,
+    pub bcc_columns: Vec<String>,
+    pub skip_column: Option<String>,
+    pub attachment_column: Option<String>,
+}
+
+impl ListOptions {
+    fn to_json(&self) -> String {
+        json!({
+            "format": self.format,
+            "delimiter": self.delimiter.map(String::from),
+            "sheet": self.sheet,
+            "toColumns": self.to_columns,
+            "ccColumns": self.cc_columns,
+            "bccColumns": self.bcc_columns,
+            "skipColumn": self.skip_column,
+            "attachmentColumn": self.attachment_column,
+        })
+        .to_string()
+    }
+
+    fn from_json(s: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(s).ok()?;
+        let o = v.as_object()?;
+        Some(ListOptions {
+            format: attr_str(o, "format")?,
+            delimiter: attr_str(o, "delimiter").and_then(|d| d.chars().next()),
+            sheet: attr_str(o, "sheet"),
+            to_columns: attr_list(o, "toColumns"),
+            cc_columns: attr_list(o, "ccColumns"),
+            bcc_columns: attr_list(o, "bccColumns"),
+            skip_column: attr_str(o, "skipColumn"),
+            attachment_column: attr_str(o, "attachmentColumn"),
+        })
+    }
+}
+
+/// Attributes of a mailing that decide which rows a list gives and in which order; they cannot
+/// change while the list is being loaded (`massmail.loading`).
+const LIST_INPUTS: &[&str] = &[
+    "toColumns",
+    "ccColumns",
+    "bccColumns",
+    "skipColumn",
+    "attachmentColumn",
+];
+
+/// One row of a list as it is stored: its line, its values (sanitized) and the normalized name of
+/// the file it names in the attachment column.
+struct ListRow {
+    line: usize,
+    row: Row,
+    file: Option<String>,
+}
+
+/// The rows of a list in the order of `seq`: rows marked in the skip column left out, values
+/// sanitized, then ordered by the file they name (rows without a file first, then by its
+/// normalized name) and within that by line. With `fixed` (the first call) the addresses of every
+/// row are checked as well; an error names the lines.
+fn list_rows(
+    table: &recipients::Table,
+    opts: &ListOptions,
+    fixed: Option<&Map<String, Value>>,
+) -> Result<(Vec<ListRow>, u64), String> {
+    let mut rows = Vec::new();
+    let mut skipped = 0u64;
+    let mut bad_rows = Vec::new();
+    for (line, row) in &table.rows {
+        if let Some(c) = &opts.skip_column
+            && row.get(c).is_some_and(|v| recipients::is_skip_value(v))
+        {
+            skipped += 1;
+            continue;
+        }
+        let row = recipients::sanitize(row);
+        if let Some(a) = fixed {
+            let check = (|| -> Result<(), String> {
+                let to = recipients::addresses(&row, &opts.to_columns, &attr_list(a, "to"), "to")?;
+                recipients::addresses(&row, &opts.cc_columns, &attr_list(a, "cc"), "cc")?;
+                recipients::addresses(&row, &opts.bcc_columns, &attr_list(a, "bcc"), "bcc")?;
+                if to.is_empty() {
+                    return Err("no To address".into());
+                }
+                Ok(())
+            })();
+            if let Err(e) = check {
+                bad_rows.push(format!("line {line}: {e}"));
+                continue;
+            }
+        }
+        let file = opts
+            .attachment_column
+            .as_ref()
+            .and_then(|c| row.get(c))
+            .filter(|v| !v.is_empty())
+            .map(|v| normalize_name(v));
+        rows.push(ListRow {
+            line: *line,
+            row,
+            file,
+        });
+    }
+    if !bad_rows.is_empty() {
+        let n = bad_rows.len();
+        bad_rows.truncate(20);
+        return Err(error(
+            "massmail.bad_rows",
+            &format!("{n} line(s) cannot be used"),
+            json!({ "lines": bad_rows, "hint": "fix these lines, or mark them in the skip column" }),
+        ));
+    }
+    rows.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
+    Ok((rows, skipped))
+}
+
+fn bad_list(e: String) -> String {
+    error(
+        "massmail.bad_list",
+        &e,
+        json!({ "hint": "fix the list: the header in the first line, one recipient per line" }),
+    )
+}
+
+/// `loadRecipients {id, upload?, filename?, mediaType?, format?, delimiter?, sheet?}`: loads the
+/// recipient list of a mailing in portions of at most 40 rows per call; call it until `left` is 0.
+///
+/// - The first call (with `upload`) reads the whole list, checks its columns against the template
+///   and the addresses of every row (at most 2000 rows), stores it as the mailing's content (in
+///   the caller's identity), keeps the reading options and the column settings in `listOptions`
+///   and creates the first rows (`massmail:Delivery`, `pending`) as the carrier.
+/// - Every following call (without `upload`) reads the list from the mailing's content, checks
+///   it against `listSha256` (`massmail.changed`), prepares it with `listOptions` and creates the
+///   next rows.
+///
+/// Rows are numbered by `seq` (1 to `rows`) in this order: rows that name no file first, then by
+/// the file they name, within that by line. Only for a mailing in `draft`; the caller needs write
+/// on the mailing. A second list is `massmail.already_loaded`.
 pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
@@ -418,21 +563,77 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
     if !host.may(&id, "write@massmail:Mailing")? {
         return Err(denied(&id));
     }
-    if m.attrs.get("rows").and_then(Value::as_u64).is_some() {
-        return Err(error(
+    let has_list = m.attrs.get("rows").and_then(Value::as_u64).is_some()
+        || attr_str(&m.attrs, "listSha256").is_some();
+    match str_param(params, "upload") {
+        Some(_) if has_list => Err(error(
             "massmail.already_loaded",
             "the mailing has its recipients already",
-            json!({ "id": id, "hint": "create a new mailing for another list" }),
-        ));
-    }
-    let handle = str_param(params, "upload").ok_or_else(|| {
-        bad(
+            json!({ "id": id, "hint": "call loadRecipients without upload to load the rest; create a new mailing for another list" }),
+        )),
+        Some(handle) => load_first(host, params, &m, &handle),
+        None if has_list => load_next(host, &m),
+        None => Err(bad(
             "upload",
             "upload is required",
             "upload the list first (POST /v1/uploads) and give its handle",
+        )),
+    }
+}
+
+/// The answer of `loadRecipients`.
+fn loaded_answer(
+    id: &str,
+    rows: u64,
+    loaded: u64,
+    skipped: u64,
+    columns: &Value,
+    fields: &[String],
+) -> Value {
+    json!({
+        "mailing": id, "rows": rows, "loaded": loaded, "left": rows - loaded,
+        "skipped": skipped, "columns": columns, "fields": fields,
+    })
+}
+
+/// The fields of the template for the answer of a following call; a template being edited does
+/// not stop the loading (`renderBatch` reports it).
+fn fields_or_none(m: &Loaded) -> Vec<String> {
+    template(m).and_then(|t| fields(&t)).unwrap_or_default()
+}
+
+/// The create and link operations of the rows `from..to` (0-based) of `rows`, numbered by `seq`.
+fn row_ops(id: &str, room: &str, rows: &[ListRow], from: usize, to: usize) -> Vec<Value> {
+    let mut ops = Vec::with_capacity((to - from) * 2 + 1);
+    for (i, r) in rows.iter().enumerate().take(to).skip(from) {
+        let name = format!("d{i}");
+        let values: Map<String, Value> = r
+            .row
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        ops.push(json!({ "op": "create", "ref": name, "room": room, "types": { DELIVERY: {
+            "mailingId": id, "line": r.line, "seq": i + 1, "values": Value::Object(values).to_string(), "status": "pending" } } }));
+        ops.push(json!({ "op": "link", "reference": LINK_DELIVERY, "from": name, "to": id }));
+    }
+    ops
+}
+
+fn room_of_mailing(m: &Loaded) -> Result<String, String> {
+    room_of(&m.view).ok_or_else(|| {
+        error(
+            "massmail.bad_params",
+            "the room of the mailing is unknown",
+            json!({ "id": m.id, "hint": "read the mailing through the kernel" }),
         )
-    })?;
-    let bytes = host.upload(&handle)?;
+    })
+}
+
+/// The first call of `loadRecipients`: the whole list is read and checked, stored, and its first
+/// rows are created.
+fn load_first(host: &dyn Host, params: &Value, m: &Loaded, handle: &str) -> Result<Value, String> {
+    let id = &m.id;
+    let bytes = host.upload(handle)?;
     if bytes.len() > MAX_LIST {
         return Err(error(
             "massmail.too_many_rows",
@@ -442,43 +643,31 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
     }
     let filename = str_param(params, "filename").unwrap_or_else(|| "recipients.csv".into());
     let media = str_param(params, "mediaType");
-    let format = str_param(params, "format")
-        .unwrap_or_else(|| recipients::detect_format(&filename, media.as_deref()).into());
-    let delimiter = str_param(params, "delimiter").and_then(|d| d.chars().next());
-    let table = recipients::read_table(
-        &bytes,
-        &format,
-        delimiter,
-        str_param(params, "sheet").as_deref(),
-    )
-    .map_err(|e| {
-        error(
-            "massmail.bad_list",
-            &e,
-            json!({ "hint": "fix the list: the header in the first line, one recipient per line" }),
-        )
-    })?;
-    let fields = fields(&template(&m)?)?;
     let a = &m.attrs;
+    let opts = ListOptions {
+        format: str_param(params, "format")
+            .unwrap_or_else(|| recipients::detect_format(&filename, media.as_deref()).into()),
+        delimiter: str_param(params, "delimiter").and_then(|d| d.chars().next()),
+        sheet: str_param(params, "sheet"),
+        to_columns: attr_list(a, "toColumns"),
+        cc_columns: attr_list(a, "ccColumns"),
+        bcc_columns: attr_list(a, "bccColumns"),
+        skip_column: attr_str(a, "skipColumn"),
+        attachment_column: attr_str(a, "attachmentColumn"),
+    };
+    let table = recipients::read_table(&bytes, &opts.format, opts.delimiter, opts.sheet.as_deref())
+        .map_err(bad_list)?;
+    let fields = fields(&template(m)?)?;
     let mut missing: Vec<String> = fields
         .iter()
-        .filter(|f| !table.columns.contains(f))
+        .chain(&opts.to_columns)
+        .chain(&opts.cc_columns)
+        .chain(&opts.bcc_columns)
+        .chain(opts.skip_column.iter())
+        .chain(opts.attachment_column.iter())
+        .filter(|c| !table.columns.contains(c))
         .cloned()
         .collect();
-    for k in ["toColumns", "ccColumns", "bccColumns"] {
-        missing.extend(
-            attr_list(a, k)
-                .into_iter()
-                .filter(|c| !table.columns.contains(c)),
-        );
-    }
-    for k in ["skipColumn", "attachmentColumn"] {
-        if let Some(c) = attr_str(a, k)
-            && !table.columns.contains(&c)
-        {
-            missing.push(c);
-        }
-    }
     missing.sort();
     missing.dedup();
     if !missing.is_empty() {
@@ -488,47 +677,7 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
             json!({ "columns": missing, "hint": "add these columns to the list, or change the template and the column settings" }),
         ));
     }
-    let skip = attr_str(a, "skipColumn");
-    let mut rows = Vec::new();
-    let mut skipped = 0u64;
-    let mut bad_rows = Vec::new();
-    for (line, row) in &table.rows {
-        if let Some(c) = &skip
-            && row.get(c).is_some_and(|v| recipients::is_skip_value(v))
-        {
-            skipped += 1;
-            continue;
-        }
-        let row = recipients::sanitize(row);
-        let check = (|| -> Result<(), String> {
-            let to =
-                recipients::addresses(&row, &attr_list(a, "toColumns"), &attr_list(a, "to"), "to")?;
-            recipients::addresses(&row, &attr_list(a, "ccColumns"), &attr_list(a, "cc"), "cc")?;
-            recipients::addresses(
-                &row,
-                &attr_list(a, "bccColumns"),
-                &attr_list(a, "bcc"),
-                "bcc",
-            )?;
-            if to.is_empty() {
-                return Err("no To address".into());
-            }
-            Ok(())
-        })();
-        match check {
-            Ok(()) => rows.push((*line, row)),
-            Err(e) => bad_rows.push(format!("line {line}: {e}")),
-        }
-    }
-    if !bad_rows.is_empty() {
-        let n = bad_rows.len();
-        bad_rows.truncate(20);
-        return Err(error(
-            "massmail.bad_rows",
-            &format!("{n} line(s) cannot be used"),
-            json!({ "lines": bad_rows, "hint": "fix these lines, or mark them in the skip column" }),
-        ));
-    }
+    let (rows, skipped) = list_rows(&table, &opts, Some(a))?;
     if rows.is_empty() {
         return Err(error(
             "massmail.no_rows",
@@ -543,17 +692,10 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
             json!({ "limit": MAX_ROWS, "hint": "split the list into several mailings" }),
         ));
     }
-    let room = room_of(&m.view).ok_or_else(|| {
-        error(
-            "massmail.bad_params",
-            "the room of the mailing is unknown",
-            json!({ "id": id, "hint": "read the mailing through the kernel" }),
-        )
-    })?;
+    let room = room_of_mailing(m)?;
     let count = rows.len() as u64;
-    let list_sha = sha256_hex(&bytes);
     let media_type = media.unwrap_or_else(|| {
-        match format.as_str() {
+        match opts.format.as_str() {
             "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             "ods" => "application/vnd.oasis.opendocument.spreadsheet",
             "json" => "application/json",
@@ -561,25 +703,91 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
         }
         .into()
     });
-    // the list as the mailing's content, by the caller; rows by the carrier
-    host.order(&json!([{ "op": "content", "id": id, "mediaType": media_type, "filename": filename, "upload": handle }]))?;
-    let mut ops = Vec::with_capacity(rows.len() * 2 + 1);
-    for (i, (line, row)) in rows.into_iter().enumerate() {
-        let r = format!("d{i}");
-        let values: Map<String, Value> = row
-            .into_iter()
-            .map(|(k, v)| (k, Value::String(v)))
-            .collect();
-        ops.push(json!({ "op": "create", "ref": r, "room": room, "types": { DELIVERY: {
-            "mailingId": id, "line": line, "seq": i + 1, "values": Value::Object(values).to_string(), "status": "pending" } } }));
-        ops.push(json!({ "op": "link", "reference": LINK_DELIVERY, "from": r, "to": id }));
+    // first write: the list as the mailing's content, in the caller's identity
+    let content = vec![
+        json!({ "op": "content", "id": id, "mediaType": media_type, "filename": filename, "upload": handle }),
+    ];
+    let version = version_of(&m.view);
+    if version.is_null() {
+        host.order(&Value::Array(content))?;
+    } else {
+        host.order(&json!({ "ops": content, "expectVersions": { id: version } }))?;
     }
+    // second write, as the carrier: the first rows and the attributes, at the version the
+    // content gave the mailing
+    let version = version_of(&host.get(id).map_err(|_| not_a_mailing(id))?);
+    let n = rows.len().min(LOAD_BATCH);
+    let mut ops = row_ops(id, &room, &rows, 0, n);
     ops.push(json!({ "op": "update", "id": id, "types": { MAILING: {
-        "columns": table.columns, "rows": count, "skipped": skipped, "listSha256": list_sha, "status": "draft" } } }));
-    host.order_as_system(&Value::Array(ops))?;
-    Ok(
-        json!({ "mailing": id, "rows": count, "skipped": skipped, "columns": table.columns, "fields": fields }),
-    )
+        "columns": table.columns, "rows": count, "skipped": skipped, "listSha256": sha256_hex(&bytes),
+        "listOptions": opts.to_json(), "loaded": n, "status": "draft" } } }));
+    order_expecting(host, id, &version, ops)?;
+    Ok(loaded_answer(
+        id,
+        count,
+        n as u64,
+        skipped,
+        &json!(table.columns),
+        &fields,
+    ))
+}
+
+/// A following call of `loadRecipients`: the next rows from the stored list.
+fn load_next(host: &dyn Host, m: &Loaded) -> Result<Value, String> {
+    let id = &m.id;
+    let a = &m.attrs;
+    let total = a.get("rows").and_then(Value::as_u64).unwrap_or(0);
+    // a mailing loaded in one call (before loading in portions) has no `loaded`: it is complete
+    let done = a.get("loaded").and_then(Value::as_u64).unwrap_or(total);
+    let skipped = a.get("skipped").and_then(Value::as_u64).unwrap_or(0);
+    let columns = a.get("columns").cloned().unwrap_or(Value::Null);
+    if done >= total {
+        return Ok(loaded_answer(
+            id,
+            total,
+            total,
+            skipped,
+            &columns,
+            &fields_or_none(m),
+        ));
+    }
+    let changed = |what: &str| {
+        error(
+            "massmail.changed",
+            what,
+            json!({ "id": id, "hint": "create a new mailing and load the list again" }),
+        )
+    };
+    let opts = attr_str(a, "listOptions")
+        .and_then(|s| ListOptions::from_json(&s))
+        .ok_or_else(|| changed("the reading options of the list are missing"))?;
+    let bytes = host.content(id)?;
+    if attr_str(a, "listSha256").as_deref() != Some(sha256_hex(&bytes).as_str()) {
+        return Err(changed(
+            "the list of the mailing changed while it was being loaded",
+        ));
+    }
+    let table = recipients::read_table(&bytes, &opts.format, opts.delimiter, opts.sheet.as_deref())
+        .map_err(bad_list)?;
+    let (rows, _) = list_rows(&table, &opts, None)?;
+    if rows.len() as u64 != total {
+        return Err(changed(
+            "the list gives another number of rows than when it was first read",
+        ));
+    }
+    let from = done as usize;
+    let to = (from + LOAD_BATCH).min(rows.len());
+    let mut ops = row_ops(id, &room_of_mailing(m)?, &rows, from, to);
+    ops.push(json!({ "op": "update", "id": id, "types": { MAILING: { "loaded": to } } }));
+    order_expecting(host, id, &version_of(&m.view), ops)?;
+    Ok(loaded_answer(
+        id,
+        total,
+        to as u64,
+        skipped,
+        &columns,
+        &fields_or_none(m),
+    ))
 }
 
 fn delivery_values(attrs: &Map<String, Value>) -> Row {
@@ -970,13 +1178,33 @@ const STATE_ATTRS: &[&str] = &[
     "rows",
     "skipped",
     "listSha256",
+    "sender",
+    "loaded",
+    "listOptions",
+    "handedSeq",
+    "handedAt",
+    "generator",
 ];
+
+/// Whether the list of a mailing is being loaded: some rows are there, not all (`0 < loaded <
+/// rows`). A mailing without `loaded` was loaded in one call.
+fn loading(a: &Map<String, Value>) -> bool {
+    match (
+        a.get("loaded").and_then(Value::as_u64),
+        a.get("rows").and_then(Value::as_u64),
+    ) {
+        (Some(l), Some(r)) => 0 < l && l < r,
+        _ => false,
+    }
+}
 
 /// `checkMailing` (hook, `hookOnly`): the state of a mailing is the module's. For everyone but the
 /// carrier `system`:
 /// - create: `status` only `draft`, `createdBy` only the caller, no other state attribute;
 /// - update: no state attribute, `fourEyes` not switched off, and only while the mailing is in
-///   `draft` or `rendering` (an approved or cancelled mailing is fixed);
+///   `draft` or `rendering` (an approved or cancelled mailing is fixed); while its list is being
+///   loaded (`0 < loaded < rows`) not the address columns, `skipColumn` or `attachmentColumn`
+///   (`massmail.loading`), on which the rows and their order depend;
 /// - link or unlink of `mailbox` or `letterhead`: only while the mailing is in `draft` or
 ///   `rendering`.
 pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -1038,6 +1266,15 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
                         "the mailing is approved or cancelled and cannot change",
                     ));
                 }
+                if loading(&cur)
+                    && let Some(k) = LIST_INPUTS.iter().find(|k| v.contains_key(**k))
+                {
+                    return Err(error(
+                        "massmail.loading",
+                        &format!("{k} cannot change while the list is being loaded"),
+                        json!({ "id": id, "attribute": k, "hint": "call loadRecipients until left is 0, then change it" }),
+                    ));
+                }
                 if cur.get("fourEyes").and_then(Value::as_bool) == Some(true)
                     && v.get("fourEyes").is_some_and(|f| f.as_bool() != Some(true))
                 {
@@ -1057,6 +1294,24 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
         _ => {}
     }
     Ok(json!({}))
+}
+
+/// `checkRow` (hook, `hookOnly`, phase `before` of `create`, `update` and `delete` of
+/// `massmail:Delivery`): rows are the module's. Only the carrier `system` creates, changes or
+/// deletes a row, in every state of the mailing; for everyone else the order is refused with
+/// `massmail.module_only`. Attaching and detaching the type run the same hooks and are refused
+/// too. Rows deleted with their mailing run no hooks of their own, so deleting a mailing deletes
+/// its rows.
+pub fn check_row(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    if host.is_system()? {
+        return Ok(json!({}));
+    }
+    let on = str_param(params, "on").unwrap_or_default();
+    Err(error(
+        "massmail.module_only",
+        "the rows of a mailing are written by the module only",
+        json!({ "id": params.get("id"), "on": on, "hint": "rows are fixed once loaded; to use another list, create a new mailing (deleting a mailing deletes its rows)" }),
+    ))
 }
 
 /// `cancel {id}`: stops a mailing. Only the mailing is written (`status = cancelled`); its rows

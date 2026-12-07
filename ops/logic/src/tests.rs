@@ -26,14 +26,18 @@ fn mailing_params() -> Value {
 
 const HEADER: &str = "to;cc;vorname;nachname;funktion;datum";
 
-/// A mailing created with `params` and the list `csv` loaded.
+/// A mailing created with `params` and the list `csv` loaded completely (as many calls of
+/// `loadRecipients` as it takes).
 fn with_list(h: &Fake, params: &Value, csv: &str) -> String {
     let id = create_mailing(h, params).unwrap()["mailing"]
         .as_str()
         .unwrap()
         .to_string();
     let up = h.upload(csv.as_bytes());
-    load_recipients(h, &json!({ "id": id, "upload": up })).unwrap();
+    let mut r = load_recipients(h, &json!({ "id": id, "upload": up })).unwrap();
+    while r["left"].as_u64().unwrap() > 0 {
+        r = load_recipients(h, &json!({ "id": id })).unwrap();
+    }
     id
 }
 
@@ -310,6 +314,222 @@ fn skip_column_leaves_rows_out() {
         (r["rows"].as_u64(), r["skipped"].as_u64()),
         (Some(1), Some(1))
     );
+}
+
+/// The rows of a mailing as `(seq, line, values)`, ordered by `seq`.
+fn rows_by_seq(h: &Fake, id: &str) -> Vec<(u64, u64, Value)> {
+    let mut out: Vec<(u64, u64, Value)> = deliveries(h)
+        .iter()
+        .map(|d| h.attrs(d, DELIVERY))
+        .filter(|a| a["mailingId"] == json!(id))
+        .map(|a| {
+            (
+                a["seq"].as_u64().unwrap(),
+                a["line"].as_u64().unwrap(),
+                serde_json::from_str(a["values"].as_str().unwrap()).unwrap(),
+            )
+        })
+        .collect();
+    out.sort_by_key(|r| r.0);
+    out
+}
+
+// 2000 rows in portions of 40; the first call writes 40 rows and the mailing twice.
+#[test]
+fn load_in_portions_of_40() {
+    let h = Fake::new();
+    let id = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let v0 = h.view(&id).unwrap()["_version"].as_i64().unwrap();
+    let up = h.upload(list_of(2000).as_bytes());
+    let before = h.k.borrow().orders.len();
+    let r = h
+        .job(|h| load_recipients(h, &json!({ "id": id, "upload": up })))
+        .unwrap();
+    assert_eq!(
+        (r["rows"].as_u64(), r["loaded"].as_u64(), r["left"].as_u64()),
+        (Some(2000), Some(40), Some(1960)),
+        "{r}"
+    );
+    assert!(r["fields"].as_array().is_some_and(|f| !f.is_empty()), "{r}");
+    // 40 rows and the mailing; the mailing twice: the content by the caller at the version read,
+    // then the attributes by the carrier at the version the content gave it
+    assert_eq!(*h.last_writes.borrow(), 41);
+    {
+        let k = h.k.borrow();
+        let orders = &k.orders[before..];
+        assert_eq!(orders.len(), 2);
+        let (sys, content) = &orders[0];
+        assert!(!*sys && content["ops"][0]["op"] == "content", "{content}");
+        assert_eq!(content["expectVersions"][&id], json!(v0));
+        let (sys, rows) = &orders[1];
+        assert!(*sys);
+        assert_eq!(rows["expectVersions"][&id], json!(v0 + 1));
+        let creates = rows["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["op"] == "create")
+            .count();
+        assert_eq!(creates, 40);
+    }
+    assert_eq!(h.view(&id).unwrap()["_version"], json!(v0 + 2));
+    let m = h.attrs(&id, MAILING);
+    assert_eq!(
+        (m["rows"].as_u64(), m["loaded"].as_u64()),
+        (Some(2000), Some(40))
+    );
+    let opts: Value = serde_json::from_str(m["listOptions"].as_str().unwrap()).unwrap();
+    assert_eq!(opts["format"], "csv");
+    assert_eq!(opts["toColumns"], json!(["to"]));
+    assert_eq!(opts["ccColumns"], json!(["cc"]));
+    // the rest, 40 per call, until left is 0
+    let mut calls = 1;
+    let mut left = 1960;
+    while left > 0 {
+        let r = h.job(|h| load_recipients(h, &json!({ "id": id }))).unwrap();
+        assert!(*h.last_writes.borrow() <= 41);
+        let l = r["left"].as_u64().unwrap();
+        assert_eq!(l, left - 40.min(left), "{r}");
+        left = l;
+        calls += 1;
+    }
+    assert_eq!(calls, 50);
+    let rows = rows_by_seq(&h, &id);
+    assert_eq!(rows.len(), 2000);
+    assert!(rows.iter().enumerate().all(|(i, r)| r.0 == i as u64 + 1));
+    let mut lines: Vec<u64> = rows.iter().map(|r| r.1).collect();
+    lines.sort();
+    lines.dedup();
+    assert_eq!(lines.len(), 2000, "no row twice");
+    assert_eq!(h.attrs(&id, MAILING)["loaded"], 2000);
+    // a further call writes nothing; a second list is refused
+    let r = h.job(|h| load_recipients(h, &json!({ "id": id }))).unwrap();
+    assert_eq!((r["left"].as_u64(), *h.last_writes.borrow()), (Some(0), 0));
+    let up = h.upload(list_of(3).as_bytes());
+    assert_eq!(
+        err_id(&load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap_err()),
+        "massmail.already_loaded"
+    );
+}
+
+// While the list is loaded, the mailing cannot be checked, and a changed list is refused.
+#[test]
+fn a_list_being_loaded_is_not_checked_and_must_not_change() {
+    let h = Fake::new();
+    let id = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let up = h.upload(list_of(100).as_bytes());
+    load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
+    assert_eq!(
+        err_id(&render_batch(&h, &json!({ "id": id })).unwrap_err()),
+        "massmail.loading"
+    );
+    // without upload before any list: the upload is missing
+    let other = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        err_id(&load_recipients(&h, &json!({ "id": other })).unwrap_err()),
+        "massmail.bad_params"
+    );
+    // the content of the mailing replaced in between
+    h.k.borrow_mut().objects.get_mut(&id).unwrap().content =
+        Some((list_of(101).into_bytes(), "text/csv".into()));
+    let n = deliveries(&h).len();
+    assert_eq!(
+        err_id(&load_recipients(&h, &json!({ "id": id })).unwrap_err()),
+        "massmail.changed"
+    );
+    assert_eq!(deliveries(&h).len(), n);
+}
+
+// Rows naming the same file follow each other; the following calls read
+// the list with the options of the first call, and the hook keeps those columns while loading.
+#[test]
+fn seq_puts_rows_with_the_same_file_together() {
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["attachmentColumn"] = json!("datei");
+    p["skipColumn"] = json!("senden");
+    let id = create_mailing(&h, &p).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let files = ["c.pdf", "", "./a.pdf", "a.pdf", "b.pdf", ""];
+    let mut csv = format!("{HEADER};datei;senden\n");
+    for i in 0..95 {
+        let skip = if i % 19 == 7 { "nein" } else { "ja" };
+        csv.push_str(&format!(
+            "r{i}@example.org;;\"R{i}\r\nzweite Zeile\";N{};;1;{};{skip}\n",
+            i % 4,
+            files[i % files.len()]
+        ));
+    }
+    let up = h.upload(csv.as_bytes());
+    let r = load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
+    assert_eq!(
+        (r["rows"].as_u64(), r["skipped"].as_u64()),
+        (Some(90), Some(5))
+    );
+    // while loading: the columns the rows depend on are fixed, the rest is not
+    for k in [
+        "toColumns",
+        "ccColumns",
+        "bccColumns",
+        "skipColumn",
+        "attachmentColumn",
+    ] {
+        let e = hook(&h, "update", &id, json!({ k: null })).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.loading", "{k}");
+    }
+    hook(
+        &h,
+        "update",
+        &id,
+        json!({ "subject": "Neu für {{ vorname }}" }),
+    )
+    .unwrap();
+    // changed past the hook anyway: the following calls keep the options of the first
+    set_attr(&h, &id, MAILING, "attachmentColumn", json!("nachname"));
+    set_attr(&h, &id, MAILING, "skipColumn", json!("vorname"));
+    let mut left = r["left"].as_u64().unwrap();
+    while left > 0 {
+        left = load_recipients(&h, &json!({ "id": id })).unwrap()["left"]
+            .as_u64()
+            .unwrap();
+    }
+    // loaded: the hook lets the columns change again
+    hook(&h, "update", &id, json!({ "attachmentColumn": "datei" })).unwrap();
+    let rows = rows_by_seq(&h, &id);
+    assert_eq!(rows.len(), 90);
+    assert!(rows.iter().enumerate().all(|(i, r)| r.0 == i as u64 + 1));
+    let file = |v: &Value| match v["datei"].as_str().unwrap() {
+        "" => None,
+        f => Some(f.trim_start_matches("./").to_string()),
+    };
+    // rows without a file first, then by file, within a file by line
+    let keys: Vec<(Option<String>, u64)> = rows.iter().map(|r| (file(&r.2), r.1)).collect();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    assert_eq!(keys, sorted);
+    assert_eq!(keys[0].0, None);
+    assert_eq!(keys[89].0.as_deref(), Some("c.pdf"));
+    // `./a.pdf` and `a.pdf` are the same file and lie together
+    let a: Vec<u64> = rows
+        .iter()
+        .filter(|r| file(&r.2).as_deref() == Some("a.pdf"))
+        .map(|r| r.0)
+        .collect();
+    assert!(a.windows(2).all(|w| w[1] == w[0] + 1), "{a:?}");
+    // line breaks in a cell are kept
+    assert_eq!(rows[0].2["vorname"].as_str().unwrap().lines().count(), 2);
+    assert!(!rows[0].2["vorname"].as_str().unwrap().contains('\r'));
 }
 
 // Test 18: preview returns the parts and the size, no message, and stores nothing.
@@ -963,6 +1183,12 @@ fn the_hook_keeps_the_state_of_a_mailing() {
         "dispatcher",
         "rows",
         "listSha256",
+        "sender",
+        "loaded",
+        "listOptions",
+        "handedSeq",
+        "handedAt",
+        "generator",
     ] {
         let e = hook(&h, "update", &id, json!({ k: "x" })).unwrap_err();
         assert_eq!(err_id(&e), "massmail.mailing_fixed", "{k}");
@@ -1033,6 +1259,116 @@ fn the_hook_keeps_the_state_of_a_mailing() {
     );
     // an update of another type of the object is not the hook's business
     check_mailing(&h, &json!({ "phase": "before", "on": "update", "type": MAILING, "id": id, "op": { "op": "update", "id": id, "types": { "base:Tagged": { "tags": ["a"] } } } })).unwrap();
+}
+
+fn row_hook(h: &Fake, on: &str, op: Value) -> Result<Value, String> {
+    let id = op["id"].as_str().unwrap_or("new").to_string();
+    check_row(
+        h,
+        &json!({ "phase": "before", "on": on, "type": DELIVERY, "id": id, "op": op }),
+    )
+}
+
+// checkRow: only the carrier creates, changes or deletes a row, before and after the
+// approval; attaching and detaching the type are refused the same way.
+#[test]
+fn the_hook_keeps_the_rows_of_a_mailing() {
+    let h = Fake::new();
+    let id = rendered(&h);
+    let d = deliveries(&h)[0].clone();
+    let attempts = || {
+        vec![
+            (
+                "create",
+                json!({ "op": "create", "ref": "x", "room": "r1", "types": { DELIVERY: { "mailingId": id, "seq": 1, "status": "rendered" } } }),
+            ),
+            (
+                "create",
+                json!({ "op": "attach", "id": "mb1", "types": { DELIVERY: { "mailingId": id, "seq": 3 } } }),
+            ),
+            (
+                "update",
+                json!({ "op": "update", "id": d, "types": { DELIVERY: { "values": "{\"to\":\"x@example.org\"}" } } }),
+            ),
+            ("delete", json!({ "op": "delete", "id": d })),
+            (
+                "delete",
+                json!({ "op": "detach", "id": d, "type": DELIVERY }),
+            ),
+        ]
+    };
+    for who in ["acct-author", "acct-other"] {
+        *h.me.borrow_mut() = who.into();
+        for (on, op) in attempts() {
+            let e = row_hook(&h, on, op.clone()).unwrap_err();
+            assert_eq!(err_id(&e), "massmail.module_only", "{who} {op}");
+            assert_eq!(status("massmail.module_only"), 409);
+        }
+    }
+    *h.me.borrow_mut() = CARRIER.into();
+    for (on, op) in attempts() {
+        row_hook(&h, on, op).unwrap();
+    }
+    // approved: still only the carrier
+    *h.me.borrow_mut() = "acct-author".into();
+    approve(&h, &json!({ "id": id, "count": 2 })).unwrap();
+    for (on, op) in attempts() {
+        assert_eq!(
+            err_id(&row_hook(&h, on, op).unwrap_err()),
+            "massmail.module_only"
+        );
+    }
+    *h.me.borrow_mut() = CARRIER.into();
+    for (on, op) in attempts() {
+        row_hook(&h, on, op).unwrap();
+    }
+}
+
+// checkRow through the fake kernel: with the hooks of the declaration running, the
+// module's own operations pass them, a person writing a row directly does not.
+#[test]
+fn the_kernel_runs_check_row_and_the_module_passes_it() {
+    let h = Fake::new();
+    for on in ["create", "update", "delete"] {
+        h.hook(DELIVERY, on, check_row);
+    }
+    h.hook(MAILING, "create", check_mailing);
+    h.hook(MAILING, "update", check_mailing);
+    let id = with_list(&h, &mailing_params(), &list_of(45));
+    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    assert_eq!(by_status(&h, "rendered").len(), 45);
+    // a change resets the rows: the carrier writes them again
+    set_attr(&h, &id, MAILING, "subject", json!("Neu für {{ vorname }}"));
+    loop {
+        let r = render_batch(&h, &json!({ "id": id })).unwrap();
+        if r["left"] == 0 && r.get("restarted").is_none() {
+            break;
+        }
+    }
+    assert_eq!(by_status(&h, "rendered").len(), 45);
+    approve(&h, &json!({ "id": id, "count": 45 })).unwrap();
+    let d = deliveries(&h)[0].clone();
+    let before = h.attrs(&d, DELIVERY);
+    for ops in [
+        json!([{ "op": "update", "id": d, "types": { DELIVERY: { "values": "{\"to\":\"x@example.org\"}" } } }]),
+        json!([{ "op": "delete", "id": d }]),
+        json!([
+            { "op": "create", "ref": "x", "room": "r1", "types": { DELIVERY: { "mailingId": id, "seq": 46, "status": "rendered" } } },
+            { "op": "link", "reference": LINK_DELIVERY, "from": "x", "to": id },
+        ]),
+    ] {
+        let e = h.job(|h| h.order(&ops)).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.module_only", "{ops}");
+    }
+    assert_eq!(h.attrs(&d, DELIVERY), before);
+    assert_eq!(deliveries(&h).len(), 45);
+    // the carrier may
+    h.job(|h| {
+        h.order_as_system(
+            &json!([{ "op": "update", "id": d, "types": { DELIVERY: { "error": "x" } } }]),
+        )
+    })
+    .unwrap();
 }
 
 // Test 13 (first call): cancel writes only the mailing and does not call mail.
@@ -1149,7 +1485,16 @@ fn the_declaration_fits_kernel_0_12() {
     }
     assert!(!delivery.contains("@hasContent"));
     assert!(module.contains("handFailed"));
+    // from step 3: the hook checkRow on create, update and delete of a row, run as a hook only
+    for on in ["create", "update", "delete"] {
+        let line = format!(
+            "{{ type: \"massmail:Delivery\", on: \"{on}\", phase: \"before\", op: \"checkRow\" }}"
+        );
+        assert!(module.contains(&line), "no hook {line}");
+    }
+    assert!(module.contains("{ name: \"checkRow\", impersonates: [\"system\"], hookOnly: true }"));
 }
+
 // The fake kernel itself: what later tests rely on.
 
 /// A mailing as `mail` sees it when it is released: approved, dispatched by the caller.
