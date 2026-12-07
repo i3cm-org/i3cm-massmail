@@ -1,7 +1,5 @@
 # i3cm-massmail
 
-Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
-
 **i3cm brings agentic work to systems of record.** AI agents are fast, flexible and productive. Business software has to be traceable, true to its data and reliable. i3cm joins the two. Every change is a transaction and creates a new version, nothing is overwritten, and every state can be traced and restored. That makes it safe to let agents work directly on the data a business depends on. The same base scales from one person's knowledge store to replacing an ERP.
 
 **Agents work the way they already do.** Today's agents are at home with Unix tools and file systems: `ls`, `cat`, `grep`, `find`, editors and pipes. i3cm meets them there instead of inventing a protocol of their own. The data appears as a file system, and Unix tools read and write it, with the same rights and the same versioning as the API. Agents need no adapter and no training on a new interface, so they work at full speed; our current tests confirm this.
@@ -23,19 +21,17 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 Mail merge module for [i3cm](https://github.com/i3cm-org/i3cm-base), namespace `massmail:`.
 
 A mailing combines a template, a letterhead and a list of recipients into one mail per row of the
-list. The module checks the list, builds every mail, shows previews, and lets a person approve the
-mailing; nothing is queued for sending before that approval, and an agent cannot give it. A sending
-drone delivers the queued mails, and the event reader in `crates/ses-events` records what Amazon SES
-reports afterwards (deliveries, bounces, complaints).
+list. The module checks the list, checks every mail as the `mail` module will take it, shows
+previews, and lets a person approve the mailing; nothing is handed over for sending before that
+approval, and an agent cannot give it.
 
-What is described above is on `main`: module version `0.1.0`, built against kernel `v0.11.3`, not
-released yet.
-
-**Planned (next milestone)**, specified and not built: the module becomes a thin layer over the
-`mail` module. The approved mails are handed to `mail:sendRendered` in packages, in the identity
-of the person who approved, and are built with the kernel's mail merge (`i3cm-text`, feature
-`merge`). The own sending queue and the SES events leave the module; for the events a new module,
-`mail-ses`, is built. See [docs/architecture.md](docs/architecture.md#next-milestone) and the
+**Work in progress.** The module is becoming a thin layer over the `mail` module. Built: the mails
+are checked with the kernel's mail merge (`i3cm-text`, feature `merge`), the module stores no
+message, and its own sending queue and the SES events are gone. **Not built yet:** handing the
+approved mails to `mail:sendRendered` in packages, in the identity of the person who approved. Until
+then an approved mailing is not sent. Module version `0.1.0`, built against kernel 0.12, not
+released yet. For the SES events a new module, `mail-ses`, is planned; the old event reader in
+`crates/ses-events` is kept only as its starting point. See [docs/architecture.md](docs/architecture.md#next-milestone) and the
 [planned interface](docs/developer/operations.md#planned-interface-next-milestone). The letterhead
 becomes an object shared with single mails in a later milestone.
 
@@ -43,7 +39,7 @@ becomes an object shared with single mails in a later milestone.
 |---|---|
 | Understand how it works | [docs/architecture.md](docs/architecture.md), [docs/decisions/](docs/decisions/README.md) |
 | Set up mailings and rights in a tenant | [docs/tenant-admin/README.md](docs/tenant-admin/README.md) |
-| Run the module and the event reader | [docs/operator/README.md](docs/operator/README.md) |
+| Run the module | [docs/operator/README.md](docs/operator/README.md) |
 | Call the operations, read the types | [docs/developer/types.md](docs/developer/types.md), [docs/developer/operations.md](docs/developer/operations.md) |
 | Write a template, a letterhead, a list | [docs/developer/templates.md](docs/developer/templates.md) |
 | Try it, call by call with `curl` | [docs/developer/walkthrough.md](docs/developer/walkthrough.md) with [examples/club-invitation](examples/club-invitation/README.md) |

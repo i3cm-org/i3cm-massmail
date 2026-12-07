@@ -11,7 +11,7 @@ A mailing passes from draft over built to approved and sent. If authors could wr
 
 1. The state attributes of a mailing, the deliveries, the approvals and the events are written by the module's operations only, as the module's carrier, after their own checks.
 2. A hook on the mailing refuses these attributes from everyone else, keeps `fourEyes` on once set, and refuses any change to an approved or cancelled mailing, its mailbox and its letterhead.
-3. People and drones get read rights and only the narrow rights the operations ask for. In the current implementation (on `main`) two of these are real write rights (the sending drone on queued deliveries, the event drone on events), so their holders can write past the operations; both go away with [0005](0005-a-thin-layer-over-mail.md) and [0006](0006-provider-events-in-their-own-module.md).
+3. People and drones get read rights and only the narrow rights the operations ask for. Up to version 0.1.0 two of these were real write rights (the sending drone on queued deliveries, the event drone on events), so their holders could write past the operations; both are gone with [0005](0005-a-thin-layer-over-mail.md) and [0006](0006-provider-events-in-their-own-module.md).
 
 ## Alternatives considered
 

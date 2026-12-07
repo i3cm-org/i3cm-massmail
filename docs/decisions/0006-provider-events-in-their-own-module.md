@@ -1,6 +1,6 @@
 # 0006 — Provider events in a module of their own
 
-- Status: accepted (implementation planned)
+- Status: accepted (partly built: the events have left this module; the module `mail-ses` is planned)
 - Date: 2026-12-05
 
 ## Context

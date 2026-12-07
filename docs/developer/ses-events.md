@@ -1,13 +1,15 @@
 # The SES event reader
 
-`i3cm-ses-events` ([`crates/ses-events`](../../crates/ses-events)) records what Amazon SES reports
-after sending at the deliveries of the module. It is a drone: a separate program with its own
-account in the tenant.
+`i3cm-ses-events` ([`crates/ses-events`](../../crates/ses-events)) recorded what Amazon SES
+reported after sending at the deliveries of the module. It is a drone: a separate program with its
+own account in the tenant.
 
-**Planned (next milestone):** events leave this module. A new module, `mail-ses`, is built for
-them, with its own type, operation and drone; it records events for the `mail:Mail` instead of a
-delivery. Only the parsing code of this reader is carried over
-([architecture](../architecture.md#the-module-mail-ses)).
+**It no longer works against this module.** The events have left it: `massmail:recordEvent`,
+`massmail:Event` and the profile `massmail:eventSink` are gone. A new module, `mail-ses`, is
+planned for the events, with its own type, operation and drone; it records events for the
+`mail:Mail` instead of a row. Only the parsing code of this reader is carried over
+([architecture](../architecture.md#the-module-mail-ses)). The rest of this page describes the
+reader as it was built, for that work.
 
 ## How events reach it
 
@@ -82,7 +84,7 @@ i3cm-ses-events --dry-run FILE
 
 | Option | Meaning |
 |---|---|
-| `--server` | Base URL of the kernel. It must be `https`; `http` is accepted only for `localhost` and `127.0.0.1` |
+| `--server` | Base URL of the kernel. It must be `https`; `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]` |
 | `--token-file` | The file with the drone's token; its account needs the profile `massmail:eventSink`. On Unix the reader refuses a file that group or others can read: `chmod 600` it. An empty or unreadable file is refused as well |
 | `--queue-url` | The SQS queue; `--region` if it cannot be read from the URL |
 | `--wait` | Long-poll time per receive, 0 to 20 seconds (default 20) |

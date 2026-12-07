@@ -1,8 +1,8 @@
 # Templates and lists
 
 How the subject, the body and the letterhead of a mailing are written, and what the recipient list
-must look like. This describes what is on `main`; the notes at the end name what the next
-milestone changes.
+must look like. This describes what is built; the notes at the end name what the next
+milestone still changes.
 
 ## Placeholders
 
@@ -61,9 +61,8 @@ Nothing is fetched from the network when a mail is built. Every file a template 
 |---|---|
 | `<img src="logo.png">` or `![Logo](logo.png)` | `name: "logo.png"`, `role: "asset"`; embedded in the mail (or linked, with `images: "link"`) |
 | `<link rel="stylesheet" href="style.css">` | `name: "style.css"`, `role: "asset"`; the rules are written into the elements, as mail programs need it |
-| a font used by text in an SVG image | `name` ending in `.ttf`, `.otf` or `.ttc`, `role: "asset"` |
-| a file for every mail | `role: "attachment"` |
-| a file for some rows | `role: "file"`; the row names it in the column given as `attachmentColumn` |
+| a file for every mail | `role: "attachment"`; in the mail it is called by the file name of its content, else by `name` (with a warning) |
+| a file for some rows | `role: "file"`; the row names it in the column given as `attachmentColumn`; in the mail it is called by the file name of its content, which it must have |
 
 - `logo.png`, `./logo.png` and `/logo.png` name the same asset. An asset of the mailing wins over
   one of the letterhead with the same name.
@@ -71,14 +70,15 @@ Nothing is fetched from the network when a mail is built. Every file a template 
   linked to it (`massmail:Asset.mailing` or `massmail:Asset.letterhead`).
 - A reference to `http://` or `https://` is an error, unless the mailing has `images: "link"`.
 - Scripts and other active content are removed from the HTML; `warnings` of `preview` and of the
-  delivery say what was removed or looks wrong (a missing `alt` text, an HTML part above 102 KB).
-- SVG images are converted to PNG.
+  row say what was removed or looks wrong (a missing `alt` text, an HTML part above 102 KB).
+- SVG images are refused: the row fails with `renderFailed`, because the `mail` module does not
+  take them.
 
 ## Recipients
 
 | Setting of the mailing | Meaning |
 |---|---|
-| `toColumns`, `ccColumns`, `bccColumns` | Columns that hold addresses. A cell may hold several, separated by `;` |
+| `toColumns`, `ccColumns`, `bccColumns` | Columns that hold addresses. A cell may hold several, separated by `,` or `;`, each bare or as `Name <address>` |
 | `to`, `cc`, `bcc` | Addresses every mail goes to as well |
 | `skipColumn` | A row with `nein`, `no`, `false` or `0` in this column is left out |
 | `attachmentColumn` | The column that names an asset of role `file` to attach; an empty cell attaches nothing |
@@ -101,6 +101,6 @@ mark them in the skip column.
 ## What the next milestone changes
 
 **Planned (next milestone):** the template language stays. Line breaks inside a cell are kept, and
-a template decides what to do with them (as line breaks or as one line). SVG images are refused at
-their row instead of converted. The file name of an attachment in the mail is the file name of the
-asset's content, not its `name`. Address cells may also be separated by `,`.
+a template decides what to do with them (as line breaks or as one line). (Built already: SVG
+images are refused, attachments are called by the file name of their content, and address cells
+may be separated by `,`.)

@@ -5,7 +5,7 @@
 
 ## Context
 
-When the module becomes a layer over `mail` ([0005](0005-a-thin-layer-over-mail.md)), someone has to call `mail:sendRendered` for every package of an approved mailing. `mail` checks at each call that the mailing is approved, that the caller is the mailing's `dispatcher` and that the caller may create mails in the room of the mailbox. The current implementation (on `main`) has a profile `dispatcher` for a separate sending account, with a write right under a condition.
+When the module becomes a layer over `mail` ([0005](0005-a-thin-layer-over-mail.md)), someone has to call `mail:sendRendered` for every package of an approved mailing. `mail` checks at each call that the mailing is approved, that the caller is the mailing's `dispatcher` and that the caller may create mails in the room of the mailbox. Version 0.1.0 had a profile `dispatcher` for a separate sending account, with a write right under a condition.
 
 ## Decision
 

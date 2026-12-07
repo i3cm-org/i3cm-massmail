@@ -5,8 +5,8 @@ module's room `massmail`. The declaration is [`i3cm/types/massmail.ts`](../../i3
 Attributes marked *(module)* are written only by the module's operations; the hook `checkMailing`
 refuses them from anyone else.
 
-The tables describe what is on `main`. **Planned (next milestone)** notes name what the next
-milestone changes; the whole planned interface is in
+The tables describe what is built. **Planned (next milestone)** notes name what is declared or
+specified and not used yet; the whole planned interface is in
 [operations.md](operations.md#planned-interface-next-milestone).
 
 ## `massmail:Mailing`
@@ -26,22 +26,22 @@ One template sent to every row of a recipient list. Its content is the recipient
 | `textWidth` | int? | Line width of a derived text part |
 | `fromName` | string? | Display name of the sender; the address is the mailbox's |
 | `replyTo` | string[]? | Reply-To addresses |
-| `onBehalfOf` | string? | Address put into `From` while the mailbox's address becomes `Sender`. **Planned (next milestone):** removed |
 | `to`, `cc`, `bcc` | string[]? | Fixed recipients of every mail (Bcc only in the envelope). A mailing needs `to` or `toColumns` |
-| `toColumns`, `ccColumns`, `bccColumns` | string[]? | Columns of the list that hold addresses (several per cell, separated by `;`) |
+| `toColumns`, `ccColumns`, `bccColumns` | string[]? | Columns of the list that hold addresses (several per cell, separated by `,` or `;`, each bare or as `Name <address>`) |
 | `skipColumn` | string? | A row with `nein`, `no`, `false` or `0` there is left out |
 | `attachmentColumn` | string? | Column naming an asset (role `file`) to attach to that row's mail |
-| `sesConfigurationSet` | string? | Adds the Amazon SES headers: the configuration set and the tags `massmail-mailing` and `massmail-delivery` |
-| `redirectTo` | string? | Test mode: every mail goes to this one address, its subject marked `[TEST to …]` |
-| `maxMailSizeKb` | int? | Largest mail in KiB: default 5120, accepted up to 40960. Above 16384 (16 MiB) a mail cannot be stored and the whole `renderBatch` call fails, see [limits](../architecture.md#limits). **Planned (next milestone):** at most 2048 |
+| `sesConfigurationSet` | string? | Adds the header `X-SES-MESSAGE-TAGS` with the tags `massmail-mailing` (the mailing) and `massmail-delivery` (the row) to every mail; the configuration set itself is chosen by `mail` |
+| `redirectTo` | string? | Test mode: every mail goes to this one address, its subject marked `[TEST to …]`; the original recipients go into the header `X-Massmail-Original-Recipients` (at most 900 characters, cut at an address) |
+| `maxMailSizeKb` | int? | Largest mail in KiB, 1 to 2048 (default 2048), counted as `mail` counts it, see [limits](../architecture.md#limits) |
 | `fourEyes` | boolean? | The author may not approve; once on, it stays on |
 | `status` | `draft` \| `rendering` \| `approved` \| `cancelled`, indexed *(module)* | See [architecture](../architecture.md#the-life-of-a-mailing) |
 | `createdBy` | string *(module)* | Account that created the mailing |
 | `columns`, `rows`, `skipped`, `listSha256` | *(module)* | The loaded list: its columns, rows used, rows skipped, SHA-256 |
 | `renderedHash` | string *(module)* | Fingerprint of everything the built mails came from |
 | `approvedBy`, `approvedAt` | *(module)* | Who approved, when |
-| `dispatcher` | string? *(module)* | Reserved; nothing sets it today. **Planned (next milestone):** the account of the person who approved, the only one that may hand the mails over; `mail:sendRendered` checks it |
-| `mailbox` | reference to `mail:Mailbox` | The mailbox the mailing is sent from; its `smtpAccount`, else `account`, is the sender address |
+| `dispatcher` | string? *(module)* | Reserved; nothing sets it yet. **Planned (next milestone):** the account of the person who approved, the only one that may hand the mails over; `mail:sendRendered` checks it |
+| `sender`, `loaded`, `listOptions`, `handedSeq`, `handedAt`, `generator` | *(module)* | Declared, not written yet. **Planned (next milestone):** the sender address at approval, the rows loaded so far, the reading options of the list, the last row handed over and when, the generator that hands over |
+| `mailbox` | reference to `mail:Mailbox` | The mailbox the mailing is sent from; the first of its `sendFrom`, `smtpAccount` and `account` that is set is the sender address, as `mail` takes it |
 | `letterhead` | reference to `massmail:Letterhead`? | The frame of every mail |
 
 ## `massmail:Letterhead`
@@ -71,38 +71,32 @@ mailing or letterhead and the asset is linked to it.
 
 ## `massmail:Delivery`
 
-One mail of a mailing: one row of the list. Its content is the built message (`message/rfc822`).
-Created by the module only and written through its operations (the profile `dispatcher` is the
-exception, see the `status` row).
+One row of the list and the check of its mail. It has no content: the message is written by the
+`mail` module when the row is handed over. Created and written by the module only (profile
+`keeper` of its carrier).
 
 | Attribute | Type | Meaning |
 |---|---|---|
 | `mailingId` | string, indexed | The mailing |
 | `line`, `values` | int, JSON | Line in the list and the row (column → value) |
-| `rcpt` | string[] | Envelope recipients |
-| `status` | indexed *(module)* | `pending` → `rendered` or `renderFailed` → `queued` → `sent` or `failed`; or `cancelled`. The profile `dispatcher` can write a queued delivery directly, see [who writes what](../architecture.md#who-writes-what) |
-| `renderError`, `warnings` | string? | Why building failed; what building noticed |
-| `messageId`, `subject`, `bytes` | | Of the built mail; the Message-ID stays the same on every `sendJob` |
-| `queuedAt`, `retryAfter`, `sendAttempts`, `sendError`, `smtpResponse`, `sentAt` | | The sending drone's reports; `sendAttempts` counts them, without an upper limit |
-| `outcome`, `outcomeAt` | `delivered` \| `bounced` \| `complained` | What the provider reported later; the strongest wins. **Planned (next milestone):** removed; the outcome is an attribute of the events of the module `mail-ses` |
+| `seq` | int, indexed | Order of the row: 1, 2, … in the order of the list; rows are checked and handed over in this order |
+| `status` | indexed *(module)* | `pending` → `rendered` or `renderFailed`; `failed` when `mail` refused the row at the hand-over (planned) |
+| `renderError`, `warnings` | string? | Why the check failed; what the check noticed |
+| `subject`, `bytes` | | Subject and size of the checked mail, the size as `mail` counts it |
+| `file` | string?, indexed | The per-row attachment (`attachmentColumn`), normalized |
+| `partsHash` | string? | SHA-256 of the parts as checked: subject, recipients, HTML, text, images, attachments, headers |
+| `error` | string? | Why `mail` refused the row at the hand-over (planned) |
 | `mailing` | part of | The mailing |
 
-**Planned (next milestone):** the object stays one per row of the list, under the same type name,
-but is no longer a delivery. It loses its content and the sending attributes (`messageId`,
-`queuedAt`, `retryAfter`, `sendAttempts`, `sendError`, `smtpResponse`, `sentAt`) and the statuses
-`queued`, `sent` and `cancelled`; `failed` then means that the hand-over of the row failed. New
-are `seq` (the order of the hand-over), `partsHash` (the hash of the parts checked before the
-approval), `file` (the per-row attachment) and `error`. The mail itself is a `mail:Mail` of the
-`mail` module, which names the mailing in `campaign` and the row in `campaignKey`. The mailing
-gets `sender`, `loaded`, `listOptions`, `handedSeq`, `handedAt` and `generator`, all written by
-the module only.
+The mail itself will be a `mail:Mail` of the `mail` module, which names the mailing in `campaign`
+and the row in `campaignKey`.
 
 ## `massmail:Approval`
 
 The confirmation that a mailing may be sent, created by `approve` in the approver's identity: the
-right to create it is the right to approve. **Planned (next milestone):** the approval becomes an
-object with a plain reference to its mailing instead of a part of it, so that rights on the
-mailing do not reach the approval.
+right to create it is the right to approve. It refers to its mailing with a plain reference, not
+as a part of it, so that rights on the mailing do not reach the approval. **Planned (next
+milestone):** the hashes of the rows it approves (`rowHashes`) and a hook that checks them.
 
 | Attribute | Type | Meaning |
 |---|---|---|
@@ -110,21 +104,10 @@ mailing do not reach the approval.
 | `count` | int | Number of mails approved |
 | `fingerprint` | string? | `renderedHash` at the time of approval |
 | `at` | datetime | When |
-| `mailing` | part of | The mailing |
+| `mailing` | reference to `massmail:Mailing` | The mailing |
 
-## `massmail:Event`
+## Removed: `massmail:Event`
 
-What the mail provider reported about a delivery (Amazon SES over SNS and SQS). Meant to be
-created by `recordEvent` only; the profile `eventSink` carries a plain create right, so its holder
-can also create events directly ([who writes what](../architecture.md#who-writes-what)).
-**Planned (next milestone):** removed from this module. The new module `mail-ses` brings a type
-of its own, `mail-ses:Event`, which refers to the `mail:Mail` instead of a delivery.
-
-| Attribute | Type | Meaning |
-|---|---|---|
-| `deliveryId` | string, indexed | The delivery |
-| `kind` | `delivery` \| `bounce` \| `complaint` \| `reject` \| `deliveryDelay` \| `send` \| `open` \| `click` \| `renderingFailure` | As SES names it |
-| `eventKey` | string, indexed | Identifies the report; one report is recorded once. The event reader passes the SNS message id, with raw message delivery the SQS message id. Indexed, not unique: `recordEvent` looks for the key before it writes |
-| `at` | datetime | When it happened |
-| `subType`, `recipients`, `diagnostic`, `providerMessageId` | | Bounce or complaint type, the recipients concerned, the provider's text and message id |
-| `delivery` | part of | The delivery |
+The type of the provider's reports is gone, with `recordEvent`, the profile `eventSink` and the
+filters `bounced` and `complained`. The planned module `mail-ses` brings a type of its own,
+`mail-ses:Event`, which refers to the `mail:Mail` instead of a row.

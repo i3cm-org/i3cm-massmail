@@ -8,35 +8,25 @@ rights apply in the room `massmail` and below.
 
 | Profile | For | May |
 |---|---|---|
-| `massmail:reader` | anyone who should see mailings | Read mailings, letterheads, assets, deliveries, events and approvals |
-| `massmail:author` | people and agents who prepare mailings | Everything of `reader`; create, change and delete mailings, letterheads and assets; load lists, build, preview, cancel. **Not** approve |
-| `massmail:approver` | people who release mailings | Everything of `reader`; approve |
-| `massmail:dispatcher` | the sending drone only | Read mailings and deliveries; write deliveries while they are queued (see below) |
-| `massmail:eventSink` | the event reader only | Read deliveries and events; create events (see below) |
+| `massmail:reader` | persons who should see mailings | Read mailings, letterheads, assets, rows and approvals |
+| `massmail:author` | persons who prepare mailings | Everything of `reader`; create, change and delete mailings, letterheads and assets; load lists, check, preview, cancel. **Not** approve |
+| `massmail:approver` | persons who release mailings | Everything of `reader`; approve |
 | `massmail:keeper` | nobody | Held by the module's carrier `system` only |
 
-An author also needs read on the mailbox a mailing is sent from (`mail:mailboxUser`); the sending
-drone needs the mailbox's SMTP access (`mail:dispatcher`).
-
-**Two profiles write past the module.** Everything else in a mailing is written by the module's
-operations only, but these two carry a write right of their own:
-
-- `massmail:dispatcher` may write any attribute and the content of a delivery while it is queued,
-  not only report on it: the recipients and the message of a mail that is about to go out.
-- `massmail:eventSink` may create events directly, without the checks of `recordEvent`.
-
-Give each to exactly one drone account and to no person, agent or group. Both profiles go away
-with the next milestone.
+Each profile says whom it is for (`assign`): `reader`, `author` and `approver` are given to
+persons, `keeper` to an account. An author also needs read on the mailbox a mailing is sent from
+(`mail:mailboxUser`). The state of a mailing and its rows is written by the module's operations
+only.
 
 ## The approval
 
-Nothing is queued for sending until a person approves the mailing:
+Nothing is handed over for sending until a person approves the mailing:
 
 - **Only persons approve.** `approve` refuses agents and drones (`massmail.human_required`), even
   when they hold `approver`. Give `approver` to people who check what goes out.
-- **The approval is bound to what was built.** It names the number of mails and the fingerprint of
-  template, letterhead, assets, list and mailbox. A change after building makes `approve` refuse
-  until the mails are built again.
+- **The approval is bound to what was checked.** It names the number of mails and the fingerprint
+  of template, letterhead, assets, list and the sender address of the mailbox. A change after
+  checking makes `approve` refuse until the mails are checked again.
 - **Four eyes.** With `fourEyes` on a mailing its author may not approve it; once on, it stays on.
 - **Fixed after approval.** An approved or cancelled mailing, its mailbox and its letterhead cannot
   change.
@@ -54,14 +44,15 @@ With the sample in [`examples/club-invitation`](../../examples/club-invitation):
    `toColumns: ["to"]`, `ccColumns: ["cc"]`.
 3. Upload `recipients.csv` and call `loadRecipients`.
 4. `preview` a line, then `renderBatch` until `left` is 0, then `progress`.
-5. A person with `approver` calls `approve` with the number of built mails.
+5. A person with `approver` calls `approve` with the number of checked mails. Nothing is sent yet:
+   the hand-over to `mail` is planned.
 
 [developer/walkthrough.md](../developer/walkthrough.md) has every step as a `curl` call,
 [developer/templates.md](../developer/templates.md) explains templates, letterheads and lists.
 
 ## Next milestone
 
-**Planned (next milestone)**, not on `main`
+**Planned (next milestone)**, not built yet
 ([architecture](../architecture.md#next-milestone)):
 
 - Approved mails are handed to the `mail` module and appear there as mails of the mailbox.
@@ -72,8 +63,8 @@ With the sample in [`examples/club-invitation`](../../examples/club-invitation):
   these rights or the account is deactivated while a mailing is going out, the hand-over stops;
   what should happen then (another approver takes over, or cancel and start again) is not decided
   yet.
-- The profiles `massmail:dispatcher` and `massmail:eventSink` are removed. The sending drone needs
-  only its access at `mail`; events are recorded by the new module `mail-ses` with profiles of its
-  own.
+- The sending drone needs only its access at `mail`; events are recorded by the new module
+  `mail-ses` with profiles of its own. (The profiles `massmail:dispatcher` and
+  `massmail:eventSink` are removed already.)
 - The letterhead stays an object of this module. Making it an object shared with single mails is
   work of a **later milestone**.

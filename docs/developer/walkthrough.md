@@ -1,7 +1,8 @@
 # A mailing, call by call
 
 The sample in [`examples/club-invitation`](../../examples/club-invitation) from the first upload to
-the approval, with `curl` and [`jq`](https://jqlang.github.io/jq/). It uses what is on `main`.
+the approval, with `curl` and [`jq`](https://jqlang.github.io/jq/). It uses what is built; the
+hand-over to the `mail` module after the approval is not built yet, so nothing is sent.
 
 You need:
 
@@ -9,7 +10,8 @@ You need:
 - `SERVER`, the base URL of the kernel, and `TOKEN`, a token of an account with the profiles
   `massmail:author` and `mail:mailboxUser`;
 - `TOKEN_PERSON`, a token of a person with `massmail:approver` (an agent cannot approve);
-- `MAILBOX`, the id of a `mail:Mailbox` whose `smtpAccount` or `account` is the sender address.
+- `MAILBOX`, the id of a `mail:Mailbox` whose `sendFrom`, `smtpAccount` or `account` (the first
+  that is set) is the sender address.
 
 ```sh
 cd examples/club-invitation
@@ -87,10 +89,14 @@ op loadRecipients "{\"id\": \"$MAILING\", \"upload\": \"$LIST\", \"filename\": \
 ## 4. `preview`
 
 ```sh
-op preview "{\"id\": \"$MAILING\", \"line\": 2}" | jq '{subject, rcpt, bytes, warnings}'
+op preview "{\"id\": \"$MAILING\", \"line\": 2}" | jq '{subject, to, cc, bcc, attachments, size, warnings}'
 op preview "{\"id\": \"$MAILING\", \"line\": 2}" | jq -r .html > preview.html
-op preview "{\"id\": \"$MAILING\", \"line\": 2}" | jq -r .eml | base64 -d > preview.eml
+op preview "{\"id\": \"$MAILING\", \"line\": 2}" | jq -r .text
 ```
+
+`images` lists the inline images (`cid`, `filename`, `mediaType`, `bytes`); `size` is the size
+the `mail` module counts (the base64 length of all parts), compared with `maxMailSizeKb`. There is
+no finished message: `mail` writes it at the hand-over.
 
 Line 1 is the header of the list, so the first recipient is line 2. Without `line` the first
 loaded line is taken; `"row": {"to": "x@example.org", …}` previews values of your own.
@@ -109,10 +115,14 @@ op progress "{\"id\": \"$MAILING\"}"
 ```json
 {"mailing": "<mailing id>", "rendered": 2, "failed": 0, "left": 0}
 {"mailing": "<mailing id>", "status": "draft", "rows": 2,
- "deliveries": {"pending": 0, "rendered": 2, "renderFailed": 0, "queued": 0, "sent": 0, "failed": 0, "cancelled": 0}}
+ "deliveries": {"pending": 0, "rendered": 2, "renderFailed": 0, "failed": 0}}
 ```
 
-A row that could not be built is `renderFailed` and carries the reason in `renderError`; list
+Each call checks at most 25 rows and stores no message. After a change of the template, the
+letterhead, an asset or the mailbox the next calls answer `{"restarted": true, "reset": …, "left":
+…}` while they set the rows back; the loop above simply goes on until `left` is 0 twice over.
+
+A row that could not be checked is `renderFailed` and carries the reason in `renderError`; list
 them with the filter:
 
 ```sh
@@ -121,7 +131,7 @@ curl -sS -H "$AUTH" --get "$SERVER/v1/types/massmail:Delivery/objects" \
 ```
 
 Nothing can be approved while one row fails. Fix the template, the assets or the list (a new list
-needs a new mailing) and build again.
+needs a new mailing) and check again.
 
 ## 6. `approve`
 
@@ -134,16 +144,14 @@ curl -sS -X POST -H "Authorization: Bearer $TOKEN_PERSON" -H "$JSON" \
 ```
 
 ```json
-{"mailing": "<mailing id>", "queued": 2, "left": 0, "approved": 2}
+{"mailing": "<mailing id>", "approved": 2}
 ```
 
-With more than 500 mails, repeat the call (now `count` is not needed) until `left` is 0. An agent
-or drone gets `massmail.human_required`; a wrong number `massmail.count_mismatch`; a change since
-building `massmail.changed`.
-
-From here the sending drone takes over. To try the whole way without reaching the real
-recipients, create the mailing with `"redirectTo": "you@example.org"`: every mail then goes to
-that address only.
+The call is made once. An agent or drone gets `massmail.human_required`; a wrong number
+`massmail.count_mismatch`; a change since checking `massmail.changed`. The approval queues
+nothing: the hand-over to `mail` is planned. To try a mailing without reaching the real
+recipients, create it with `"redirectTo": "you@example.org"`: every mail then goes to that
+address only.
 
 ## 7. `cancel`
 
@@ -152,57 +160,15 @@ op cancel "{\"id\": \"$MAILING\"}"
 ```
 
 ```json
-{"mailing": "<mailing id>", "cancelled": 2, "left": 0}
+{"mailing": "<mailing id>", "status": "cancelled"}
 ```
 
-`cancelled` counts the deliveries stopped by this call; repeat while `left` is above 0. Mails the
-drone already sent stay sent.
-
-## The sending drone's calls
-
-A sending drone holds `massmail:dispatcher` and the SMTP access of the mailbox. `DRONE` is its
-token:
-
-```sh
-D="Authorization: Bearer $DRONE"
-# what is ready to send
-curl -sS -H "$D" --get "$SERVER/v1/types/massmail:Delivery/objects" --data-urlencode "where=@massmail:readyToSend"
-# one mail: the message (base64), the envelope recipients, the mailbox
-curl -sS -X POST -H "$D" -H "$JSON" -d '{"id": "<delivery id>"}' "$SERVER/v1/modules/massmail/ops/sendJob"
-# the report: sent, failed, or retry (try again later)
-curl -sS -X POST -H "$D" -H "$JSON" -d '{"id": "<delivery id>", "status": "sent", "smtpResponse": "250 2.0.0 OK"}' \
-  "$SERVER/v1/modules/massmail/ops/sent"
-```
-
-```json
-{"eml": "<base64>", "rcpt": ["anna@example.org"], "mailbox": "<mailbox id>", "messageId": "<message id>"}
-{"delivery": "<delivery id>", "status": "sent", "sendAttempts": 1}
-```
-
-A drone that works several deliveries at once takes them with a lock of the kernel first, so
-that two workers do not send the same mail.
-
-## An event by hand
-
-What the event reader does for every SES report, with the token of an account that holds
-`massmail:eventSink`:
-
-```sh
-curl -sS -X POST -H "Authorization: Bearer $EVENTS" -H "$JSON" \
-  -d '{"delivery": "<delivery id>", "kind": "bounce", "subType": "Permanent", "eventKey": "example-1",
-       "recipients": ["anna@example.org"], "diagnostic": "550 5.1.1 user unknown"}' \
-  "$SERVER/v1/modules/massmail/ops/recordEvent"
-```
-
-```json
-{"event": "<event id>", "delivery": "<delivery id>", "outcome": "bounced"}
-```
-
-The same `eventKey` again answers `{"event": …, "delivery": …, "duplicate": true}`.
+`cancel` writes only the status of the mailing; the rows keep theirs.
 
 ## Next milestone
 
-**Planned (next milestone):** the flow of steps 1 to 5 stays, with these changes: `loadRecipients` is repeated until `left` is 0; `createMailing` no longer takes `onBehalfOf`; `preview` returns no `.eml` and no `rcpt`; restarting the render is a call of its own; `progress` counts the new states.
-`approve` then starts the hand-over to the `mail` module in the approver's identity, and the calls
-of the sending drone and `recordEvent` are gone
+**Planned (next milestone):** the flow of steps 1 to 7 stays, with these changes:
+`loadRecipients` is repeated until `left` is 0; `approve` then starts the hand-over to the `mail`
+module in the approver's identity (`sendBatch`), and `cancel` is repeated while `more` is true to
+cancel the mails already handed over
 ([operations](operations.md#planned-interface-next-milestone)).

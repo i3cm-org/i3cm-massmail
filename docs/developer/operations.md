@@ -7,54 +7,57 @@ operation checked the caller. The declaration is [`i3cm/module.ts`](../../i3cm/m
 first (`POST /v1/uploads`), then pass the handle. [walkthrough.md](walkthrough.md) shows every
 call with `curl`.
 
-The first part of this page is what is on `main`. The interface specified for the next milestone
-is in [Planned interface](#planned-interface-next-milestone) at the end.
+The first part of this page is what is built. The module is in the middle of a change: it no
+longer builds or sends messages itself, and the hand-over of the approved mails to the `mail`
+module (`sendBatch`) is not built yet. **Built mailings are therefore not sent at all for now.**
+What is still to come is in [Planned interface](#planned-interface-next-milestone) at the end.
 
 ## Operations
 
 | Operation | Parameters | Result |
 |---|---|---|
 | `createMailing` | `name`, `mailbox` (id of a `mail:Mailbox`), `subject`, `body`, and `toColumns` or `to` (at least one of the two must name a To address); optional `letterhead`, `room`, and every other template and recipient attribute of [`massmail:Mailing`](types.md#massmailmailing) | `{mailing, fields}`: the new mailing (`draft`) and the columns the template uses |
-| `loadRecipients` | `id`, `upload`; optional `filename` (default `recipients.csv`), `mediaType`, `format` (`csv`, `xlsx`, `ods`, `json`; else from name and type), `delimiter`, `sheet` | `{mailing, rows, skipped, columns, fields}` *(system: one delivery per row)* |
-| `preview` | `id`; optional `line` (of the list) or `row` (an object of column → value). With neither, the first line of the loaded list | `{subject, html, text, eml, rcpt, bytes, warnings}` (`eml` base64); nothing is stored |
-| `renderBatch` | `id`; optional `limit` (default 50, at most 150) | `{mailing, rendered, failed, left}`, and `restarted: true` when the call started over; call until `left` is 0 *(system)* |
-| `progress` | `id` | `{mailing, status, rows, deliveries}` with the number of deliveries per status |
-| `approve` | `id`, `count` (the number of built mails the caller checked) | `{mailing, queued, left, approved}`: creates the approval in the caller's identity, queues up to 500 deliveries *(system)*; `approved` is the number of mails approved. Called again on an approved mailing it queues the next 500 and answers `{mailing, queued, left}`; call until `left` is 0 |
-| `cancel` | `id` | `{mailing, cancelled, left}`; the mailing and up to 500 unsent deliveries per call become `cancelled` *(system)*; call until `left` is 0 |
-| `sendJob` | `id` of a queued delivery | `{eml, rcpt, mailbox, messageId}` for the sending drone (`eml` base64) |
-| `sent` | `id`, `status` (`sent` or `done`, `failed`, `retry`); optional `at`, `error`, `smtpResponse` | `{delivery, status, sendAttempts}` *(system)* |
-| `recordEvent` | `delivery`, `kind`, `eventKey`; optional `at`, `subType`, `recipients`, `diagnostic`, `messageId` | `{event, delivery, outcome}`, or `{event, delivery, duplicate: true}` for a report recorded before *(system)* |
+| `loadRecipients` | `id`, `upload`; optional `filename` (default `recipients.csv`), `mediaType`, `format` (`csv`, `xlsx`, `ods`, `json`; else from name and type), `delimiter`, `sheet` | `{mailing, rows, skipped, columns, fields}` *(system: one row per recipient line, numbered `seq` 1, 2, … in the order of the list)* |
+| `preview` | `id`; optional `line` (of the list) or `row` (an object of column → value). With neither, the first row of the loaded list | `{subject, html, text, images, to, cc, bcc, attachments, size, warnings}`; nothing is stored |
+| `renderBatch` | `id`; optional `limit` (default and at most 25) | `{mailing, rendered, failed, left}`; call until `left` is 0 *(system)*. After a change: `{mailing, restarted: true, reset, left}` |
+| `progress` | `id` | `{mailing, status, rows, deliveries}` with the number of rows per status (`pending`, `rendered`, `renderFailed`, `failed`) |
+| `approve` | `id`, `count` (the number of checked mails the caller looked at) | `{mailing, approved}`: creates the approval in the caller's identity and sets the mailing to `approved` *(system)*; queues nothing |
+| `cancel` | `id` | `{mailing, status: "cancelled"}`; writes only the status of the mailing *(system)* |
 
 Notes:
 
 - **`createMailing`** refuses a mailing without `toColumns` and without `to`
   (`massmail.bad_params`, `param: "toColumns"`). `body` must be a string; `maxMailSizeKb` is 1 to
-  40960 (see [limits](../architecture.md#limits) for why 16384 is the practical maximum).
+  2048 (default 2048), because `mail` takes at most 2 MiB per mail. `onBehalfOf` is refused
+  (`massmail.bad_params`): `mail` writes the `Sender` header itself. The mailbox must give a
+  sender address: the first of `sendFrom`, `smtpAccount` and `account` that is set, and it must be
+  an address (`massmail.no_sender`).
 - **`loadRecipients`** works only on a `draft` that has no list yet; a second list needs a new
   mailing. A list with any unusable line is refused as a whole and the error names the lines
-  (`massmail.bad_rows`, the first 20). The caller needs write on the mailing.
+  (`massmail.bad_rows`, the first 20). An address cell may hold several addresses separated by
+  `,` or `;`, each either bare or as `Name <address>`. The caller needs write on the mailing.
 - **`preview`** takes `row` when both `row` and `line` are given. A `line` that is not in the list,
-  or no parameter before a list is loaded, is `massmail.no_line`.
-- **`renderBatch`** starts over when anything the mails are built from changed since the last
-  batch (template, letterhead, assets, list, mailbox): it sets every built or failed delivery back
-  to `pending` in the same call, then builds the first batch, and says so with `restarted: true`.
+  or no parameter before a list is loaded, is `massmail.no_line`. `size` is counted as `mail`
+  counts it: the base64 length (4·⌈n/3⌉ bytes) of HTML, text, images and attachments. `images`
+  lists `cid`, `filename`, `mediaType` and `bytes` of each inline image; `attachments` the file
+  names as the recipient sees them.
+- **`renderBatch`** checks each pending row as one entry for `mail`: it builds the parts, checks
+  them against the rules of `mail` (addresses, at most 100 recipients, a subject, no control
+  characters in a header, no SVG image, at most 100 images and 50 attachments, the size) and
+  stores the subject, the size (`bytes`), the per-row file (`file`) and a hash of the parts
+  (`partsHash`) at the row; it stores **no message**. A row that fails becomes `renderFailed`
+  with the reason in `renderError`. Rows are taken in `seq` order, at most `limit`, and the call
+  stops early after about two seconds, but always checks at least one row. Each file of the
+  mailing is read at most once per call. `limit` above 25 is `massmail.bad_params`.
+- **A change** of anything the mails are built from (template, letterhead, assets, list, the
+  sender address of the mailbox) makes the next `renderBatch` a reset: it only sets up to 50
+  checked or failed rows back to `pending` and answers `{restarted: true, reset, left}`; the
+  calls after it check again. Call until `left` is 0 in both cases.
 - **`approve`** is accepted only from an account of a person (`base:PersonAccount`) who may
-  create a `massmail:Approval`, and only when every row is built, none failed, the fingerprint is
-  unchanged and `count` matches. With `fourEyes` the author is refused. `count` is needed for the
-  first call only.
-- **`sent`** is accepted only for a queued delivery the caller may write: the profile
-  `dispatcher` grants write only on queued deliveries. A `retry` keeps the delivery queued and
-  sets `retryAfter` from the module's clock, not the drone's: 1, 2, 4 … minutes after the first,
-  second, third … report, at most 6 hours. The module counts the reports (`sendAttempts`) but sets
-  **no upper limit**: a delivery stays queued until the drone reports `sent` or `failed`. A drone
-  must give up by its own rule.
-- **`recordEvent`** needs the profile `eventSink`. It checks the right at the delivery before it
-  checks that the delivery exists, so a delivery that was deleted or that the caller cannot see is
-  answered with `massmail.not_event_sink`, not `massmail.not_a_delivery`
-  (see [ses-events.md](ses-events.md#known-problem-a-deleted-delivery-stops-the-reader)). The
-  strongest outcome wins: `complained` over `bounced` over `delivered`; a permanent bounce and a
-  reject count as `bounced`, a transient bounce sets no outcome. "Once per `eventKey`" is a query
-  before the write, not a unique key: two calls at the same moment can both record.
+  create a `massmail:Approval`, and only on a `draft` whose rows are all checked, none failed,
+  with an unchanged fingerprint and a matching `count`. With `fourEyes` the author is refused. It
+  is called once; a second call is `massmail.not_approvable`.
+- **`cancel`** stops a mailing in any state; the rows keep their state.
 
 ## Hooks
 
@@ -69,18 +72,15 @@ created by the caller; the state attributes (`status`, `createdBy`, `renderedHas
 letterhead cannot change (`massmail.mailing_fixed`). `checkMailing` cannot be called as an
 operation.
 
-No hook guards deliveries and events: see
-[who writes what](../architecture.md#who-writes-what) for what the profiles `dispatcher` and
-`eventSink` can write past the operations.
+No hook guards the rows yet: whoever may write a `massmail:Delivery` (only the carrier's profile
+`keeper` grants it) can change one. See [who writes what](../architecture.md#who-writes-what).
 
 ## Filters
 
 | Filter | Type | Selects |
 |---|---|---|
-| `needsSend` | `massmail:Delivery` | Queued deliveries; also the condition of the `dispatcher` write right |
-| `readyToSend` | `massmail:Delivery` | Queued deliveries whose `retryAfter` is over (uses `now()`: poll it) |
-| `renderFailed` | `massmail:Delivery` | Rows whose mail could not be built |
-| `bounced`, `complained` | `massmail:Delivery` | Deliveries the provider reported as bounced or complained about |
+| `renderFailed` | `massmail:Delivery` | Rows whose mail could not be checked |
+| `handFailed` | `massmail:Delivery` | Rows `mail` refused at the hand-over (none until `sendBatch` is built) |
 
 ## Errors
 
@@ -90,35 +90,32 @@ Every error is JSON with `error_id`, `description`, `params` and a `hint` that n
 |---|---|
 | 400 | `massmail.bad_params` (a parameter is missing or wrong; `params.param` names it), `massmail.too_many_parts` (more than 500 assets), `massmail.unknown_operation` (no operation of that name; the hint lists them) |
 | 403 | `massmail.human_required` (only a person approves) |
-| 404 | `massmail.not_a_mailing`, `massmail.not_a_delivery`, `massmail.not_readable`, `massmail.no_line`, `massmail.not_dispatcher`, `massmail.not_event_sink` |
-| 409 | `massmail.not_draft`, `massmail.already_loaded`, `massmail.not_rendered`, `massmail.not_queued`, `massmail.changed`, `massmail.count_mismatch`, `massmail.not_approvable`, `massmail.four_eyes`, `massmail.cancelled`, `massmail.no_rows`, `massmail.render_failed_rows`, `massmail.mailing_fixed`, `massmail.not_approved` |
+| 404 | `massmail.not_a_mailing`, `massmail.not_readable`, `massmail.no_line` |
+| 409 | `massmail.not_draft`, `massmail.already_loaded`, `massmail.changed`, `massmail.count_mismatch`, `massmail.not_approvable`, `massmail.four_eyes`, `massmail.no_rows`, `massmail.render_failed_rows`, `massmail.mailing_fixed` |
 | 422 | `massmail.bad_list`, `massmail.bad_rows`, `massmail.missing_columns`, `massmail.bad_template`, `massmail.render_failed`, `massmail.too_large`, `massmail.too_many_rows`, `massmail.no_sender`, `massmail.bad_address`, `massmail.no_recipient` |
 
-`massmail.not_rendered` is declared with its status but no operation raises it. A refused right is
-the kernel's `rights.denied`. Errors of the kernel are passed on unchanged,
-among them `module.timeout` (the call ran longer than 10 seconds and wrote nothing) and
-`module.content_too_large` (a mail, list or asset above 16 MiB).
+`massmail.not_rendered`, `massmail.not_approved` and `massmail.not_dispatcher` are declared with
+their status for the hand-over and not raised yet. A refused right is the kernel's
+`rights.denied`. Errors of the kernel are passed on unchanged, among them `module.timeout` (the
+call ran longer than 10 seconds and wrote nothing) and `module.content_too_large` (a list or asset
+above 16 MiB).
 
 ## Planned interface (next milestone)
 
-**Planned (next milestone):** everything in this section is specified and not built. Nothing of it
-is on `main`; names and numbers can still change until it is. The reasons are in
+**Planned (next milestone):** everything in this section is specified and not built. Names and
+numbers can still change until it is. The reasons are in
 [architecture](../architecture.md#next-milestone) and in the
 [decisions](../decisions/README.md).
 
 ### Operations
 
-| Operation | Parameters | Result | Against today |
+| Operation | Parameters | Result | Against what is built |
 |---|---|---|---|
-| `createMailing` | as today, without `onBehalfOf`; `maxMailSizeKb` 1 to 2048 (default 2048) | `{mailing, fields}` | changed |
-| `loadRecipients` | first call: `id`, `upload` and the reading options as today; following calls: `id` only | `{mailing, rows, loaded, left, skipped, columns, fields}`; creates at most 40 rows per call, call until `left` is 0 | changed |
-| `preview` | `id`; optional `line` or `row` | `{subject, html, text, images, to, cc, bcc, attachments, size, warnings}`; no `eml`, because the message is written by `mail` | changed |
-| `renderBatch` | `id`; optional `limit` (default 25, at most 50) | `{mailing, rendered, failed, left}`. It checks every row and stores no message. After a change it first only resets rows, 50 per call: `{restarted: true, reset, left}` | changed |
-| `approve` | `id`, `count`; optional `autoSend` (default true) | `{mailing, approved, dispatcher, generator?}`. Sets `dispatcher` to the approver's account and creates the generator; queues nothing. A second call is `massmail.not_approvable` | changed |
+| `loadRecipients` | first call: `id`, `upload` and the reading options; following calls: `id` only | `{mailing, rows, loaded, left, skipped, columns, fields}`; creates at most 40 rows per call, call until `left` is 0 | changed |
+| `approve` | `id`, `count`; optional `autoSend` (default true) | `{mailing, approved, dispatcher, generator?}`. Also sets `dispatcher` to the approver's account and creates the generator | changed |
 | `sendBatch` | `id`; optional `limit` (default 20, at most 50), `giveUp`, `resume` | `{mailing, status, handed, existing, failed, handedSeq, rows, more, results}`; hands the next rows to `mail:sendRendered` | **new** |
-| `cancel` | `id` | first call: `{mailing, status: "cancelled", handedSeq, more}`, writes only the mailing; every further call cancels up to 50 mails at `mail` (`mail:cancelCampaign`): `{mailing, status, cancelled, more}` | changed |
+| `cancel` | `id` | first call as built; every further call cancels up to 50 mails at `mail` (`mail:cancelCampaign`): `{mailing, status, cancelled, more}` | changed |
 | `progress` | `id`; optional `mails` | `{mailing, status, rows, loaded, handedSeq, dispatcher, generator?, deliveries, handed}`; with `mails: true` also the mails at `mail` by sending state | changed |
-| `sendJob`, `sent`, `recordEvent` | | | **removed** |
 
 ### Handing over: `sendBatch`
 
@@ -157,12 +154,9 @@ is on `main`; names and numbers can still change until it is. The reasons are in
 
 ### Profiles, hooks and filters
 
-- **Profiles:** `dispatcher` and `eventSink` are removed. `reader`, `author`, `approver` stay; no
-  right carries a condition any more.
 - **Hooks:** `checkMailing` also guards the new state attributes. New `checkRow` on
-  `massmail:Delivery`: only the module changes a row (`massmail.module_only`).
-- **Filters:** `needsSend`, `readyToSend`, `bounced` and `complained` are removed, `renderFailed`
-  stays, new `handFailed` (rows whose hand-over failed).
+  `massmail:Delivery`: only the module changes a row (`massmail.module_only`). New
+  `checkApproval`: an approval records the hash of every row it approves.
 
 ### Errors
 
@@ -173,19 +167,18 @@ is on `main`; names and numbers can still change until it is. The reasons are in
 | `massmail.not_approved` | 409 | `sendBatch` on a mailing that is not approved or has no approval of its fingerprint |
 | `massmail.changed` | 409 | the sender, a row or the parts of a row differ from what was approved; the list changed while loading; rows are missing |
 | `massmail.render_failed` | 422 | a row can no longer be built at hand-over |
-| `massmail.loading` | 409 | `renderBatch` or `approve` before the list is loaded completely |
-| `massmail.not_approvable` | 409 | `approve` on a mailing that is not a `draft`, also one approved already |
+| `massmail.loading` | 409 | `renderBatch` or `approve` before the list is loaded completely (declared; raised once loading is paged) |
 | `massmail.module_only` | 409 | someone but the module changes a row |
 | `massmail.bad_answer` | 502 | the answer of `mail` does not fit the request |
-| `massmail.not_queued`, `massmail.cancelled` | | removed with `sendJob` and `sent` |
 
 Errors of `mail` come through unchanged, among them `mail.not_sender` (the caller lost the right
 to create mails at the mailbox) and `mail.campaign_not_released` (the mailing is not approved, or
 the caller is not its dispatcher).
 
-### Breaking changes against today
+### Breaking changes against 0.1.0
 
-A client or drone written against `main` breaks at these points:
+A client or drone written against version 0.1.0 breaks at these points. All but 4 and the second
+half of 7 are built already.
 
 1. `sendJob` and `sent` are gone, with the filters `needsSend` and `readyToSend` and the profile
    `massmail:dispatcher`. A sending drone needs only the access the `mail` module gives it.
@@ -194,11 +187,11 @@ A client or drone written against `main` breaks at these points:
    the module `mail-ses`.
 3. `approve` no longer queues and no longer returns `queued` and `left`; it is called once.
 4. `loadRecipients` must be called until `left` is 0; one call no longer loads the whole list.
-5. `renderBatch`: smaller limits (25, at most 50), no stored message, the restart is a call of its
+5. `renderBatch`: a smaller limit (at most 25), no stored message, the restart is a call of its
    own.
 6. `preview` returns no `eml` and no `rcpt`; recipients come as `to`, `cc`, `bcc`.
-7. `cancel` writes no rows and must be repeated while `more` is true to cancel the mails already
-   handed over.
+7. `cancel` writes no rows; once `sendBatch` is built it must be repeated while `more` is true to
+   cancel the mails already handed over.
 8. `massmail:Delivery` has no content and no sending state: the statuses `queued`, `sent` and
    `cancelled` and the attributes `messageId`, `queuedAt`, `retryAfter`, `sendAttempts`,
    `sendError`, `smtpResponse` and `sentAt` are gone. The mail and its state are at the
@@ -207,5 +200,5 @@ A client or drone written against `main` breaks at these points:
 10. `maxMailSizeKb` is at most 2048, and the size counted is that of the encoded parts handed to
     `mail`, not of a finished message.
 11. SVG images are refused at their row instead of being converted to PNG.
-12. There is no migration of data: mailings of the current state are cancelled or deleted before
-    the update.
+12. There is no migration of data: mailings of version 0.1.0 are cancelled or deleted before the
+    update.

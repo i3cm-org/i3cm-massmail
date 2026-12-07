@@ -1,6 +1,6 @@
 # 0001 — One function builds every mail
 
-- Status: accepted (implementation planned)
+- Status: accepted (built: the module uses the feature `merge` of `i3cm-text`; the copy in `vendor/` is gone)
 - Date: 2026-12-05
 
 ## Context

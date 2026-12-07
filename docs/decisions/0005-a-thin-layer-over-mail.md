@@ -1,11 +1,11 @@
 # 0005 — A thin layer over the mail module
 
-- Status: accepted (implementation planned)
+- Status: accepted (partly built: the own queue is gone; the hand-over through `mail:sendRendered` is planned)
 - Date: 2026-12-05
 
 ## Context
 
-The current implementation (on `main`) queued its own deliveries for a sending drone and kept the built messages itself. The `mail` module already stores, sends and files mails with rooms and rights per mailbox. Two sending paths mean two places for retries, cancelling and the record of what went out.
+Version 0.1.0 queued its own deliveries for a sending drone and kept the built messages itself. The `mail` module already stores, sends and files mails with rooms and rights per mailbox. Two sending paths mean two places for retries, cancelling and the record of what went out.
 
 ## Decision
 

@@ -1,7 +1,9 @@
 # Architecture
 
-This page describes what is on `main` first. What is specified for the next milestone but not
-built is in [Next milestone](#next-milestone), what comes after that in
+This page describes what is built first. The module is in the middle of a change to a thin layer
+over the `mail` module: it no longer builds or sends messages itself, and the hand-over of the
+approved mails to `mail` is not built yet, so **nothing is sent for now**. What is specified and
+still to come is in [Next milestone](#next-milestone), what comes after that in
 [Later milestones](#later-milestones).
 
 ## Parts
@@ -9,32 +11,30 @@ built is in [Next milestone](#next-milestone), what comes after that in
 | Part | Where | What it does |
 |---|---|---|
 | Module declaration | [`i3cm/`](../i3cm) | Types, profiles, filters, operations and hooks in TypeScript, compiled to the kernel's catalog |
-| Operations | [`ops/`](../ops) | Module code as a WebAssembly component (`ops/component`), the logic as a plain Rust crate (`ops/logic`) so it can be tested without a kernel |
-| Mail pipeline | [`vendor/i3cm-text`](../vendor/i3cm-text) | A temporary copy of the kernel crate `i3cm-text` with an early form of its mail merge (feature `mail`): template, letterhead, HTML and text part |
-| Event reader | [`crates/ses-events`](../crates/ses-events) | A drone: takes Amazon SES events from an SQS queue and records them with `massmail:recordEvent` |
+| Operations | [`ops/`](../ops) | Module code as a WebAssembly component (`ops/component`), the logic as a plain Rust crate (`ops/logic`) so it can be tested without a kernel, against a fake kernel (`ops/logic/src/fake.rs`) |
+| Mail merge | kernel crate `i3cm-text`, feature `merge` | Fills the template per row, frames it with the letterhead and returns the HTML part, the text part and the inline images; the same code builds the mails of the `mail` module |
+| Event reader | [`crates/ses-events`](../crates/ses-events) | A drone that took Amazon SES events from an SQS queue and recorded them with `massmail:recordEvent`. That operation is gone; the reader is kept only as the starting point of the planned module `mail-ses` and does not work against this module any more |
 | Sample | [`examples/club-invitation`](../examples/club-invitation) | A template, a letterhead and a list to try the module with |
+| CI stand-in | [`ci/mail`](../ci/mail) | The types of the `mail` module this module refers to, for the type check in CI only, until `mail` is published |
 
 The module depends on the kernel modules `base` (accounts) and `mail` (the mailbox a mailing is
-sent from). It sends nothing itself and holds no credentials: sending is the job of a sending
-drone, and the event reader only reads a queue.
+sent from). It sends nothing itself and holds no credentials.
 
-Versions: the module is `0.1.0` and not released yet. `main` is built against kernel `v0.11.3`
-(module interface `i3cm:module@0.7.0`).
+Versions: the module is `0.1.0` and not released yet. It is built against kernel 0.12 (pinned to a
+commit until 0.12 is tagged); the profiles say whom they are for (`assign`), which needs 0.12.
 
 ## The life of a mailing
 
 ```text
-createMailing ──► draft ──loadRecipients──► one Delivery per row (pending)
+createMailing ──► draft ──loadRecipients──► one Delivery per row (pending, numbered seq)
                     │
                     ├─ preview (any row, nothing stored)
                     │
-                    └─ renderBatch … ──► every Delivery rendered (or renderFailed)
+                    └─ renderBatch … ──► every row checked (rendered or renderFailed)
                                              │
-                    approve (a person) ──────┘  creates the Approval, queues the deliveries
+                    approve (a person) ──────┘  creates the Approval, mailing approved
                                              │
-              sending drone: sendJob ──► SMTP ──► sent (sent / failed / retry)
-                                             │
-              event reader: SQS ──► recordEvent ──► Event, Delivery.outcome
+                    (planned) sendBatch ──► mail:sendRendered
 ```
 
 1. **Create.** `createMailing` stores the template (subject, body in Markdown, HTML or text,
@@ -44,52 +44,41 @@ createMailing ──► draft ──loadRecipients──► one Delivery per row
 2. **Load the list.** `loadRecipients` reads an uploaded list (CSV, XLSX, ODS or JSON, at most
    2000 rows and 16 MiB), checks that every column the template and the settings name exists and
    that every row has valid addresses, stores the list as the content of the mailing and creates one
-   `massmail:Delivery` per row. A list with a bad row is refused as a whole; the error names the
-   lines.
-3. **Build.** `renderBatch` builds the mails in batches (default 50, at most 150 per call): the
-   template filled from the row and escaped for its format, framed by the letterhead, with images,
-   stylesheets and fonts embedded, and attachments added. Every mail is stored at its delivery
-   (`message/rfc822`). A mail over the size limit of the mailing fails at its row. The mailing keeps
-   a fingerprint (`renderedHash`) of everything the mails were built from; when any of it changes,
-   the next batch starts over.
-4. **Preview.** `preview` builds the mail of one row and returns it without storing anything.
+   `massmail:Delivery` per row, numbered `seq` in the order of the list. A list with a bad row is
+   refused as a whole; the error names the lines.
+3. **Check.** `renderBatch` checks the rows in `seq` order, at most 25 per call: it builds each
+   row as one entry for `mail` (subject, recipients, HTML and text part, inline images,
+   attachments, headers), checks it against the rules of `mail` and keeps the subject, the size
+   and a hash of the parts (`partsHash`) at the row. It stores **no message**: the message will
+   be written by `mail`. A row that `mail` would refuse fails at its row (`renderFailed`). The
+   mailing keeps a fingerprint (`renderedHash`) of everything the mails are built from, the
+   sender address included; when any of it changes, the next calls first set the rows back to
+   `pending`, at most 50 per call, before they check again.
+4. **Preview.** `preview` builds the entry of one row and returns its parts and size without
+   storing anything.
 5. **Approve.** `approve` is given by a person, never by an agent or a drone. It is accepted only
-   when every row is built, none failed, nothing changed since and the caller names the number of
-   mails. It stores a `massmail:Approval` in the caller's identity and queues the deliveries. With
-   `fourEyes` on, the author of the mailing may not approve it.
-6. **Send.** A sending drone takes queued deliveries (filter `readyToSend`), fetches each mail with
-   `sendJob` and reports the result with `sent`. A `retry` report keeps the delivery queued until
-   `retryAfter`; the module sets no upper limit on retries, the drone decides when to report
-   `failed`.
-7. **Events.** The event reader records what Amazon SES reports later (delivery, bounce, complaint
-   and more) as `massmail:Event` and sets the delivery's `outcome`.
-8. **Cancel.** `cancel` stops a mailing at any time; deliveries not yet sent become `cancelled`.
+   when every row is checked, none failed, nothing changed since and the caller names the number
+   of mails. It stores a `massmail:Approval` in the caller's identity and sets the mailing to
+   `approved`. With `fourEyes` on, the author of the mailing may not approve it. Nothing is
+   queued.
+6. **Hand over.** Planned: `sendBatch` hands the approved rows to `mail:sendRendered`
+   ([Next milestone](#next-milestone)).
+7. **Cancel.** `cancel` stops a mailing at any time; it writes only the status of the mailing.
 
 [developer/walkthrough.md](developer/walkthrough.md) shows these steps as HTTP calls.
 
 ## Who writes what
 
 The state of a mailing (`status`, `createdBy`, `renderedHash`, `approvedBy`, `approvedAt`,
-`dispatcher`, `columns`, `rows`, `skipped`, `listSha256`) and all deliveries, events and the
-queueing are written by the module's operations: they check the caller, then write as the
-module's carrier `system`. A hook (`checkMailing`) refuses every other write of these attributes,
-keeps `fourEyes` on once set, and refuses any change to an approved or cancelled mailing, its
-mailbox or its letterhead. See [developer/operations.md](developer/operations.md#hooks) and
+`dispatcher`, `columns`, `rows`, `skipped`, `listSha256`) and all rows are written by the
+module's operations: they check the caller, then write as the module's carrier `system` with the
+profile `keeper`. A hook (`checkMailing`) refuses every other write of these attributes, keeps
+`fourEyes` on once set, and refuses any change to an approved or cancelled mailing, its mailbox
+or its letterhead. See [developer/operations.md](developer/operations.md#hooks) and
 [decisions/0003](decisions/0003-the-module-owns-the-state.md).
 
-Two profiles carry a write right of their own, which the operations use as the proof of who is
-calling. Whoever holds them can also write past the operations:
-
-- **`dispatcher`** may write a delivery while it is queued. `sent` asks for exactly this right
-  before it records a report, but the right is not limited to `sent`: the holder can change any
-  attribute of a queued delivery (also `rcpt` and `status`) and its content with an ordinary order.
-  No hook guards deliveries.
-- **`eventSink`** may create `massmail:Event` objects. `recordEvent` asks for this right, but the
-  holder can also create events directly, without the checks of `recordEvent` (kind, one event per
-  key, the delivery's `outcome`).
-
-Give both profiles to the one drone account they are meant for and to nobody else
-([tenant-admin](tenant-admin/README.md#profiles)). Both profiles go away with the next milestone.
+No profile but `keeper` grants a write right on rows, and `keeper` is held only by the carrier.
+A hook that refuses every change of a row by anyone but the module (`checkRow`) is planned.
 
 ## Limits
 
@@ -97,28 +86,24 @@ Give both profiles to the one drone account they are meant for and to nobody els
 |---|---|
 | Rows per mailing | 2000 |
 | Size of the recipient list | 16 MiB |
-| Mails built per `renderBatch` | default 50, at most 150 |
-| Deliveries queued or cancelled per call | 500 (call again until `left` is 0) |
-| Size of one mail (`maxMailSizeKb`) | default 5 MiB; the attribute takes up to 40 MiB, in practice at most 16 MiB (see below) |
+| Rows checked per `renderBatch` | default and at most 25, at least 1; the call stops after about 2 seconds |
+| Rows reset per call after a change | 50 |
+| Size of one mail (`maxMailSizeKb`) | default and at most 2 MiB, counted as `mail` counts it: the base64 length of HTML, text, images and attachments |
+| Recipients, images, attachments of one mail | 100, 100, 50 |
 | Size of one asset | 16 MiB |
 | Assets of a mailing or letterhead | 500 |
 
-- **Size of a mail.** `maxMailSizeKb` accepts values up to 40960 (40 MiB, the message size limit of
-  Amazon SES). Module code can hand at most 16 MiB of content to the kernel, though, and every
-  built mail is stored that way. A mail above 16 MiB is therefore not refused at its row: the
-  whole `renderBatch` call fails with the kernel's `module.content_too_large`. Keep
-  `maxMailSizeKb` at 16384 or below. The same 16 MiB apply to every asset the module reads.
 - **Time per call.** The kernel gives an order of module code 10 seconds (`module.timeout`) and
-  aborts it as a whole after that. The batch sizes above were not sized against this limit:
-  `loadRecipients` writes all rows in one order, `renderBatch` up to 150 mails with one upload
-  each, `approve` and `cancel` up to 500 deliveries. Large lists and large batches can exceed the
-  time; an aborted call wrote nothing and can be repeated, `renderBatch` with a smaller `limit`.
-  The next milestone cuts every call to at most 50 rows.
+  aborts it as a whole after that; an aborted call wrote nothing and can be repeated.
+  `renderBatch` and the reset stay within 50 rows and the mailing. `loadRecipients` still writes
+  all rows of a list in one order; loading in portions of 40 rows is planned.
 
 ## Next milestone
 
-**Planned (next milestone):** specified, not yet on `main`. The interface below can still change
-until it is built. The full list of planned operations, parameters, errors and breaking changes is
+**Planned (next milestone):** specified, partly built. Built so far: the own sending path is
+gone, the rows are checked as entries for `mail` with the kernel's mail merge, `approve` queues
+nothing (see above). Everything else in this section is not built and can still change until it
+is. The full list of planned operations, parameters, errors and breaking changes is
 in [developer/operations.md](developer/operations.md#planned-interface-next-milestone).
 
 ```text
@@ -135,7 +120,7 @@ createMailing ─► loadRecipients … ─► renderBatch … ─► approve (a
   building checks and the approval stay here; every mail of an approved mailing is handed to
   `mail:sendRendered` as a `mail:Mail` in packages of at most 50 mails and 2 MiB, and `mail` sends
   it and keeps it. The own queue (`sendJob`, `sent`, the filters `needsSend` and `readyToSend`, the
-  profile `dispatcher`) goes away. `mail` checks at every package that the mailing is approved and
+  profile `dispatcher`) is gone already. `mail` checks at every package that the mailing is approved and
   that the caller is its `dispatcher`. See [decisions/0005](decisions/0005-a-thin-layer-over-mail.md).
 - **Handed over in the identity of the person who approved.** `approve` records the approver's
   account as `dispatcher` of the mailing and creates a generator (a schedule of the kernel) in
@@ -145,28 +130,32 @@ createMailing ─► loadRecipients … ─► renderBatch … ─► approve (a
   in the room of the mailbox (`mail:importer` or `mail:clerk`); `approve` checks this first and
   refuses with `massmail.not_sender` otherwise. See
   [decisions/0008](decisions/0008-handed-over-in-the-approvers-identity.md).
-- **One function to build a mail.** The mails are built by the kernel's mail merge in the crate
-  `i3cm-text` (feature `merge`, which fills the template per row and builds on `compose`, the
-  function that builds the mails of the `mail` module), instead of the early form of that code
-  copied into [`vendor/`](../vendor). The copy and the module's own MIME code go away; the finished
-  message is written by `mail`. See [decisions/0001](decisions/0001-one-function-builds-every-mail.md).
+- **One function to build a mail.** *Built.* The mails are built by the kernel's mail merge in the
+  crate `i3cm-text` (feature `merge`, which fills the template per row and builds on `compose`,
+  the function that builds the mails of the `mail` module). The early copy of that code and the
+  module's own MIME code are gone; the finished message is written by `mail`. See
+  [decisions/0001](decisions/0001-one-function-builds-every-mail.md).
 - **Built when handed over, checked against the approval.** `renderBatch` no longer stores a
-  message; it checks every row and keeps a hash of the parts it built (`partsHash`). `sendBatch`
+  message; it checks every row and keeps a hash of the parts it built (`partsHash`) (*built*).
+  `sendBatch`
   builds each mail again and hands it over only when the hash matches, so a letterhead or asset
   changed after the approval stops the mailing instead of reaching recipients. See
   [decisions/0010](decisions/0010-cross-check-at-hand-over.md).
-- **A row is no longer a delivery.** `massmail:Delivery` keeps the row and the result of the check
+- **A row is no longer a delivery.** *Built.* `massmail:Delivery` keeps the row and the result of
+  the check
   before the approval; message, sending state, retries and the drone's report live at the
   `mail:Mail` only. The mail names its mailing (`campaign`) and its row (`campaignKey`).
-- **Cancelling.** The first `cancel` only sets the mailing to `cancelled`, which stops every
-  further hand-over at once; further calls of `cancel` (or the generator) cancel the mails already
+- **Cancelling.** The first `cancel` only sets the mailing to `cancelled` (*built*), which stops
+  every further hand-over at once; further calls of `cancel` (or the generator) cancel the mails already
   handed over through `mail:cancelCampaign`.
 - **Smaller calls.** Every call writes at most 50 rows and the mailing: `loadRecipients` 40 rows
-  per call, `renderBatch` 25 (at most 50), `sendBatch` 20 (at most 50). A mail is at most 2 MiB.
-- **Nothing frozen, no SVG.** The module freezes none of its objects
+  per call, `renderBatch` 25 (*built*), `sendBatch` 20 (at most 50). A mail is at most 2 MiB
+  (*built*).
+- **Nothing frozen, no SVG.** *Built.* The module freezes none of its objects
   ([decisions/0011](decisions/0011-the-module-freezes-nothing.md)); SVG images are refused at
   their row ([decisions/0012](decisions/0012-no-svg-images.md)).
-- **No SES events in this module.** `massmail:Event`, `recordEvent`, the profile `eventSink`, the
+- **No SES events in this module.** *Built, except that the reader is still in this repository.*
+  `massmail:Event`, `recordEvent`, the profile `eventSink`, the
   delivery's `outcome`, the filters `bounced` and `complained` and the event reader leave the
   module. `massmail` keeps only the two SES headers it puts into every mail of a mailing with
   `sesConfigurationSet`.

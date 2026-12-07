@@ -1,11 +1,11 @@
 # 0012 — SVG images are refused
 
-- Status: proposed (specified for the next milestone, not built)
+- Status: proposed (specified for the next milestone; built)
 - Date: 2026-12-06
 
 ## Context
 
-The current implementation (on `main`) converts SVG images to PNG when it builds a mail. The `mail` module, which writes the message from the next milestone on, builds without SVG support and refuses an SVG in a letterhead and as an image part of a mail.
+Version 0.1.0 converted SVG images to PNG when it builds a mail. The `mail` module, which writes the message from the next milestone on, builds without SVG support and refuses an SVG in a letterhead and as an image part of a mail.
 
 ## Decision
 

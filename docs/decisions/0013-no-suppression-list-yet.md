@@ -5,7 +5,7 @@
 
 ## Context
 
-The provider reports addresses that bounced permanently or whose owners complained. Writing to them again harms the sender. The current implementation (on `main`) has the filters `bounced` and `complained` on deliveries, but no list of addresses and no check against one. With the events in a module of their own ([0006](0006-provider-events-in-their-own-module.md)), the data for such a list no longer lives here.
+The provider reports addresses that bounced permanently or whose owners complained. Writing to them again harms the sender. Version 0.1.0 had the filters `bounced` and `complained` on deliveries, but no list of addresses and no check against one. With the events in a module of their own ([0006](0006-provider-events-in-their-own-module.md)), the data for such a list no longer lives here.
 
 ## Decision
 
