@@ -1,0 +1,861 @@
+//! A fake kernel for the tests: applies orders, answers queries and plays the module `mail` for
+//! `call`.
+//!
+//! - **Recording:** every `call` and every `generator` request is kept, failed ones too.
+//! - **Contract of `mail:sendRendered`:** a call is checked as the module `mail` checks it (at
+//!   most 50 items, the size rule, required fields, keys, headers without control characters, no
+//!   SVG images, a released campaign, the right to create mails); a table of keys to mails answers
+//!   a key queued before with `existing`.
+//! - **Jobs:** [`Fake::job`] runs an operation as one order of the kernel: if it fails, or one of
+//!   its calls failed, everything it wrote is undone. It counts the objects the job wrote.
+//! - **Clock:** `now()` reads a clock the test sets ([`Fake::set_now`]) and that may advance by a
+//!   fixed step on every reading ([`Fake::set_tick`]).
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use serde_json::{Map, Value, json};
+
+use crate::*;
+
+pub(crate) const EX: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../examples/club-invitation"
+);
+
+/// A file of the example mailing.
+pub(crate) fn ex(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{EX}/{name}")).unwrap()
+}
+
+/// Limits of `mail:sendRendered` as the fake checks them.
+pub(crate) const MAIL_MAX_ITEMS: usize = 50;
+pub(crate) const MAIL_MAX_BYTES: usize = 2_097_152;
+const MAIL_MAX_HEADERS: usize = 20;
+const MAIL_MAX_ITEM_HEADERS: usize = 5;
+const MAIL_MAX_IMAGES: usize = 100;
+const MAIL_MAX_ATTACHMENTS: usize = 50;
+const MAIL_MAX_RECIPIENTS: usize = 100;
+const MAIL_MAX_KEY: usize = 200;
+/// Headers the module `mail` writes itself; a caller may not give them.
+const MAIL_OWN_HEADERS: &[&str] = &[
+    "from",
+    "sender",
+    "to",
+    "cc",
+    "bcc",
+    "reply-to",
+    "subject",
+    "date",
+    "message-id",
+    "mime-version",
+];
+
+#[derive(Clone, Default)]
+pub(crate) struct Obj {
+    pub room: String,
+    pub parts: BTreeMap<String, Map<String, Value>>,
+    pub refs: BTreeMap<String, Vec<String>>,
+    pub content: Option<(Vec<u8>, String)>,
+    pub version: i64,
+}
+
+/// A mail the fake `mail` queued: by `campaignSlot` (`<campaign>|<key>`).
+#[derive(Clone)]
+pub(crate) struct FakeMail {
+    pub id: String,
+    pub message_id: String,
+    pub campaign: String,
+    pub send_status: String,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Kernel {
+    pub objects: BTreeMap<String, Obj>,
+    pub uploads: BTreeMap<String, Vec<u8>>,
+    pub next: u64,
+    /// Every order: whether as the carrier, and the operations.
+    pub orders: Vec<(bool, Value)>,
+    pub mails: BTreeMap<String, FakeMail>,
+    pub generators: BTreeMap<String, Value>,
+}
+
+/// The fake kernel; `may` answers from `denied` (arts refused), `me` is the caller.
+pub(crate) struct Fake {
+    pub k: RefCell<Kernel>,
+    pub me: RefCell<String>,
+    pub denied: RefCell<Vec<String>>,
+    clock: RefCell<DateTime<Utc>>,
+    tick: RefCell<Duration>,
+    /// Every `call`: operation and parameters, in order.
+    pub calls: RefCell<Vec<(String, Value)>>,
+    /// Every `generator` request, in order.
+    pub generator_requests: RefCell<Vec<Value>>,
+    /// Given answers per operation, taken before the fake's own behaviour.
+    answers: RefCell<BTreeMap<String, VecDeque<Result<Value, String>>>>,
+    /// Ids written in the running job.
+    written: RefCell<BTreeSet<String>>,
+    /// The first failure of an order or call in the running job.
+    failure: RefCell<Option<String>>,
+    /// Objects written by the last job.
+    pub last_writes: RefCell<usize>,
+}
+
+fn end_of(reference: &str) -> (&str, String) {
+    // "massmail:Delivery.mailing": the end `mailing` at the object `from`; the other side gets
+    // the reference name, enough for these tests
+    let (_, end) = reference.rsplit_once('.').unwrap();
+    (end, reference.to_string())
+}
+
+fn mail_error(id: &str, status: u16, description: &str, params: Value) -> String {
+    json!({ "error_id": id, "description": description, "params": params, "status": status })
+        .to_string()
+}
+
+fn mail_bad(description: &str, params: Value) -> String {
+    mail_error("mail.bad_params", 400, description, params)
+}
+
+/// 4·⌈n/3⌉: the length of `n` bytes in base64.
+pub(crate) fn b64_len(n: usize) -> usize {
+    n.div_ceil(3) * 4
+}
+
+impl Fake {
+    pub fn new() -> Self {
+        let f = Fake {
+            k: RefCell::new(Kernel::default()),
+            me: RefCell::new("acct-author".into()),
+            denied: RefCell::new(vec![]),
+            clock: RefCell::new(Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap()),
+            tick: RefCell::new(Duration::zero()),
+            calls: RefCell::new(vec![]),
+            generator_requests: RefCell::new(vec![]),
+            answers: RefCell::new(BTreeMap::new()),
+            written: RefCell::new(BTreeSet::new()),
+            failure: RefCell::new(None),
+            last_writes: RefCell::new(0),
+        };
+        for (acct, t) in [
+            ("acct-author", "base:PersonAccount"),
+            ("acct-other", "base:PersonAccount"),
+            ("acct-drone", "base:DroneAccount"),
+        ] {
+            f.put(acct, "root", t, json!({}));
+        }
+        f.put(
+            "mb1",
+            "r-mail",
+            "mail:Mailbox",
+            json!({ "name": "Verein", "server": "imap.example.org", "account": "vorstand@example.org" }),
+        );
+        f.put(
+            "lh1",
+            "r1",
+            LETTERHEAD,
+            json!({ "name": "Verein", "html": String::from_utf8(ex("letterhead/layout.html")).unwrap(), "txt": String::from_utf8(ex("letterhead/layout.txt")).unwrap() }),
+        );
+        for (i, (name, file, mt)) in [
+            ("logo.png", "letterhead/logo.png", "image/png"),
+            ("style.css", "letterhead/style.css", "text/css"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("as{i}");
+            f.put(
+                &id,
+                "r1",
+                ASSET,
+                json!({ "ownerId": "lh1", "name": name, "role": "asset" }),
+            );
+            let mut k = f.k.borrow_mut();
+            let o = k.objects.get_mut(&id).unwrap();
+            o.content = Some((ex(file), mt.into()));
+            o.refs.insert("letterhead".into(), vec!["lh1".into()]);
+        }
+        f
+    }
+
+    pub fn put(&self, id: &str, room: &str, t: &str, attrs: Value) {
+        let mut o = Obj {
+            room: room.into(),
+            version: 1,
+            ..Default::default()
+        };
+        o.parts.insert(t.into(), attrs.as_object().unwrap().clone());
+        self.k.borrow_mut().objects.insert(id.into(), o);
+    }
+
+    pub fn upload(&self, bytes: &[u8]) -> String {
+        let mut k = self.k.borrow_mut();
+        k.next += 1;
+        let h = format!("upl_{}", k.next);
+        k.uploads.insert(h.clone(), bytes.to_vec());
+        h
+    }
+
+    pub fn attrs(&self, id: &str, t: &str) -> Map<String, Value> {
+        self.k.borrow().objects[id].parts[t].clone()
+    }
+
+    pub fn of_type(&self, t: &str) -> Vec<String> {
+        self.k
+            .borrow()
+            .objects
+            .iter()
+            .filter(|(_, o)| o.parts.contains_key(t))
+            .map(|(i, _)| i.clone())
+            .collect()
+    }
+
+    pub fn deny(&self, art: &str) {
+        self.denied.borrow_mut().push(art.into());
+    }
+
+    /// Set the clock.
+    pub fn set_now(&self, t: DateTime<Utc>) {
+        *self.clock.borrow_mut() = t;
+    }
+
+    /// Let the clock advance by `step` on every reading.
+    pub fn set_tick(&self, step: Duration) {
+        *self.tick.borrow_mut() = step;
+    }
+
+    /// Answer the next `call` of `op` with `answer` instead of the fake's own behaviour.
+    pub fn answer(&self, op: &str, answer: Result<Value, String>) {
+        self.answers
+            .borrow_mut()
+            .entry(op.into())
+            .or_default()
+            .push_back(answer);
+    }
+
+    /// The calls of one operation, their parameters in order.
+    pub fn calls_of(&self, op: &str) -> Vec<Value> {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|(o, _)| o == op)
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    /// Run `f` as one order of the kernel: if it fails, or one of its orders or calls failed
+    /// (the kernel aborts the order then, even if the module code goes on), nothing it wrote
+    /// stays. Records the number of objects it wrote in `last_writes`.
+    pub fn job<F>(&self, f: F) -> Result<Value, String>
+    where
+        F: FnOnce(&Fake) -> Result<Value, String>,
+    {
+        let before = self.k.borrow().clone();
+        self.written.borrow_mut().clear();
+        *self.failure.borrow_mut() = None;
+        let out = f(self);
+        let failed = self.failure.borrow_mut().take();
+        *self.last_writes.borrow_mut() = self.written.borrow().len();
+        let out = match (out, failed) {
+            (Ok(_), Some(e)) => Err(e),
+            (out, _) => out,
+        };
+        if out.is_err() {
+            // keep what records the test reads (orders are kept for inspection)
+            let orders = std::mem::take(&mut self.k.borrow_mut().orders);
+            *self.k.borrow_mut() = Kernel { orders, ..before };
+        }
+        out
+    }
+
+    fn fail(&self, e: String) -> String {
+        self.failure.borrow_mut().get_or_insert(e.clone());
+        e
+    }
+
+    pub fn view(&self, id: &str) -> Result<Value, String> {
+        let k = self.k.borrow();
+        let o = k
+            .objects
+            .get(id)
+            .ok_or_else(|| error("object.not_found", "no such object", json!({ "id": id })))?;
+        let parts: Vec<Value> = o
+            .parts
+            .iter()
+            .map(|(t, a)| json!({ "type": t, "attributes": a }))
+            .collect();
+        let mut v = json!({ "id": id, "room": o.room, "parts": parts, "references": o.refs, "_version": o.version });
+        if let Some((c, mt)) = &o.content {
+            v["content"] = json!({ "size": c.len(), "mediaType": mt });
+        }
+        Ok(v)
+    }
+
+    pub fn apply(&self, system: bool, ops: &Value) -> Result<Value, String> {
+        let r = self.apply_inner(system, ops);
+        r.map_err(|e| self.fail(e))
+    }
+
+    fn apply_inner(&self, system: bool, ops: &Value) -> Result<Value, String> {
+        let mut k = self.k.borrow_mut();
+        k.orders.push((system, ops.clone()));
+        if let Some(ev) = ops.get("expectVersions").and_then(Value::as_object) {
+            for (id, v) in ev {
+                if k.objects.get(id).map(|o| o.version) != v.as_i64() {
+                    return Err(error("version.changed", "changed", json!({ "id": id })));
+                }
+            }
+        }
+        let list = ops.get("ops").unwrap_or(ops).as_array().unwrap().clone();
+        let mut names: BTreeMap<String, String> = BTreeMap::new();
+        let resolve = |names: &BTreeMap<String, String>, s: &str| {
+            names.get(s).cloned().unwrap_or_else(|| s.to_string())
+        };
+        let mut written = self.written.borrow_mut();
+        for op in &list {
+            match op["op"].as_str().unwrap() {
+                "create" => {
+                    k.next += 1;
+                    let id = format!("o{}", k.next);
+                    names.insert(op["ref"].as_str().unwrap().into(), id.clone());
+                    let mut o = Obj {
+                        room: op["room"].as_str().unwrap().into(),
+                        version: 1,
+                        ..Default::default()
+                    };
+                    for (t, a) in op["types"].as_object().unwrap() {
+                        o.parts.insert(t.clone(), a.as_object().unwrap().clone());
+                    }
+                    written.insert(id.clone());
+                    k.objects.insert(id, o);
+                }
+                "update" => {
+                    let id = resolve(&names, op["id"].as_str().unwrap());
+                    let o = k.objects.get_mut(&id).ok_or("no object")?;
+                    o.version += 1;
+                    for (t, a) in op["types"].as_object().unwrap() {
+                        let p = o.parts.entry(t.clone()).or_default();
+                        for (n, v) in a.as_object().unwrap() {
+                            if v.is_null() {
+                                p.remove(n);
+                            } else {
+                                p.insert(n.clone(), v.clone());
+                            }
+                        }
+                    }
+                    written.insert(id);
+                }
+                "link" => {
+                    let from = resolve(&names, op["from"].as_str().unwrap());
+                    let to = resolve(&names, op["to"].as_str().unwrap());
+                    let (end, name) = end_of(op["reference"].as_str().unwrap());
+                    k.objects
+                        .get_mut(&from)
+                        .ok_or("no from")?
+                        .refs
+                        .entry(end.into())
+                        .or_default()
+                        .push(to.clone());
+                    k.objects
+                        .get_mut(&to)
+                        .ok_or("no to")?
+                        .refs
+                        .entry(name)
+                        .or_default()
+                        .push(from.clone());
+                    written.insert(from);
+                }
+                "content" => {
+                    let id = resolve(&names, op["id"].as_str().unwrap());
+                    let bytes = k
+                        .uploads
+                        .remove(op["upload"].as_str().unwrap())
+                        .ok_or("upload gone")?;
+                    let o = k.objects.get_mut(&id).ok_or("no object")?;
+                    o.content = Some((bytes, op["mediaType"].as_str().unwrap().into()));
+                    o.version += 1;
+                    written.insert(id);
+                }
+                "delete" => {
+                    let id = resolve(&names, op["id"].as_str().unwrap());
+                    k.objects.remove(&id).ok_or("no object")?;
+                    written.insert(id);
+                }
+                other => panic!("op {other}"),
+            }
+        }
+        Ok(Value::Object(
+            names
+                .into_iter()
+                .map(|(a, b)| (a, Value::String(b)))
+                .collect(),
+        ))
+    }
+
+    pub fn find(&self, t: &str, filter: &Value) -> Value {
+        let w = filter["where"].as_str().unwrap_or("");
+        let limit = filter["limit"].as_u64().unwrap_or(50) as usize;
+        let after = filter["after"].as_str();
+        let k = self.k.borrow();
+        let hits: Vec<Value> = k
+            .objects
+            .iter()
+            .filter(|(id, o)| o.parts.get(t).is_some_and(|a| matches(w, a)) && after.is_none_or(|x| id.as_str() > x))
+            .take(limit)
+            .map(|(id, o)| {
+                let parts: Vec<Value> = o.parts.iter().map(|(t, a)| json!({ "type": t, "attributes": a })).collect();
+                let mut v = json!({ "id": id, "room": o.room, "parts": parts, "references": o.refs, "_version": o.version });
+                if let Some((_, mt)) = &o.content {
+                    v["content"] = json!({ "mediaType": mt });
+                }
+                v
+            })
+            .collect();
+        let next = if hits.len() == limit {
+            hits.last().and_then(|v| v["id"].as_str()).map(String::from)
+        } else {
+            None
+        };
+        json!({ "items": hits, "next": next })
+    }
+
+    /// `mail:sendRendered` as the module `mail` answers it.
+    fn send_rendered(&self, p: &Value) -> Result<Value, String> {
+        let mailbox = p["mailbox"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| mail_bad("mailbox is required", json!({})))?;
+        let campaign = p["campaign"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| mail_bad("campaign is required", json!({})))?;
+        if campaign.contains('|') {
+            return Err(mail_bad("campaign must not contain |", json!({})));
+        }
+        // the campaign: an approved mailing dispatched by the caller, read in the caller's identity
+        let released = self
+            .view(campaign)
+            .ok()
+            .and_then(|v| part(&v, MAILING).cloned())
+            .is_some_and(|m| {
+                attr_str(&m, "status").as_deref() == Some("approved")
+                    && attr_str(&m, "dispatcher") == Some(self.me())
+            });
+        if !released {
+            return Err(mail_error(
+                "mail.campaign_not_released",
+                409,
+                "the campaign is not released",
+                json!({ "campaign": campaign }),
+            ));
+        }
+        if !self.may(mailbox, "create@mail:Mail")? {
+            return Err(mail_error(
+                "mail.not_sender",
+                404,
+                "you may not send from this mailbox",
+                json!({ "mailbox": mailbox }),
+            ));
+        }
+        check_headers(&p["headers"], MAIL_MAX_HEADERS)?;
+        let items = p["items"]
+            .as_array()
+            .ok_or_else(|| mail_bad("items is required", json!({})))?;
+        if items.is_empty() {
+            return Err(mail_bad("items is empty", json!({})));
+        }
+        if items.len() > MAIL_MAX_ITEMS {
+            return Err(mail_error(
+                "mail.too_many_items",
+                400,
+                "more than 50 items",
+                json!({ "count": items.len() }),
+            ));
+        }
+        let attachments: Vec<usize> = match p.get("attachments") {
+            None | Some(Value::Null) => vec![],
+            Some(Value::Array(a)) => {
+                if a.len() > MAIL_MAX_ATTACHMENTS {
+                    return Err(mail_bad("more than 50 attachments", json!({})));
+                }
+                a.iter()
+                    .map(|id| {
+                        self.content(id.as_str().unwrap_or_default())
+                            .map(|c| c.len())
+                    })
+                    .collect::<Result<_, _>>()?
+            }
+            Some(_) => return Err(mail_bad("attachments must be a list of ids", json!({}))),
+        };
+        let mut keys = BTreeSet::new();
+        for it in items {
+            let key = it["key"].as_str().unwrap_or_default();
+            let printable = key.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+                && !key.contains(['"', '\\', '|']);
+            if key.is_empty() || key.len() > MAIL_MAX_KEY || !printable {
+                return Err(mail_bad("bad key", json!({ "key": key })));
+            }
+            if !keys.insert(key.to_string()) {
+                return Err(mail_bad("a key appears twice", json!({ "key": key })));
+            }
+        }
+        // per item: an error of its own, or its size
+        let checked: Vec<Result<usize, String>> = items
+            .iter()
+            .map(|it| check_item(it, &attachments))
+            .collect();
+        let total: usize = checked.iter().filter_map(|c| c.as_ref().ok()).sum();
+        if total > MAIL_MAX_BYTES {
+            return Err(mail_error(
+                "mail.too_many_items",
+                400,
+                "the items are larger than 2 MB together",
+                json!({ "size": total }),
+            ));
+        }
+        let mut results = Vec::new();
+        let mut k = self.k.borrow_mut();
+        for (it, c) in items.iter().zip(checked) {
+            if let Err(e) = c {
+                results.push(json!({ "error": serde_json::from_str::<Value>(&e).unwrap() }));
+                continue;
+            }
+            let slot = format!("{campaign}|{}", it["key"].as_str().unwrap());
+            match k.mails.get(&slot) {
+                Some(m) => results.push(json!({ "id": m.id, "messageId": m.message_id, "existing": true, "sendStatus": m.send_status })),
+                None => {
+                    k.next += 1;
+                    let m = FakeMail {
+                        id: format!("mail{}", k.next),
+                        message_id: format!("m{}@example.org", k.next),
+                        campaign: campaign.to_string(),
+                        send_status: "queued".into(),
+                    };
+                    results.push(json!({ "id": m.id, "messageId": m.message_id }));
+                    k.mails.insert(slot, m);
+                }
+            }
+        }
+        Ok(json!({ "results": results }))
+    }
+
+    /// `mail:cancelCampaign`: queued mails of the campaign become `cancelled`, 50 per call.
+    fn cancel_campaign(&self, p: &Value) -> Result<Value, String> {
+        let campaign = p["campaign"]
+            .as_str()
+            .ok_or_else(|| mail_bad("campaign is required", json!({})))?;
+        let mut k = self.k.borrow_mut();
+        let mut n = 0;
+        for m in k
+            .mails
+            .values_mut()
+            .filter(|m| m.campaign == campaign && m.send_status == "queued")
+        {
+            if n == 50 {
+                break;
+            }
+            m.send_status = "cancelled".into();
+            n += 1;
+        }
+        let more = k
+            .mails
+            .values()
+            .any(|m| m.campaign == campaign && m.send_status == "queued");
+        Ok(json!({ "cancelled": n, "more": more }))
+    }
+}
+
+/// Headers as `[[name, value]]`: at most `max`, names of letters, digits and `-`, none `mail`
+/// writes itself or `Content-…`, values without control characters but the tab.
+fn check_headers(h: &Value, max: usize) -> Result<(), String> {
+    let list = match h {
+        Value::Null => return Ok(()),
+        Value::Array(a) => a,
+        _ => return Err(mail_bad("headers must be a list", json!({}))),
+    };
+    if list.len() > max {
+        return Err(mail_bad("too many headers", json!({ "limit": max })));
+    }
+    for pair in list {
+        let (Some(name), Some(value)) = (pair[0].as_str(), pair[1].as_str()) else {
+            return Err(mail_bad("a header is [name, value]", json!({})));
+        };
+        let lower = name.to_ascii_lowercase();
+        if name.is_empty()
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            || MAIL_OWN_HEADERS.contains(&lower.as_str())
+            || lower.starts_with("content-")
+        {
+            return Err(mail_bad("header name not allowed", json!({ "name": name })));
+        }
+        if value.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(mail_bad(
+                "control character in a header",
+                json!({ "name": name }),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One item: an error of this item only (as JSON), or its size after the size rule.
+fn check_item(it: &Value, attachments: &[usize]) -> Result<usize, String> {
+    let addrs = |k: &str| -> Result<Vec<String>, String> {
+        match &it[k] {
+            Value::Null => Ok(vec![]),
+            Value::Array(a) => a
+                .iter()
+                .map(|x| {
+                    let s = x.as_str().unwrap_or_default();
+                    let ok = s.matches('@').count() == 1
+                        && !s.starts_with('@')
+                        && !s.ends_with('@')
+                        && s.chars()
+                            .all(|c| c.is_ascii_graphic() && !"<>,;:\"()[]\\".contains(c));
+                    if ok {
+                        Ok(s.to_string())
+                    } else {
+                        Err(mail_bad(
+                            "not an address",
+                            json!({ "field": k, "address": s }),
+                        ))
+                    }
+                })
+                .collect(),
+            _ => Err(mail_bad("addresses are a list", json!({ "field": k }))),
+        }
+    };
+    let (to, cc, bcc) = (addrs("to")?, addrs("cc")?, addrs("bcc")?);
+    if to.is_empty() {
+        return Err(mail_bad("to is required", json!({})));
+    }
+    if to.len() + cc.len() + bcc.len() > MAIL_MAX_RECIPIENTS {
+        return Err(mail_bad("more than 100 recipients", json!({})));
+    }
+    if it["subject"].as_str().is_none_or(str::is_empty) {
+        return Err(mail_bad("subject is required", json!({})));
+    }
+    check_headers(&it["headers"], MAIL_MAX_ITEM_HEADERS)?;
+    let parts = &it["parts"];
+    let text = parts["text"]
+        .as_str()
+        .ok_or_else(|| mail_bad("parts.text is required", json!({})))?;
+    let mut size = b64_len(text.len());
+    if let Some(h) = parts["html"].as_str() {
+        size += b64_len(h.len());
+    }
+    let images = match &parts["images"] {
+        Value::Null => vec![],
+        Value::Array(a) => a.clone(),
+        _ => return Err(mail_bad("images are a list", json!({}))),
+    };
+    if images.len() > MAIL_MAX_IMAGES {
+        return Err(mail_bad("more than 100 images", json!({})));
+    }
+    for img in &images {
+        let (Some(_cid), Some(filename), Some(media), Some(data)) = (
+            img["cid"].as_str(),
+            img["filename"].as_str(),
+            img["mediaType"].as_str(),
+            img["data"].as_str(),
+        ) else {
+            return Err(mail_bad(
+                "an image is {cid, filename, mediaType, data}",
+                json!({}),
+            ));
+        };
+        if media.eq_ignore_ascii_case("image/svg+xml")
+            || filename.to_ascii_lowercase().ends_with(".svg")
+        {
+            return Err(mail_bad(
+                "SVG images are not sent",
+                json!({ "filename": filename }),
+            ));
+        }
+        let bytes = B64
+            .decode(data)
+            .map_err(|_| mail_bad("image data is not base64", json!({ "filename": filename })))?;
+        size += b64_len(bytes.len());
+    }
+    size += attachments.iter().map(|n| b64_len(*n)).sum::<usize>();
+    if size > MAIL_MAX_BYTES {
+        return Err(mail_error(
+            "mail.item_too_large",
+            400,
+            "the item is larger than 2 MB",
+            json!({ "size": size }),
+        ));
+    }
+    Ok(size)
+}
+
+/// `a = 'x' and (b = 'y' or b = 'z') and n = 3`, as the operations write them.
+pub(crate) fn matches(w: &str, a: &Map<String, Value>) -> bool {
+    if w.is_empty() {
+        return true;
+    }
+    w.split(" and ").all(|c| {
+        let c = c.trim().trim_start_matches('(').trim_end_matches(')');
+        c.split(" or ").any(|t| {
+            let (f, v) = t.split_once(" = ").unwrap();
+            let have = a.get(f.trim());
+            match v
+                .trim()
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+            {
+                Some(s) => have.and_then(Value::as_str) == Some(s),
+                None => have.and_then(Value::as_u64) == v.trim().parse().ok(),
+            }
+        })
+    })
+}
+
+impl Host for Fake {
+    fn get(&self, id: &str) -> Result<Value, String> {
+        self.view(id)
+    }
+    fn query(&self, t: &str, f: &Value) -> Result<Value, String> {
+        Ok(self.find(t, f))
+    }
+    fn order(&self, ops: &Value) -> Result<Value, String> {
+        for op in ops.get("ops").unwrap_or(ops).as_array().unwrap() {
+            if op["op"] == "create" {
+                for t in op["types"].as_object().unwrap().keys() {
+                    if self.denied.borrow().contains(&format!("create@{t}")) {
+                        return Err(self.fail(error(
+                            "rights.denied",
+                            "denied",
+                            json!({ "art": "create" }),
+                        )));
+                    }
+                }
+            }
+        }
+        self.apply(false, ops)
+    }
+    fn order_as_system(&self, ops: &Value) -> Result<Value, String> {
+        self.apply(true, ops)
+    }
+    fn get_as_system(&self, id: &str) -> Result<Value, String> {
+        self.view(id)
+    }
+    fn query_as_system(&self, t: &str, f: &Value) -> Result<Value, String> {
+        Ok(self.find(t, f))
+    }
+    fn upload(&self, handle: &str) -> Result<Vec<u8>, String> {
+        self.k
+            .borrow()
+            .uploads
+            .get(handle)
+            .cloned()
+            .ok_or_else(|| error("upload.not_found", "no upload", json!({})))
+    }
+    fn put_upload_as_system(&self, data: &[u8]) -> Result<String, String> {
+        Ok(Fake::upload(self, data))
+    }
+    fn content(&self, id: &str) -> Result<Vec<u8>, String> {
+        self.k
+            .borrow()
+            .objects
+            .get(id)
+            .and_then(|o| o.content.clone())
+            .map(|c| c.0)
+            .ok_or_else(|| error("content.none", "no content", json!({ "id": id })))
+    }
+    fn content_as_system(&self, id: &str) -> Result<Vec<u8>, String> {
+        self.content(id)
+    }
+    fn may(&self, _id: &str, art: &str) -> Result<bool, String> {
+        Ok(!self.denied.borrow().iter().any(|d| d == art))
+    }
+    fn call(&self, op: &str, params: &Value) -> Result<Value, String> {
+        self.calls
+            .borrow_mut()
+            .push((op.to_string(), params.clone()));
+        let given = self
+            .answers
+            .borrow_mut()
+            .get_mut(op)
+            .and_then(VecDeque::pop_front);
+        let out = match given {
+            Some(a) => a,
+            None => match op {
+                "mail:sendRendered" => self.send_rendered(params),
+                "mail:cancelCampaign" => self.cancel_campaign(params),
+                _ => Err(error(
+                    "module.unknown_operation",
+                    "no such operation",
+                    json!({ "op": op }),
+                )),
+            },
+        };
+        out.map_err(|e| self.fail(e))
+    }
+    fn generator(&self, request: &Value) -> Result<Value, String> {
+        self.generator_requests.borrow_mut().push(request.clone());
+        let mut k = self.k.borrow_mut();
+        match request["action"].as_str().unwrap_or_default() {
+            "create" => {
+                k.next += 1;
+                let id = format!("gen{}", k.next);
+                let mut g = request.clone();
+                g["state"] = json!("active");
+                g["identity"] = json!(self.me());
+                k.generators.insert(id.clone(), g);
+                Ok(json!({ "id": id }))
+            }
+            "update" => {
+                let id = request["id"].as_str().unwrap_or_default();
+                let g = k.generators.get_mut(id).ok_or_else(|| {
+                    error("generator.not_found", "no generator", json!({ "id": id }))
+                })?;
+                for (n, v) in request
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(n, _)| !matches!(n.as_str(), "action" | "id"))
+                {
+                    g[n] = v.clone();
+                }
+                Ok(json!({}))
+            }
+            "remove" => {
+                let id = request["id"].as_str().unwrap_or_default();
+                k.generators.remove(id).ok_or_else(|| {
+                    error("generator.not_found", "no generator", json!({ "id": id }))
+                })?;
+                Ok(json!({}))
+            }
+            "list" => Ok(Value::Array(
+                k.generators
+                    .iter()
+                    .map(|(id, g)| json!({ "id": id, "state": g["state"], "name": g["name"] }))
+                    .collect(),
+            )),
+            other => Err(error(
+                "generator.bad_request",
+                "unknown action",
+                json!({ "action": other }),
+            )),
+        }
+        .map_err(|e| self.fail(e))
+    }
+    fn me(&self) -> String {
+        self.me.borrow().clone()
+    }
+    fn is_system(&self) -> Result<bool, String> {
+        Ok(*self.me.borrow() == "massmail:system")
+    }
+    fn rooms(&self) -> Result<Value, String> {
+        Ok(json!({ "massmail": "r1" }))
+    }
+    fn now(&self) -> DateTime<Utc> {
+        let t = *self.clock.borrow();
+        *self.clock.borrow_mut() = t + *self.tick.borrow();
+        t
+    }
+}

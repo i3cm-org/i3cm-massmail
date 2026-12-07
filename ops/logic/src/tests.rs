@@ -1,362 +1,11 @@
-//! The operations against a small in-memory kernel that applies orders and answers queries.
-
-use std::cell::RefCell;
-use std::collections::BTreeMap;
+//! The operations against the fake kernel of `crate::fake`.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use chrono::{TimeZone, Utc};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
+use crate::fake::*;
 use crate::*;
-
-const EX: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/club-invitation"
-);
-
-fn ex(name: &str) -> Vec<u8> {
-    std::fs::read(format!("{EX}/{name}")).unwrap()
-}
-
-#[derive(Clone, Default)]
-struct Obj {
-    room: String,
-    parts: BTreeMap<String, Map<String, Value>>,
-    refs: BTreeMap<String, Vec<String>>,
-    content: Option<(Vec<u8>, String)>,
-    version: i64,
-}
-
-#[derive(Default)]
-struct Kernel {
-    objects: BTreeMap<String, Obj>,
-    uploads: BTreeMap<String, Vec<u8>>,
-    next: u64,
-    orders: Vec<(bool, Value)>,
-}
-
-/// The fake kernel; `may` answers from `denied` (arts refused), `me` is the caller.
-struct Fake {
-    k: RefCell<Kernel>,
-    me: RefCell<String>,
-    denied: RefCell<Vec<String>>,
-}
-
-fn end_of(reference: &str) -> (&str, String) {
-    // "massmail:Delivery.mailing": the end `mailing` at the object `from`; the other side gets
-    // the reference name, enough for these tests
-    let (_, end) = reference.rsplit_once('.').unwrap();
-    (end, reference.to_string())
-}
-
-impl Fake {
-    fn new() -> Self {
-        let f = Fake {
-            k: RefCell::new(Kernel::default()),
-            me: RefCell::new("acct-author".into()),
-            denied: RefCell::new(vec![]),
-        };
-        for (acct, t) in [
-            ("acct-author", "base:PersonAccount"),
-            ("acct-other", "base:PersonAccount"),
-            ("acct-drone", "base:DroneAccount"),
-        ] {
-            f.put(acct, "root", t, json!({}));
-        }
-        f.put("mb1", "r-mail", "mail:Mailbox", json!({ "name": "Verein", "server": "imap.example.org", "account": "vorstand@example.org" }));
-        f.put("lh1", "r1", LETTERHEAD, json!({ "name": "Verein", "html": String::from_utf8(ex("letterhead/layout.html")).unwrap(), "txt": String::from_utf8(ex("letterhead/layout.txt")).unwrap() }));
-        for (i, (name, file, mt)) in [
-            ("logo.png", "letterhead/logo.png", "image/png"),
-            ("style.css", "letterhead/style.css", "text/css"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let id = format!("as{i}");
-            f.put(
-                &id,
-                "r1",
-                ASSET,
-                json!({ "ownerId": "lh1", "name": name, "role": "asset" }),
-            );
-            let mut k = f.k.borrow_mut();
-            let o = k.objects.get_mut(&id).unwrap();
-            o.content = Some((ex(file), mt.into()));
-            o.refs.insert("letterhead".into(), vec!["lh1".into()]);
-        }
-        f
-    }
-
-    fn put(&self, id: &str, room: &str, t: &str, attrs: Value) {
-        let mut o = Obj {
-            room: room.into(),
-            version: 1,
-            ..Default::default()
-        };
-        o.parts.insert(t.into(), attrs.as_object().unwrap().clone());
-        self.k.borrow_mut().objects.insert(id.into(), o);
-    }
-
-    fn upload(&self, bytes: &[u8]) -> String {
-        let mut k = self.k.borrow_mut();
-        k.next += 1;
-        let h = format!("upl_{}", k.next);
-        k.uploads.insert(h.clone(), bytes.to_vec());
-        h
-    }
-
-    fn attrs(&self, id: &str, t: &str) -> Map<String, Value> {
-        self.k.borrow().objects[id].parts[t].clone()
-    }
-
-    fn of_type(&self, t: &str) -> Vec<String> {
-        self.k
-            .borrow()
-            .objects
-            .iter()
-            .filter(|(_, o)| o.parts.contains_key(t))
-            .map(|(i, _)| i.clone())
-            .collect()
-    }
-
-    fn deny(&self, art: &str) {
-        self.denied.borrow_mut().push(art.into());
-    }
-
-    fn view(&self, id: &str) -> Result<Value, String> {
-        let k = self.k.borrow();
-        let o = k
-            .objects
-            .get(id)
-            .ok_or_else(|| error("object.not_found", "no such object", json!({ "id": id })))?;
-        let parts: Vec<Value> = o
-            .parts
-            .iter()
-            .map(|(t, a)| json!({ "type": t, "attributes": a }))
-            .collect();
-        let mut v = json!({ "id": id, "room": o.room, "parts": parts, "references": o.refs, "_version": o.version });
-        if let Some((c, mt)) = &o.content {
-            v["content"] = json!({ "size": c.len(), "mediaType": mt });
-        }
-        Ok(v)
-    }
-
-    fn apply(&self, system: bool, ops: &Value) -> Result<Value, String> {
-        let mut k = self.k.borrow_mut();
-        k.orders.push((system, ops.clone()));
-        if let Some(ev) = ops.get("expectVersions").and_then(Value::as_object) {
-            for (id, v) in ev {
-                if k.objects.get(id).map(|o| o.version) != v.as_i64() {
-                    return Err(error("version.changed", "changed", json!({ "id": id })));
-                }
-            }
-        }
-        let list = ops.get("ops").unwrap_or(ops).as_array().unwrap().clone();
-        let mut names: BTreeMap<String, String> = BTreeMap::new();
-        let resolve = |names: &BTreeMap<String, String>, s: &str| {
-            names.get(s).cloned().unwrap_or_else(|| s.to_string())
-        };
-        for op in &list {
-            match op["op"].as_str().unwrap() {
-                "create" => {
-                    k.next += 1;
-                    let id = format!("o{}", k.next);
-                    names.insert(op["ref"].as_str().unwrap().into(), id.clone());
-                    let mut o = Obj {
-                        room: op["room"].as_str().unwrap().into(),
-                        version: 1,
-                        ..Default::default()
-                    };
-                    for (t, a) in op["types"].as_object().unwrap() {
-                        o.parts.insert(t.clone(), a.as_object().unwrap().clone());
-                    }
-                    k.objects.insert(id, o);
-                }
-                "update" => {
-                    let id = resolve(&names, op["id"].as_str().unwrap());
-                    let o = k.objects.get_mut(&id).ok_or("no object")?;
-                    o.version += 1;
-                    for (t, a) in op["types"].as_object().unwrap() {
-                        let p = o.parts.entry(t.clone()).or_default();
-                        for (n, v) in a.as_object().unwrap() {
-                            if v.is_null() {
-                                p.remove(n);
-                            } else {
-                                p.insert(n.clone(), v.clone());
-                            }
-                        }
-                    }
-                }
-                "link" => {
-                    let from = resolve(&names, op["from"].as_str().unwrap());
-                    let to = resolve(&names, op["to"].as_str().unwrap());
-                    let (end, name) = end_of(op["reference"].as_str().unwrap());
-                    k.objects
-                        .get_mut(&from)
-                        .ok_or("no from")?
-                        .refs
-                        .entry(end.into())
-                        .or_default()
-                        .push(to.clone());
-                    k.objects
-                        .get_mut(&to)
-                        .ok_or("no to")?
-                        .refs
-                        .entry(name)
-                        .or_default()
-                        .push(from);
-                }
-                "content" => {
-                    let id = resolve(&names, op["id"].as_str().unwrap());
-                    let bytes = k
-                        .uploads
-                        .remove(op["upload"].as_str().unwrap())
-                        .ok_or("upload gone")?;
-                    let o = k.objects.get_mut(&id).ok_or("no object")?;
-                    o.content = Some((bytes, op["mediaType"].as_str().unwrap().into()));
-                    o.version += 1;
-                }
-                other => panic!("op {other}"),
-            }
-        }
-        Ok(Value::Object(
-            names
-                .into_iter()
-                .map(|(a, b)| (a, Value::String(b)))
-                .collect(),
-        ))
-    }
-
-    fn find(&self, t: &str, filter: &Value) -> Value {
-        let w = filter["where"].as_str().unwrap_or("");
-        let limit = filter["limit"].as_u64().unwrap_or(50) as usize;
-        let after = filter["after"].as_str();
-        let k = self.k.borrow();
-        let hits: Vec<Value> = k
-            .objects
-            .iter()
-            .filter(|(id, o)| {
-                o.parts.get(t).is_some_and(|a| matches(w, a))
-                    && after.is_none_or(|x| id.as_str() > x)
-            })
-            .take(limit)
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|id| {
-                let o = &k.objects[&id];
-                let parts: Vec<Value> = o
-                    .parts
-                    .iter()
-                    .map(|(t, a)| json!({ "type": t, "attributes": a }))
-                    .collect();
-                let mut v =
-                    json!({ "id": id, "room": o.room, "parts": parts, "references": o.refs });
-                if let Some((_, mt)) = &o.content {
-                    v["content"] = json!({ "mediaType": mt });
-                }
-                v
-            })
-            .collect();
-        let next = if hits.len() == limit {
-            hits.last().and_then(|v| v["id"].as_str()).map(String::from)
-        } else {
-            None
-        };
-        json!({ "items": hits, "next": next })
-    }
-}
-
-/// `a = 'x' and (b = 'y' or b = 'z') and n = 3`, as the operations write them.
-fn matches(w: &str, a: &Map<String, Value>) -> bool {
-    if w.is_empty() {
-        return true;
-    }
-    w.split(" and ").all(|c| {
-        let c = c.trim().trim_start_matches('(').trim_end_matches(')');
-        c.split(" or ").any(|t| {
-            let (f, v) = t.split_once(" = ").unwrap();
-            let have = a.get(f.trim());
-            match v
-                .trim()
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-            {
-                Some(s) => have.and_then(Value::as_str) == Some(s),
-                None => have.and_then(Value::as_u64) == v.trim().parse().ok(),
-            }
-        })
-    })
-}
-
-impl Host for Fake {
-    fn get(&self, id: &str) -> Result<Value, String> {
-        self.view(id)
-    }
-    fn query(&self, t: &str, f: &Value) -> Result<Value, String> {
-        Ok(self.find(t, f))
-    }
-    fn order(&self, ops: &Value) -> Result<Value, String> {
-        for op in ops.get("ops").unwrap_or(ops).as_array().unwrap() {
-            if op["op"] == "create" {
-                for t in op["types"].as_object().unwrap().keys() {
-                    if self.denied.borrow().contains(&format!("create@{t}")) {
-                        return Err(error("rights.denied", "denied", json!({ "art": "create" })));
-                    }
-                }
-            }
-        }
-        self.apply(false, ops)
-    }
-    fn order_as_system(&self, ops: &Value) -> Result<Value, String> {
-        self.apply(true, ops)
-    }
-    fn get_as_system(&self, id: &str) -> Result<Value, String> {
-        self.view(id)
-    }
-    fn query_as_system(&self, t: &str, f: &Value) -> Result<Value, String> {
-        Ok(self.find(t, f))
-    }
-    fn upload(&self, handle: &str) -> Result<Vec<u8>, String> {
-        self.k
-            .borrow()
-            .uploads
-            .get(handle)
-            .cloned()
-            .ok_or_else(|| error("upload.not_found", "no upload", json!({})))
-    }
-    fn put_upload_as_system(&self, data: &[u8]) -> Result<String, String> {
-        Ok(Fake::upload(self, data))
-    }
-    fn content(&self, id: &str) -> Result<Vec<u8>, String> {
-        self.k
-            .borrow()
-            .objects
-            .get(id)
-            .and_then(|o| o.content.clone())
-            .map(|c| c.0)
-            .ok_or_else(|| error("content.none", "no content", json!({ "id": id })))
-    }
-    fn content_as_system(&self, id: &str) -> Result<Vec<u8>, String> {
-        self.content(id)
-    }
-    fn may(&self, _id: &str, art: &str) -> Result<bool, String> {
-        Ok(!self.denied.borrow().iter().any(|d| d == art))
-    }
-    fn me(&self) -> String {
-        self.me.borrow().clone()
-    }
-    fn is_system(&self) -> Result<bool, String> {
-        Ok(*self.me.borrow() == "massmail:system")
-    }
-    fn rooms(&self) -> Result<Value, String> {
-        Ok(json!({ "massmail": "r1" }))
-    }
-    fn now(&self) -> chrono::DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap()
-    }
-}
 
 fn err_id(e: &str) -> String {
     serde_json::from_str::<Value>(e).unwrap()["error_id"]
@@ -1196,4 +845,241 @@ fn errors_carry_status_and_hint() {
     );
     assert_eq!(status("massmail.bad_params"), 400);
     assert_eq!(status("massmail.missing_columns"), 422);
+}
+
+// The fake kernel itself: what later tests rely on.
+
+/// A mailing as `mail` sees it when it is released: approved, dispatched by the caller.
+fn released(h: &Fake) -> String {
+    h.put(
+        "ml1",
+        "r1",
+        MAILING,
+        json!({ "status": "approved", "dispatcher": "acct-author" }),
+    );
+    "ml1".into()
+}
+
+fn item(key: &str) -> Value {
+    json!({ "key": key, "to": ["a@example.org"], "subject": "Hello", "parts": { "text": "Hi", "html": "<p>Hi</p>" } })
+}
+
+fn send(h: &Fake, items: Vec<Value>) -> Result<Value, String> {
+    h.call(
+        "mail:sendRendered",
+        &json!({ "mailbox": "mb1", "campaign": "ml1", "items": items }),
+    )
+}
+
+#[test]
+fn fake_mail_queues_once_per_key() {
+    let h = Fake::new();
+    released(&h);
+    let r = send(&h, vec![item("k1"), item("k2")]).unwrap();
+    let res = r["results"].as_array().unwrap();
+    assert_eq!(res.len(), 2);
+    assert!(
+        res[0]["id"].is_string()
+            && res[0]["messageId"].is_string()
+            && res[0].get("existing").is_none()
+    );
+    // the same key again: the mail of the first time
+    let again = send(&h, vec![item("k1")]).unwrap();
+    assert_eq!(again["results"][0]["existing"], true);
+    assert_eq!(again["results"][0]["id"], res[0]["id"]);
+    assert_eq!(again["results"][0]["sendStatus"], "queued");
+    assert_eq!(h.calls_of("mail:sendRendered").len(), 2);
+    // a key twice in one call is refused
+    assert_eq!(
+        err_id(&send(&h, vec![item("k3"), item("k3")]).unwrap_err()),
+        "mail.bad_params"
+    );
+}
+
+#[test]
+fn fake_mail_checks_the_contract() {
+    let h = Fake::new();
+    // not released: not approved, or another dispatcher
+    h.put(
+        "ml1",
+        "r1",
+        MAILING,
+        json!({ "status": "draft", "dispatcher": "acct-author" }),
+    );
+    assert_eq!(
+        err_id(&send(&h, vec![item("k")]).unwrap_err()),
+        "mail.campaign_not_released"
+    );
+    released(&h);
+    *h.me.borrow_mut() = "acct-other".into();
+    assert_eq!(
+        err_id(&send(&h, vec![item("k")]).unwrap_err()),
+        "mail.campaign_not_released"
+    );
+    *h.me.borrow_mut() = "acct-author".into();
+    // more than 50 items
+    let many: Vec<Value> = (0..51).map(|i| item(&format!("k{i}"))).collect();
+    assert_eq!(err_id(&send(&h, many).unwrap_err()), "mail.too_many_items");
+    // bad keys and fields refuse the call or the item
+    assert_eq!(
+        err_id(&send(&h, vec![item("a|b")]).unwrap_err()),
+        "mail.bad_params"
+    );
+    let mut no_subject = item("k1");
+    no_subject["subject"] = json!("");
+    let mut ctl = item("k2");
+    ctl["headers"] = json!([["X-Test", "a\nb"]]);
+    let mut svg = item("k3");
+    svg["parts"]["images"] = json!([{ "cid": "c1", "filename": "x.svg", "mediaType": "image/svg+xml", "data": B64.encode(b"<svg/>") }]);
+    let mut named = item("k4");
+    named["to"] = json!(["Ann <a@example.org>"]);
+    let mut own = item("k5");
+    own["headers"] = json!([["Sender", "x@example.org"]]);
+    let r = send(&h, vec![no_subject, ctl, svg, named, own, item("k6")]).unwrap();
+    let res = r["results"].as_array().unwrap();
+    for e in &res[..5] {
+        assert_eq!(e["error"]["error_id"], "mail.bad_params", "{e}");
+    }
+    assert!(res[5]["id"].is_string());
+    // the right to create mails in the mailbox's room
+    h.deny("create@mail:Mail");
+    assert_eq!(
+        err_id(&send(&h, vec![item("k7")]).unwrap_err()),
+        "mail.not_sender"
+    );
+}
+
+#[test]
+fn fake_mail_applies_the_size_rule() {
+    // 4·⌈n/3⌉ for n = 3k, 3k+1, 3k+2
+    assert_eq!(
+        (b64_len(3), b64_len(4), b64_len(5), b64_len(0)),
+        (4, 8, 8, 0)
+    );
+    let h = Fake::new();
+    released(&h);
+    // one item above 2 MB: an error of that item only
+    let mut big = item("big");
+    big["parts"] = json!({ "text": "x".repeat(MAIL_MAX_BYTES) });
+    let r = send(&h, vec![big, item("small")]).unwrap();
+    assert_eq!(r["results"][0]["error"]["error_id"], "mail.item_too_large");
+    assert!(r["results"][1]["id"].is_string());
+    // items below the limit each but above it together: the whole call fails
+    let half = |k: &str| json!({ "key": k, "to": ["a@example.org"], "subject": "s", "parts": { "text": "x".repeat(MAIL_MAX_BYTES / 2) } });
+    assert_eq!(
+        err_id(&send(&h, vec![half("h1"), half("h2")]).unwrap_err()),
+        "mail.too_many_items"
+    );
+    // attachments of the call count for every item
+    h.put(
+        "att",
+        "r1",
+        ASSET,
+        json!({ "name": "a.pdf", "role": "attachment" }),
+    );
+    h.k.borrow_mut().objects.get_mut("att").unwrap().content =
+        Some((vec![0u8; 3 * 100_000], "application/pdf".into()));
+    let items: Vec<Value> = (0..6).map(|i| item(&format!("a{i}"))).collect();
+    let p = json!({ "mailbox": "mb1", "campaign": "ml1", "attachments": ["att"], "items": items });
+    assert_eq!(
+        err_id(&h.call("mail:sendRendered", &p).unwrap_err()),
+        "mail.too_many_items"
+    );
+}
+
+#[test]
+fn fake_job_undoes_a_failed_order_and_counts_writes() {
+    let h = Fake::new();
+    released(&h);
+    // two objects written
+    h.job(|h| {
+        h.order_as_system(&json!([{ "op": "update", "id": "ml1", "types": { MAILING: { "name": "x" } } }, { "op": "update", "id": "lh1", "types": { LETTERHEAD: { "name": "y" } } }]))
+    })
+    .unwrap();
+    assert_eq!(*h.last_writes.borrow(), 2);
+    // a failed call aborts the job even when the code goes on: nothing it wrote stays
+    h.answer(
+        "mail:sendRendered",
+        Err(error("module.timeout", "too slow", json!({}))),
+    );
+    let e = h
+        .job(|h| {
+            h.order_as_system(
+                &json!([{ "op": "update", "id": "ml1", "types": { MAILING: { "name": "z" } } }]),
+            )?;
+            let _ = send(h, vec![item("k1")]);
+            Ok(json!({}))
+        })
+        .unwrap_err();
+    assert_eq!(err_id(&e), "module.timeout");
+    assert_eq!(h.attrs("ml1", MAILING)["name"], "x");
+    assert!(h.k.borrow().mails.is_empty());
+    // a stale version fails the order
+    let v = h.view("ml1").unwrap()["_version"].clone();
+    h.order_as_system(
+        &json!([{ "op": "update", "id": "ml1", "types": { MAILING: { "name": "w" } } }]),
+    )
+    .unwrap();
+    let stale = json!({ "ops": [{ "op": "update", "id": "ml1", "types": { MAILING: { "name": "v" } } }], "expectVersions": { "ml1": v } });
+    assert_eq!(
+        err_id(&h.job(|h| h.order_as_system(&stale)).unwrap_err()),
+        "version.changed"
+    );
+}
+
+#[test]
+fn fake_generators_clock_and_cancel() {
+    let h = Fake::new();
+    let g = h
+        .generator(&json!({ "action": "create", "rrule": "FREQ=MINUTELY", "target": { "op": "massmail:sendBatch", "params": { "id": "ml1" } }, "name": "massmail ml1" }))
+        .unwrap();
+    let id = g["id"].as_str().unwrap().to_string();
+    assert_eq!(h.k.borrow().generators[&id]["identity"], "acct-author");
+    h.generator(&json!({ "action": "update", "id": id, "state": "resting" }))
+        .unwrap();
+    assert_eq!(
+        h.generator(&json!({ "action": "list" })).unwrap()[0]["state"],
+        "resting"
+    );
+    h.generator(&json!({ "action": "remove", "id": id }))
+        .unwrap();
+    assert!(h.k.borrow().generators.is_empty());
+    assert_eq!(h.generator_requests.borrow().len(), 4);
+    // the clock: set, and advancing on every reading
+    let t = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 7, 9, 30, 0).unwrap();
+    h.set_now(t);
+    h.set_tick(chrono::Duration::milliseconds(500));
+    assert_eq!(h.now(), t);
+    assert_eq!(h.now(), t + chrono::Duration::milliseconds(500));
+    // cancelCampaign: 50 per call, `more` while queued mails are left
+    released(&h);
+    for chunk in 0..2 {
+        let items: Vec<Value> = (0..30).map(|i| item(&format!("c{chunk}-{i}"))).collect();
+        send(&h, items).unwrap();
+    }
+    let r = h
+        .call(
+            "mail:cancelCampaign",
+            &json!({ "mailbox": "mb1", "campaign": "ml1" }),
+        )
+        .unwrap();
+    assert_eq!(
+        (r["cancelled"].as_u64(), r["more"].as_bool()),
+        (Some(50), Some(true))
+    );
+    let r = h
+        .call(
+            "mail:cancelCampaign",
+            &json!({ "mailbox": "mb1", "campaign": "ml1" }),
+        )
+        .unwrap();
+    assert_eq!(
+        (r["cancelled"].as_u64(), r["more"].as_bool()),
+        (Some(10), Some(false))
+    );
+    // an unknown operation fails
+    assert_eq!(
+        err_id(&h.call("mail:nope", &json!({})).unwrap_err()),
+        "module.unknown_operation"
+    );
 }

@@ -83,6 +83,13 @@ pub trait Host {
     fn content_as_system(&self, id: &str) -> Result<Vec<u8>, String>;
     /// Whether the caller may now do `art` (for example `write@massmail:Mailing`) at the object.
     fn may(&self, id: &str, art: &str) -> Result<bool, String>;
+    /// Call an operation of a module (`ns:op`, for example `mail:sendRendered`) in the same
+    /// order and the caller's identity. A failed call aborts the whole order, even when the
+    /// module code catches the error.
+    fn call(&self, op: &str, params: &Value) -> Result<Value, String>;
+    /// The generators (time orders) of this module, in the caller's identity: `create`,
+    /// `update`, `remove`, `list` as the kernel's `generator` takes them.
+    fn generator(&self, request: &Value) -> Result<Value, String>;
     /// The caller's account.
     fn me(&self) -> String;
     /// Whether the caller is this module's carrier `system`.
@@ -251,5 +258,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+#[cfg(test)]
+mod fake;
 #[cfg(test)]
 mod tests;

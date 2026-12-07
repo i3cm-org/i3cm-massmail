@@ -1,0 +1,46 @@
+# CI of the massmail module (i3cm/ declarative part, ops/ WASM component), from the shared
+# template of i3cm-org/.github (templates/caller-module.yml). Checks every push: rustfmt, typecat,
+# clippy, build, test. On a tag v<x.y.z> packs the module (unsigned) in the build, then signs it on
+# a GitHub-hosted runner and publishes it.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v[0-9]*"]
+  workflow_dispatch:                     # manual re-run of the checks
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: i3cm-org/.github/.github/workflows/push.yml@d0a6a64d579262eb05292e411d05812ba06ec01c
+    with:
+      kind: module
+      public: false
+      tag-runner: github                 # tag builds on GitHub-hosted runners (see i3cm-org/.github)
+      rust-toolchain: stable
+      typecat: true
+      kernel-ref: v0.11.3                # the kernel the module is built against
+      # the required module mail is not published as a package yet: a stand-in with the types
+      # massmail refers to, for the type check only (ci/mail/i3cm/module.ts)
+      module-dirs: |
+        ci/mail
+
+  release:
+    needs: ci
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    uses: i3cm-org/.github/.github/workflows/release.yml@d0a6a64d579262eb05292e411d05812ba06ec01c
+    permissions:
+      contents: write
+      packages: write                    # requested by the image jobs of the shared release workflow
+    with:
+      kind: module
+      package-name: massmail
+      package-sha256: ${{ needs.ci.outputs.package-sha256 }}
+      package-artifact: ${{ needs.ci.outputs.package-artifact }}
+      tuf-entry: false                   # until the signed list exists
+    secrets:
+      I3CM_SIGNING_KEY: ${{ secrets.I3CM_SIGNING_KEY }}
+      I3CM_REGISTRY_TOKEN: ${{ secrets.I3CM_REGISTRY_TOKEN }}

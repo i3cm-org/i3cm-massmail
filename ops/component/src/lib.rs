@@ -66,6 +66,14 @@ impl massmail_logic::Host for Kernel<'_> {
         self.0.may(id, art)
     }
 
+    fn call(&self, op: &str, params: &Value) -> Result<Value, String> {
+        parse(self.0.call(op, &params.to_string())?)
+    }
+
+    fn generator(&self, request: &Value) -> Result<Value, String> {
+        parse(self.0.generator(&request.to_string())?)
+    }
+
     fn me(&self) -> String {
         self.0.me()
     }
