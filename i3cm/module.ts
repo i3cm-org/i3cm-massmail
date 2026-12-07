@@ -7,7 +7,7 @@ import type { CarrierDef, FilterDef, HookDef, OperationDef, ProfileDef } from "@
  * the module `mail` (`mail:sendRendered`), which queues, sends and keeps them. It sends nothing
  * itself. Requires `mail` for the mailbox a mailing is sent from.
  */
-export const module = { name: "massmail", requires: ["base", "mail"] };
+export const module = { name: "massmail", requires: ["base", "mail"], version: "0.2.0" };
 export const rooms: string[] = ["massmail"];
 
 /**

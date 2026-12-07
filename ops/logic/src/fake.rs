@@ -55,7 +55,11 @@ const MAIL_OWN_HEADERS: &[&str] = &[
     "subject",
     "date",
     "message-id",
+    "in-reply-to",
+    "references",
     "mime-version",
+    "return-path",
+    "received",
 ];
 
 #[derive(Clone, Default)]
@@ -118,6 +122,10 @@ pub(crate) struct Fake {
     pub content_reads: RefCell<BTreeMap<String, usize>>,
     /// `before` hooks: type, event (`create`, `update`, `delete`), handler.
     hooks: RefCell<Vec<(String, String, HookFn)>>,
+    /// Objects of each type read by `get` and `query`, in either identity.
+    pub reads: RefCell<BTreeMap<String, usize>>,
+    /// Objects the caller cannot read (the carrier can).
+    pub hidden: RefCell<BTreeSet<String>>,
 }
 
 fn end_of(reference: &str) -> (&str, String) {
@@ -157,6 +165,8 @@ impl Fake {
             last_writes: RefCell::new(0),
             content_reads: RefCell::new(BTreeMap::new()),
             hooks: RefCell::new(vec![]),
+            reads: RefCell::new(BTreeMap::new()),
+            hidden: RefCell::new(BTreeSet::new()),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -231,8 +241,35 @@ impl Fake {
             .collect()
     }
 
+    /// Refuse `art` (for example `write@massmail:Mailing`) at every object; `id:art` at one.
     pub fn deny(&self, art: &str) {
         self.denied.borrow_mut().push(art.into());
+    }
+
+    /// Objects of type `t` read so far.
+    pub fn reads_of(&self, t: &str) -> usize {
+        self.reads.borrow().get(t).copied().unwrap_or(0)
+    }
+
+    fn count_reads(&self, v: &Value) {
+        if let Some(parts) = v["parts"].as_array() {
+            let mut r = self.reads.borrow_mut();
+            for p in parts {
+                *r.entry(p["type"].as_str().unwrap_or_default().to_string())
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    fn readable(&self, id: &str) -> Result<(), String> {
+        if self.hidden.borrow().contains(id) {
+            return Err(error(
+                "object.not_found",
+                "no such object",
+                json!({ "id": id }),
+            ));
+        }
+        Ok(())
     }
 
     /// Set the clock.
@@ -465,7 +502,13 @@ impl Fake {
         ))
     }
 
-    pub fn find(&self, t: &str, filter: &Value) -> Value {
+    /// The objects of type `t` the caller can read.
+    pub fn find_as_caller(&self, t: &str) -> Vec<Value> {
+        items(&self.find_as(t, &json!({ "limit": 500 }), false)).0
+    }
+
+    /// `query` as the carrier (`system`) or the caller, who does not see hidden objects.
+    fn find_as(&self, t: &str, filter: &Value, system: bool) -> Value {
         let w = filter["where"].as_str().unwrap_or("");
         let limit = filter["limit"].as_u64().unwrap_or(50) as usize;
         let after = filter["after"].as_str();
@@ -476,6 +519,7 @@ impl Fake {
             .filter(|(id, o)| {
                 o.parts.get(t).is_some_and(|a| matches(w, a))
                     && after.is_none_or(|x| id.as_str() > x)
+                    && (system || !self.hidden.borrow().contains(id.as_str()))
             })
             .take(limit)
             .map(|(id, o)| object_view(id, o))
@@ -501,6 +545,32 @@ impl Fake {
         if campaign.contains('|') {
             return Err(mail_bad("campaign must not contain |", json!({})));
         }
+        // as mail: the right first, then the sender address of the mailbox, then the campaign
+        if !self.may(mailbox, "create@mail:Mail")? {
+            return Err(mail_error(
+                "mail.not_sender",
+                404,
+                "you may not send from this mailbox",
+                json!({ "mailbox": mailbox }),
+            ));
+        }
+        let mb = self
+            .view(mailbox)
+            .ok()
+            .and_then(|v| part(&v, MAILBOX).cloned())
+            .unwrap_or_default();
+        let from = attr_str(&mb, "sendFrom")
+            .or_else(|| attr_str(&mb, "smtpAccount"))
+            .or_else(|| attr_str(&mb, "account"))
+            .unwrap_or_default();
+        if !crate::recipients::address_ok(&from) {
+            return Err(mail_error(
+                "mail.no_sender",
+                400,
+                "the mailbox has no address to send from",
+                json!({ "id": mailbox }),
+            ));
+        }
         // the campaign: an approved mailing dispatched by the caller, read in the caller's identity
         let released = self
             .view(campaign)
@@ -516,14 +586,6 @@ impl Fake {
                 409,
                 "the campaign is not released",
                 json!({ "campaign": campaign }),
-            ));
-        }
-        if !self.may(mailbox, "create@mail:Mail")? {
-            return Err(mail_error(
-                "mail.not_sender",
-                404,
-                "you may not send from this mailbox",
-                json!({ "mailbox": mailbox }),
             ));
         }
         check_headers(&p["headers"], MAIL_MAX_HEADERS)?;
@@ -551,6 +613,14 @@ impl Fake {
                     .map(|id| {
                         self.content(id.as_str().unwrap_or_default())
                             .map(|c| c.len())
+                            .map_err(|_| {
+                                mail_error(
+                                    "mail.no_content",
+                                    422,
+                                    "an attachment has no content",
+                                    json!({ "document": id }),
+                                )
+                            })
                     })
                     .collect::<Result<_, _>>()?
             }
@@ -772,7 +842,8 @@ fn object_view(id: &str, o: &Obj) -> Value {
     v
 }
 
-/// `a = 'x' and (b = 'y' or b = 'z') and n = 3`, as the operations write them.
+/// `a = 'x' and (b = 'y' or b = 'z') and n >= 3`, as the operations write them: `=`, `!=` with
+/// strings and numbers, `<`, `<=`, `>`, `>=` with numbers.
 pub(crate) fn matches(w: &str, a: &Map<String, Value>) -> bool {
     if w.is_empty() {
         return true;
@@ -780,15 +851,34 @@ pub(crate) fn matches(w: &str, a: &Map<String, Value>) -> bool {
     w.split(" and ").all(|c| {
         let c = c.trim().trim_start_matches('(').trim_end_matches(')');
         c.split(" or ").any(|t| {
-            let (f, v) = t.split_once(" = ").unwrap();
-            let have = a.get(f.trim());
-            match v
-                .trim()
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-            {
-                Some(s) => have.and_then(Value::as_str) == Some(s),
-                None => have.and_then(Value::as_u64) == v.trim().parse().ok(),
+            let (f, op, v) = ["<=", ">=", "!=", "=", "<", ">"]
+                .iter()
+                .find_map(|op| {
+                    t.split_once(&format!(" {op} "))
+                        .map(|(f, v)| (f.trim(), *op, v.trim()))
+                })
+                .unwrap_or_else(|| panic!("filter term {t}"));
+            let have = a.get(f);
+            match v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+                Some(s) => match op {
+                    "=" => have.and_then(Value::as_str) == Some(s),
+                    "!=" => have.and_then(Value::as_str) != Some(s),
+                    _ => panic!("{op} with a string"),
+                },
+                None => {
+                    let want: i64 = v.parse().unwrap_or_else(|_| panic!("number {v}"));
+                    let Some(n) = have.and_then(Value::as_i64) else {
+                        return op == "!=";
+                    };
+                    match op {
+                        "=" => n == want,
+                        "!=" => n != want,
+                        "<" => n < want,
+                        "<=" => n <= want,
+                        ">" => n > want,
+                        _ => n >= want,
+                    }
+                }
             }
         })
     })
@@ -796,10 +886,16 @@ pub(crate) fn matches(w: &str, a: &Map<String, Value>) -> bool {
 
 impl Host for Fake {
     fn get(&self, id: &str) -> Result<Value, String> {
-        self.view(id)
+        self.readable(id)?;
+        let v = self.view(id)?;
+        self.count_reads(&v);
+        Ok(v)
     }
     fn query(&self, t: &str, f: &Value) -> Result<Value, String> {
-        Ok(self.find(t, f))
+        let found = self.find_as(t, f, false);
+        *self.reads.borrow_mut().entry(t.to_string()).or_default() +=
+            found["items"].as_array().map_or(0, Vec::len);
+        Ok(found)
     }
     fn order(&self, ops: &Value) -> Result<Value, String> {
         for op in ops.get("ops").unwrap_or(ops).as_array().unwrap() {
@@ -821,10 +917,15 @@ impl Host for Fake {
         self.apply(true, ops)
     }
     fn get_as_system(&self, id: &str) -> Result<Value, String> {
-        self.view(id)
+        let v = self.view(id)?;
+        self.count_reads(&v);
+        Ok(v)
     }
     fn query_as_system(&self, t: &str, f: &Value) -> Result<Value, String> {
-        Ok(self.find(t, f))
+        let found = self.find_as(t, f, true);
+        *self.reads.borrow_mut().entry(t.to_string()).or_default() +=
+            found["items"].as_array().map_or(0, Vec::len);
+        Ok(found)
     }
     fn upload(&self, handle: &str) -> Result<Vec<u8>, String> {
         self.k
@@ -835,6 +936,10 @@ impl Host for Fake {
             .ok_or_else(|| error("upload.not_found", "no upload", json!({})))
     }
     fn content(&self, id: &str) -> Result<Vec<u8>, String> {
+        self.readable(id)?;
+        self.content_as_system(id)
+    }
+    fn content_as_system(&self, id: &str) -> Result<Vec<u8>, String> {
         *self
             .content_reads
             .borrow_mut()
@@ -848,11 +953,9 @@ impl Host for Fake {
             .map(|c| c.0)
             .ok_or_else(|| error("content.none", "no content", json!({ "id": id })))
     }
-    fn content_as_system(&self, id: &str) -> Result<Vec<u8>, String> {
-        self.content(id)
-    }
-    fn may(&self, _id: &str, art: &str) -> Result<bool, String> {
-        Ok(!self.denied.borrow().iter().any(|d| d == art))
+    fn may(&self, id: &str, art: &str) -> Result<bool, String> {
+        let at = format!("{id}:{art}");
+        Ok(!self.denied.borrow().iter().any(|d| *d == art || *d == at))
     }
     fn call(&self, op: &str, params: &Value) -> Result<Value, String> {
         self.calls

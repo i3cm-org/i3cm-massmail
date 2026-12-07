@@ -25,9 +25,6 @@ pub const MAX_KB: u64 = 2048;
 /// The recipient list module code may read (the kernel's limit for contents is 16 MiB).
 pub const MAX_LIST: usize = 16 << 20;
 
-/// The states of a row.
-const STATES: [&str; 4] = ["pending", "rendered", "renderFailed", "failed"];
-
 /// Attributes of `massmail:Mailing` that `createMailing` takes, with their kind.
 const TEMPLATE_ATTRS: &[(&str, &str)] = &[
     ("name", "str"),
@@ -844,7 +841,6 @@ pub fn preview(host: &dyn Host, params: &Value) -> Result<Value, String> {
     };
     let t = template(&m)?;
     let inp = entry::inputs(host, &m, false)?;
-    sender(host, &m, false)?;
     let e = entry::build(host, &m, &t, &inp, &row, &key)?;
     Ok(json!({
         "subject": e.subject, "html": e.html, "text": e.text,
@@ -918,12 +914,12 @@ fn seq_of(v: &Value) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// `renderBatch {id, limit?}`: checks up to `limit` (25, also the most) pending rows in the order
-/// of `seq`: builds the entry of each as it would go to `mail` and records the result at the row
+/// `renderBatch {id, limit?}`: checks the next rows after `checkedSeq`, up to `limit` (25, also
+/// the most), in the order of `seq`, and moves `checkedSeq` behind them: builds the entry of each as it would go to `mail` and records the result at the row
 /// (`rendered` with subject, size, warnings, file and `partsHash`, or `renderFailed` with
 /// `renderError`). Stores no message. Call it until `left` is 0. After a change of the mailing
-/// (its fingerprint) a call only sets up to 50 checked rows back to `pending` and answers
-/// `restarted: true`. After 2 seconds a call checks no further row, but it always checks one.
+/// (its fingerprint) a call only sets up to 50 checked rows back to `pending`, from `checkedSeq`
+/// down, and answers `restarted: true` with `left` the rows still to check. After 2 seconds a call checks no further row, but it always checks one.
 /// The caller needs write on the mailing and read on its mailbox; rows are written by the carrier.
 pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let start = host.now();
@@ -964,31 +960,32 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let inp = entry::inputs(host, &m, false)?;
     let fp = fingerprint(&m, &inp, &sender(host, &m, false)?);
     let version = version_of(&m.view);
-    // a change since the last batch: set the checked rows back first, a call of its own
-    if attr_str(&m.attrs, "renderedHash").is_some_and(|h| h != fp) {
-        let done = rows_where(
-            host,
-            &format!("mailingId = '{id}' and (status = 'rendered' or status = 'renderFailed')"),
-        )?;
-        if !done.is_empty() {
-            let reset: Vec<&Value> = done.iter().take(RESET_BATCH).collect();
-            let mut ops: Vec<Value> = reset
-                .iter()
-                .filter_map(|v| v.get("id").and_then(Value::as_str))
-                .map(|d| json!({ "op": "update", "id": d, "types": { DELIVERY: checked("pending") } }))
-                .collect();
-            ops.push(json!({ "op": "update", "id": id, "types": { MAILING: { "status": "rendering" } } }));
-            order_expecting(host, &id, &version, ops)?;
-            return Ok(
-                json!({ "mailing": id, "restarted": true, "reset": reset.len(), "left": done.len() - reset.len() }),
-            );
-        }
+    let checked_seq = checked_of(&m.attrs);
+    // a change since the last batch: set the checked rows back first, from the last one checked
+    // down, a call of its own
+    if checked_seq > 0 && attr_str(&m.attrs, "renderedHash").is_some_and(|h| h != fp) {
+        let low = checked_seq.saturating_sub(RESET_BATCH as u64);
+        let reset = rows_in(host, &id, low, checked_seq)?;
+        let mut ops: Vec<Value> = reset
+            .iter()
+            .filter_map(|v| v.get("id").and_then(Value::as_str))
+            .map(|d| json!({ "op": "update", "id": d, "types": { DELIVERY: checked("pending") } }))
+            .collect();
+        ops.push(json!({ "op": "update", "id": id, "types": { MAILING: { "status": "rendering", "checkedSeq": low } } }));
+        order_expecting(host, &id, &version, ops)?;
+        return Ok(
+            json!({ "mailing": id, "restarted": true, "reset": reset.len(), "left": rows - low }),
+        );
     }
-    let mut pending = rows_where(host, &format!("mailingId = '{id}' and status = 'pending'"))?;
-    pending.sort_by_key(seq_of);
+    let next = rows_in(
+        host,
+        &id,
+        checked_seq,
+        (checked_seq + limit as u64).min(rows),
+    )?;
     let mut ops = Vec::new();
     let (mut ok, mut failed) = (0usize, 0usize);
-    for v in pending.iter().take(limit) {
+    for v in &next {
         // the time budget; at least one row per call, so that every call makes progress
         if ok + failed > 0 && (host.now() - start).num_milliseconds() >= RENDER_BUDGET_MS {
             break;
@@ -1025,27 +1022,74 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         ops.push(json!({ "op": "update", "id": did, "types": { DELIVERY: u } }));
     }
-    let left = pending.len() - (ok + failed);
-    ops.push(json!({ "op": "update", "id": id, "types": { MAILING: { "status": if left == 0 { "draft" } else { "rendering" }, "renderedHash": fp } } }));
+    let checked_seq = checked_seq + (ok + failed) as u64;
+    let left = rows - checked_seq;
+    ops.push(json!({ "op": "update", "id": id, "types": { MAILING: {
+        "status": if left == 0 { "draft" } else { "rendering" }, "renderedHash": fp, "checkedSeq": checked_seq } } }));
     order_expecting(host, &id, &version, ops)?;
     Ok(json!({ "mailing": id, "rendered": ok, "failed": failed, "left": left }))
+}
+
+/// How far the rows of a mailing are checked: every row with `seq` up to `checkedSeq` is checked
+/// (`rendered` or `renderFailed`, or `failed` at the hand-over), every row after it is `pending`.
+fn checked_of(a: &Map<String, Value>) -> u64 {
+    a.get("checkedSeq").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// The rows of a mailing with `seq` from `after + 1` to `to`, ordered by `seq`, read as the
+/// carrier; only these rows are read. Each number must be there exactly once (the rows are the
+/// module's, see `checkRow`), else `massmail.changed`.
+fn rows_in(host: &dyn Host, id: &str, after: u64, to: u64) -> Result<Vec<Value>, String> {
+    if to <= after {
+        return Ok(Vec::new());
+    }
+    let mut found = rows_where(
+        host,
+        &format!("mailingId = '{id}' and seq > {after} and seq <= {to}"),
+    )?;
+    found.sort_by_key(seq_of);
+    let expected = after + 1..=to;
+    if found.len() as u64 != to - after || !found.iter().map(seq_of).eq(expected) {
+        let first = found
+            .iter()
+            .map(seq_of)
+            .zip(after + 1..)
+            .find(|(s, e)| s != e)
+            .map_or(after + 1 + found.len() as u64, |(_, e)| e);
+        return Err(error(
+            "massmail.changed",
+            "the rows of the mailing are not the ones loaded",
+            json!({ "id": id, "seq": first, "hint": "create a new mailing and load the list again" }),
+        ));
+    }
+    Ok(found)
 }
 
 fn count(host: &dyn Host, id: &str, state: &str) -> Result<u64, String> {
     Ok(rows_where(host, &format!("mailingId = '{id}' and status = '{state}'"))?.len() as u64)
 }
 
-/// `progress {id}`: the rows of a mailing by state, and its own state.
+/// `progress {id}`: the rows of a mailing by state, and its own state. Reads only the rows that
+/// failed: rows after `checkedSeq` are `pending`, the rows up to it are checked.
 pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
-    let mut by = Map::new();
-    for s in STATES {
-        by.insert(s.into(), json!(count(host, &id, s)?));
-    }
-    Ok(
-        json!({ "mailing": id, "status": status_of(&m.attrs), "rows": m.attrs.get("rows"), "deliveries": by }),
-    )
+    let a = &m.attrs;
+    let rows = a.get("rows").and_then(Value::as_u64).unwrap_or(0);
+    let loaded = a.get("loaded").and_then(Value::as_u64).unwrap_or(rows);
+    let checked = checked_of(a).min(loaded);
+    let render_failed = count(host, &id, "renderFailed")?;
+    let failed = count(host, &id, "failed")?;
+    let by = json!({
+        "pending": loaded - checked,
+        "rendered": checked.saturating_sub(render_failed + failed),
+        "renderFailed": render_failed,
+        "failed": failed,
+    });
+    Ok(json!({
+        "mailing": id, "status": status_of(a), "rows": a.get("rows"), "loaded": loaded,
+        "checked": checked, "deliveries": by,
+    }))
 }
 
 /// The caller's account if it is the account of a person (`base:PersonAccount`), read as the
@@ -1184,6 +1228,7 @@ const STATE_ATTRS: &[&str] = &[
     "handedSeq",
     "handedAt",
     "generator",
+    "checkedSeq",
 ];
 
 /// Whether the list of a mailing is being loaded: some rows are there, not all (`0 < loaded <
@@ -1205,6 +1250,7 @@ fn loading(a: &Map<String, Value>) -> bool {
 ///   `draft` or `rendering` (an approved or cancelled mailing is fixed); while its list is being
 ///   loaded (`0 < loaded < rows`) not the address columns, `skipColumn` or `attachmentColumn`
 ///   (`massmail.loading`), on which the rows and their order depend;
+/// - create and update: `maxMailSizeKb` only from 1 to 2048 (`massmail.bad_params`);
 /// - link or unlink of `mailbox` or `letterhead`: only while the mailing is in `draft` or
 ///   `rendering`.
 pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -1233,6 +1279,18 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     };
     let editable = |a: &Map<String, Value>| matches!(status_of(a).as_str(), "draft" | "rendering");
+    // the size limit holds for every write, not only for createMailing
+    if let Some(kb) = values
+        .and_then(|v| v.get("maxMailSizeKb"))
+        .filter(|kb| !kb.is_null())
+        && !kb.as_u64().is_some_and(|kb| (1..=MAX_KB).contains(&kb))
+    {
+        return Err(bad(
+            "maxMailSizeKb",
+            "maxMailSizeKb is out of range",
+            "from 1 to 2048 (2 MiB, the limit of one mail handed to the module mail)",
+        ));
+    }
     match params.get("on").and_then(Value::as_str) {
         Some("create") => {
             let Some(v) = values else {

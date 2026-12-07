@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "massmail-logic"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "calamine",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "massmail-ops"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "massmail-logic",
  "serde_json",

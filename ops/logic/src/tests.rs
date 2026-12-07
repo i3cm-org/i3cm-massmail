@@ -532,7 +532,7 @@ fn seq_puts_rows_with_the_same_file_together() {
     assert!(!rows[0].2["vorname"].as_str().unwrap().contains('\r'));
 }
 
-// Test 18: preview returns the parts and the size, no message, and stores nothing.
+// Preview returns the parts and the size, no message, and stores nothing.
 #[test]
 fn preview_returns_parts_and_size_and_stores_nothing() {
     let h = Fake::new();
@@ -637,7 +637,7 @@ fn render_batch_takes_at_most_25() {
     assert_eq!(done, (1..=25).collect::<Vec<_>>());
 }
 
-// Test 15: rows mail would refuse fail at their row.
+// Rows mail would refuse fail at their row.
 #[test]
 fn render_batch_fails_rows_mail_would_refuse() {
     // too large
@@ -696,7 +696,7 @@ fn render_batch_fails_rows_mail_would_refuse() {
         "{a:?}"
     );
 
-    // a control character in a header of the entry (here: the key in the SES tags)
+    // a key that cannot stand in the SES tags (here: a control character) fails its row
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(1));
     let d = deliveries(&h)[0].clone();
@@ -706,10 +706,7 @@ fn render_batch_fails_rows_mail_would_refuse() {
     let a = h.attrs("bad\nkey", DELIVERY);
     assert_eq!(a["status"], "renderFailed");
     assert!(
-        a["renderError"]
-            .as_str()
-            .unwrap()
-            .contains("control character"),
+        a["renderError"].as_str().unwrap().contains("SES tag"),
         "{a:?}"
     );
 
@@ -856,7 +853,7 @@ fn a_file_is_read_once_per_call() {
     );
 }
 
-// Test 15: the restart is a call of its own and resets at most 50 rows.
+// The restart is a call of its own and resets at most 50 rows.
 #[test]
 fn a_change_resets_rows_first_at_most_50_per_call() {
     let h = Fake::new();
@@ -874,9 +871,11 @@ fn a_change_resets_rows_first_at_most_50_per_call() {
             r["reset"].as_u64(),
             r["left"].as_u64()
         ),
-        (Some(true), Some(50), Some(10)),
+        (Some(true), Some(50), Some(50)),
         "{r}"
     );
+    // from the last row checked down: rows 11 to 60 are pending again
+    assert_eq!(h.attrs(&id, MAILING)["checkedSeq"], 10);
     assert_eq!(*h.last_writes.borrow(), 51);
     assert_eq!(by_status(&h, "pending").len(), 50);
     assert!(
@@ -887,9 +886,10 @@ fn a_change_resets_rows_first_at_most_50_per_call() {
     // nothing checked yet, the fingerprint stays the old one
     assert_eq!(h.attrs(&id, MAILING)["renderedHash"], old);
     let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    // left counts the rows still to check, so a loop until left is 0 goes on
     assert_eq!(
         (r["reset"].as_u64(), r["left"].as_u64()),
-        (Some(10), Some(0)),
+        (Some(10), Some(60)),
         "{r}"
     );
     // now it checks again
@@ -902,7 +902,84 @@ fn a_change_resets_rows_first_at_most_50_per_call() {
     assert_ne!(h.attrs(&id, MAILING)["renderedHash"], old);
 }
 
-// Test 15: the time budget ends a call early, but one row is always checked.
+// renderBatch reads only the rows it checks (after checkedSeq), as the carrier; progress reads only
+// the rows that failed.
+#[test]
+fn render_batch_reads_only_the_next_rows() {
+    let h = Fake::new();
+    let id = with_list(&h, &mailing_params(), &list_of(120));
+    // the caller cannot read the rows: the module reads them as the carrier
+    for d in deliveries(&h) {
+        h.hidden.borrow_mut().insert(d);
+    }
+    let before = h.reads_of(DELIVERY);
+    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(
+        (r["rendered"].as_u64(), r["left"].as_u64()),
+        (Some(25), Some(95))
+    );
+    assert_eq!(h.reads_of(DELIVERY) - before, 25);
+    assert_eq!(h.attrs(&id, MAILING)["checkedSeq"], 25);
+    let before = h.reads_of(DELIVERY);
+    let r = render_batch(&h, &json!({ "id": id, "limit": 10 })).unwrap();
+    assert_eq!(r["left"], 85);
+    assert_eq!(h.reads_of(DELIVERY) - before, 10);
+    // the rows checked are the ones in seq order
+    let mut checked: Vec<u64> = by_status(&h, "rendered")
+        .iter()
+        .map(|d| h.attrs(d, DELIVERY)["seq"].as_u64().unwrap())
+        .collect();
+    checked.sort();
+    assert_eq!(checked, (1..=35).collect::<Vec<u64>>());
+    let before = h.reads_of(DELIVERY);
+    let p = progress(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(h.reads_of(DELIVERY), before);
+    assert_eq!(
+        p["deliveries"],
+        json!({ "pending": 85, "rendered": 35, "renderFailed": 0, "failed": 0 })
+    );
+    assert_eq!(
+        (p["loaded"].as_u64(), p["checked"].as_u64()),
+        (Some(120), Some(35))
+    );
+}
+
+// A row missing past the hook is noticed where renderBatch reads it.
+#[test]
+fn a_missing_row_stops_render_batch() {
+    let h = Fake::new();
+    let id = with_list(&h, &mailing_params(), &list_of(30));
+    let gone = deliveries(&h)
+        .into_iter()
+        .find(|d| h.attrs(d, DELIVERY)["seq"] == 7)
+        .unwrap();
+    h.k.borrow_mut().objects.remove(&gone);
+    let e = render_batch(&h, &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.changed");
+    assert!(e.contains("\"seq\":7"), "{e}");
+    assert!(by_status(&h, "rendered").is_empty());
+}
+
+// The fake kernel tells the caller's reads from the carrier's and asks rights at an object.
+#[test]
+fn fake_reads_by_identity_and_rights_by_object() {
+    let h = Fake::new();
+    h.hidden.borrow_mut().insert("lh1".into());
+    assert!(h.get("lh1").is_err());
+    assert!(h.get_as_system("lh1").is_ok());
+    assert_eq!(h.find_as_caller(LETTERHEAD).len(), 0);
+    h.deny("mb1:create@mail:Mail");
+    assert!(!h.may("mb1", "create@mail:Mail").unwrap());
+    assert!(h.may("mb2", "create@mail:Mail").unwrap());
+    // a comparison in a filter
+    let a = json!({ "seq": 5, "s": "x" });
+    let a = a.as_object().unwrap();
+    assert!(matches("seq > 4 and seq <= 5 and s = 'x'", a));
+    assert!(!matches("seq < 5", a));
+    assert!(matches("seq >= 5 and s != 'y'", a));
+}
+
+// The time budget ends a call early, but one row is always checked.
 #[test]
 fn the_time_budget_ends_a_call_early() {
     let h = Fake::new();
@@ -962,6 +1039,7 @@ fn headers_of_the_entry() {
         "{}",
         e.subject
     );
+    // the order of the headers is fixed: it is part of partsHash
     assert_eq!(
         e.headers,
         vec![
@@ -975,6 +1053,21 @@ fn headers_of_the_entry() {
             ),
         ]
     );
+    // the tag values: a key in the form of a UUID is taken, one with `|`, a space or 256
+    // characters fails its row
+    let uuid = "0b9c3f5e-8d2a-4c1b-9e7f-3a6d5c4b2a10";
+    let e = entry::build(&h, &m, &t, &inp, &row, uuid).unwrap();
+    assert!(
+        e.headers[0]
+            .1
+            .ends_with(&format!("massmail-delivery={uuid}"))
+    );
+    let long = "x".repeat(256);
+    for bad in ["a|b", "a b", long.as_str()] {
+        let e = entry::build(&h, &m, &t, &inp, &row, bad).err().unwrap();
+        assert_eq!(err_id(&e), "massmail.render_failed", "{bad}");
+    }
+    assert!(entry::tag_value_ok(&"x".repeat(255)));
     // without sesConfigurationSet and redirectTo no header
     set_attr(&h, &id, MAILING, "sesConfigurationSet", Value::Null);
     set_attr(&h, &id, MAILING, "redirectTo", Value::Null);
@@ -1189,9 +1282,24 @@ fn the_hook_keeps_the_state_of_a_mailing() {
         "handedSeq",
         "handedAt",
         "generator",
+        "checkedSeq",
     ] {
         let e = hook(&h, "update", &id, json!({ k: "x" })).unwrap_err();
         assert_eq!(err_id(&e), "massmail.mailing_fixed", "{k}");
+    }
+    // the size limit also when changed
+    for (kb, ok) in [
+        (json!(0), false),
+        (json!(2049), false),
+        (json!("1"), false),
+        (json!(512), true),
+        (Value::Null, true),
+    ] {
+        assert_eq!(
+            hook(&h, "update", &id, json!({ "maxMailSizeKb": kb })).is_ok(),
+            ok,
+            "{kb}"
+        );
     }
     // fourEyes: on yes, off no
     hook(&h, "update", &id, json!({ "fourEyes": true })).unwrap();
@@ -1339,12 +1447,7 @@ fn the_kernel_runs_check_row_and_the_module_passes_it() {
     assert_eq!(by_status(&h, "rendered").len(), 45);
     // a change resets the rows: the carrier writes them again
     set_attr(&h, &id, MAILING, "subject", json!("Neu für {{ vorname }}"));
-    loop {
-        let r = render_batch(&h, &json!({ "id": id })).unwrap();
-        if r["left"] == 0 && r.get("restarted").is_none() {
-            break;
-        }
-    }
+    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
     assert_eq!(by_status(&h, "rendered").len(), 45);
     approve(&h, &json!({ "id": id, "count": 45 })).unwrap();
     let d = deliveries(&h)[0].clone();
@@ -1371,7 +1474,7 @@ fn the_kernel_runs_check_row_and_the_module_passes_it() {
     .unwrap();
 }
 
-// Test 13 (first call): cancel writes only the mailing and does not call mail.
+// Cancel writes only the mailing and does not call mail.
 #[test]
 fn cancel_writes_only_the_mailing() {
     let h = Fake::new();
@@ -1424,7 +1527,7 @@ fn errors_carry_status_and_hint() {
     assert_eq!(status("massmail.loading"), 409);
 }
 
-// Test 20: the declaration for kernel 0.12.
+// The declaration for kernel 0.12.
 #[test]
 fn the_declaration_fits_kernel_0_12() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../i3cm");
@@ -1594,6 +1697,32 @@ fn fake_mail_checks_the_contract() {
     assert_eq!(
         err_id(&send(&h, vec![item("k7")]).unwrap_err()),
         "mail.not_sender"
+    );
+    // the right is asked before the campaign, as mail does
+    set_attr(&h, "ml1", MAILING, "status", json!("draft"));
+    assert_eq!(
+        err_id(&send(&h, vec![item("k8")]).unwrap_err()),
+        "mail.not_sender"
+    );
+    h.denied.borrow_mut().clear();
+    set_attr(&h, "ml1", MAILING, "status", json!("approved"));
+    // all headers mail writes itself are refused
+    let mut own = item("k9");
+    own["headers"] = json!([["In-Reply-To", "<x@example.org>"]]);
+    let r = send(&h, vec![own]).unwrap();
+    assert_eq!(r["results"][0]["error"]["error_id"], "mail.bad_params");
+    // an attachment without content
+    let mut p = json!({ "mailbox": "mb1", "campaign": "ml1", "items": [item("k10")], "attachments": ["mb1"] });
+    assert_eq!(
+        err_id(&h.call("mail:sendRendered", &p).unwrap_err()),
+        "mail.no_content"
+    );
+    // a mailbox without a sender address
+    set_attr(&h, "mb1", "mail:Mailbox", "account", json!("login"));
+    p["attachments"] = Value::Null;
+    assert_eq!(
+        err_id(&h.call("mail:sendRendered", &p).unwrap_err()),
+        "mail.no_sender"
     );
 }
 

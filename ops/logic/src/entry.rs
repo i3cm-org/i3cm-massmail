@@ -48,29 +48,47 @@ pub(crate) struct FileRef {
 /// What the mails of a mailing are built from besides template and row.
 pub(crate) struct Inputs {
     pub assets: Assets,
-    /// Assets of role `attachment`, ordered by name, with their bytes: attached to every mail.
-    pub attachments: Vec<(FileRef, Vec<u8>)>,
+    /// Assets of role `attachment`, ordered by name, with their length and SHA-256: attached to
+    /// every mail.
+    pub attachments: Vec<(FileRef, Digest)>,
     /// Assets of role `file` by their normalized name; read only when a row names one.
     pub files: BTreeMap<String, FileRef>,
     /// One entry per asset for the fingerprint of the mailing.
     pub keys: Vec<Value>,
     system: bool,
-    read: RefCell<BTreeMap<String, Vec<u8>>>,
+    read: RefCell<BTreeMap<String, Digest>>,
+}
+
+/// Length and SHA-256 of the bytes of an attachment, computed once per call.
+#[derive(Clone, Debug)]
+pub(crate) struct Digest {
+    pub len: usize,
+    pub sha256: String,
+}
+
+impl Digest {
+    fn of(bytes: &[u8]) -> Self {
+        Digest {
+            len: bytes.len(),
+            sha256: sha256_hex(bytes),
+        }
+    }
 }
 
 impl Inputs {
-    /// The bytes of a file asset, read once per call.
-    pub fn file_bytes(&self, host: &dyn Host, f: &FileRef) -> Result<Vec<u8>, String> {
-        if let Some(b) = self.read.borrow().get(&f.id) {
-            return Ok(b.clone());
+    /// Length and SHA-256 of a file asset, read and hashed once per call.
+    pub fn file_digest(&self, host: &dyn Host, f: &FileRef) -> Result<Digest, String> {
+        if let Some(d) = self.read.borrow().get(&f.id) {
+            return Ok(d.clone());
         }
         let b = if self.system {
             host.content_as_system(&f.id)
         } else {
             host.content(&f.id)
         }?;
-        self.read.borrow_mut().insert(f.id.clone(), b.clone());
-        Ok(b)
+        let d = Digest::of(&b);
+        self.read.borrow_mut().insert(f.id.clone(), d.clone());
+        Ok(d)
     }
 }
 
@@ -158,7 +176,7 @@ fn assets_of(
         match role.as_str() {
             "attachment" => {
                 out.attachments.retain(|(o, _)| o.name != name);
-                out.attachments.push((f, bytes));
+                out.attachments.push((f, Digest::of(&bytes)));
             }
             _ => out.assets.insert(name, bytes, Some(f.media_type)),
         }
@@ -186,11 +204,12 @@ pub(crate) fn inputs(host: &dyn Host, m: &Loaded, system: bool) -> Result<Inputs
     Ok(out)
 }
 
-/// One attachment of an entry: the asset, its file name in the mail, and its bytes.
+/// One attachment of an entry: the asset, its file name in the mail, and length and SHA-256 of
+/// its bytes.
 pub(crate) struct Attached {
     pub id: String,
     pub filename: String,
-    pub bytes: Vec<u8>,
+    pub digest: Digest,
 }
 
 /// The entry of one row.
@@ -225,6 +244,16 @@ pub fn b64_len(n: usize) -> usize {
 /// `mail`, so that an event can be matched to its mail.
 pub fn ses_tags(campaign: &str, key: &str) -> String {
     format!("massmail-mailing={campaign}, massmail-delivery={key}")
+}
+
+/// Whether a value can stand in an SES tag (and in the key of `mail`): ASCII letters, digits, `_`
+/// and `-`, at least one and fewer than 256 characters. It never holds `|`, the separator of
+/// `campaignSlot` at `mail`.
+pub fn tag_value_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() < 256
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// The original recipients of a test mail, cut at an address boundary to at most `max` bytes.
@@ -322,7 +351,14 @@ pub(crate) fn build(
         ));
     }
     let mut headers = Vec::new();
+    // the order of the headers is part of `partsHash`: tags first, then the original recipients
     if attr_str(a, "sesConfigurationSet").is_some() {
+        if let Some(v) = [m.id.as_str(), key].into_iter().find(|v| !tag_value_ok(v)) {
+            return Err(render_failed(
+                &format!("`{v}` cannot be the value of an SES tag"),
+                "SES tag values are ASCII letters, digits, _ and -, shorter than 256 characters; leave sesConfigurationSet out",
+            ));
+        }
         headers.push((HEADER_SES_TAGS.to_string(), ses_tags(&m.id, key)));
     }
     if let Some(r) = attr_str(a, "redirectTo") {
@@ -371,7 +407,8 @@ pub(crate) fn build(
     }
     let mut warnings = parts.warnings;
     let mut attachments: Vec<Attached> = Vec::new();
-    for (f, bytes) in &inp.attachments {
+    for (i, (f, digest)) in inp.attachments.iter().enumerate() {
+        // as `mail` names an attachment without a file name: by its place in the call
         let filename = match &f.filename {
             Some(n) => n.clone(),
             None => {
@@ -379,11 +416,7 @@ pub(crate) fn build(
                     "attachment {}: no file name at its content",
                     f.name
                 ));
-                f.name
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("attachment")
-                    .to_string()
+                format!("attachment-{}", i + 1)
             }
         };
         if filename != f.name {
@@ -395,7 +428,7 @@ pub(crate) fn build(
         attachments.push(Attached {
             id: f.id.clone(),
             filename,
-            bytes: bytes.clone(),
+            digest: digest.clone(),
         });
     }
     let mut file = None;
@@ -427,7 +460,7 @@ pub(crate) fn build(
             attachments.push(Attached {
                 id: f.id.clone(),
                 filename,
-                bytes: inp.file_bytes(host, f)?,
+                digest: inp.file_digest(host, f)?,
             });
             file = Some(norm);
         }
@@ -447,7 +480,7 @@ pub(crate) fn build(
             .sum::<usize>()
         + attachments
             .iter()
-            .map(|f| b64_len(f.bytes.len()))
+            .map(|f| b64_len(f.digest.len))
             .sum::<usize>();
     let max_kb = a
         .get("maxMailSizeKb")
@@ -476,7 +509,7 @@ pub(crate) fn build(
                 .collect::<Vec<_>>(),
             attachments
                 .iter()
-                .map(|f| json!([f.id, f.filename, sha256_hex(&f.bytes)]))
+                .map(|f| json!([f.id, f.filename, f.digest.sha256]))
                 .collect::<Vec<_>>(),
             headers
                 .iter()
