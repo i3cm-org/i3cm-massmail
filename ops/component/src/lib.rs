@@ -39,7 +39,11 @@ impl massmail_logic::Host for Kernel<'_> {
     }
 
     fn query_as_system(&self, type_: &str, filter: &Value) -> Result<Value, String> {
-        parse(self.0.impersonate(CARRIER)?.query(type_, &filter.to_string())?)
+        parse(
+            self.0
+                .impersonate(CARRIER)?
+                .query(type_, &filter.to_string())?,
+        )
     }
 
     fn upload(&self, handle: &str) -> Result<Vec<u8>, String> {
@@ -93,7 +97,11 @@ impl Guest for Massmail {
             "recordEvent" => m::record_event,
             "checkMailing" => m::check_mailing,
             other => {
-                return Err(m::error("massmail.unknown_operation", "no such operation", json!({ "op": other, "hint": "the operations are createMailing, loadRecipients, preview, renderBatch, progress, approve, cancel, sendJob, sent and recordEvent" })));
+                return Err(m::error(
+                    "massmail.unknown_operation",
+                    "no such operation",
+                    json!({ "op": other, "hint": "the operations are createMailing, loadRecipients, preview, renderBatch, progress, approve, cancel, sendJob, sent and recordEvent" }),
+                ));
             }
         };
         f(&host, &params).map(|v| v.to_string())

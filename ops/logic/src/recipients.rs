@@ -43,7 +43,8 @@ fn from_grid(grid: Vec<Vec<String>>) -> Result<Table> {
         if cells.iter().all(|c| c.trim().is_empty()) {
             continue;
         }
-        if cells.len() > columns.len() && cells[columns.len()..].iter().any(|c| !c.trim().is_empty())
+        if cells.len() > columns.len()
+            && cells[columns.len()..].iter().any(|c| !c.trim().is_empty())
         {
             bail!("line {}: more cells than columns", i + 2);
         }
@@ -66,7 +67,12 @@ fn from_grid(grid: Vec<Vec<String>>) -> Result<Table> {
 pub fn detect_format(name: &str, media_type: Option<&str>) -> &'static str {
     let lower = name.to_ascii_lowercase();
     let mt = media_type.unwrap_or("").to_ascii_lowercase();
-    if lower.ends_with(".xlsx") || lower.ends_with(".xls") || lower.ends_with(".xlsm") || mt.contains("spreadsheetml") || mt.contains("ms-excel") {
+    if lower.ends_with(".xlsx")
+        || lower.ends_with(".xls")
+        || lower.ends_with(".xlsm")
+        || mt.contains("spreadsheetml")
+        || mt.contains("ms-excel")
+    {
         "xlsx"
     } else if lower.ends_with(".ods") || mt.contains("opendocument.spreadsheet") {
         "ods"
@@ -79,24 +85,36 @@ pub fn detect_format(name: &str, media_type: Option<&str>) -> &'static str {
 
 /// Read a list. `format` as from [`detect_format`]; `delimiter` for CSV (detected otherwise);
 /// `sheet` for spreadsheets (the first otherwise).
-pub fn read_table(bytes: &[u8], format: &str, delimiter: Option<char>, sheet: Option<&str>) -> Result<Table> {
+pub fn read_table(
+    bytes: &[u8],
+    format: &str,
+    delimiter: Option<char>,
+    sheet: Option<&str>,
+) -> Result<Table> {
     match format {
         "xlsx" | "xls" | "ods" => {
             let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes.to_vec()))
                 .map_err(|e| format!("cannot open the spreadsheet: {e}"))?;
             let name = match sheet {
                 Some(s) => s.to_string(),
-                None => wb.sheet_names().first().cloned().ok_or("the workbook has no sheet")?,
+                None => wb
+                    .sheet_names()
+                    .first()
+                    .cloned()
+                    .ok_or("the workbook has no sheet")?,
             };
             let range = wb
                 .worksheet_range(&name)
                 .map_err(|e| format!("sheet `{name}`: {e}"))?;
-            let grid = range.rows().map(|r| r.iter().map(cell_to_string).collect()).collect();
+            let grid = range
+                .rows()
+                .map(|r| r.iter().map(cell_to_string).collect())
+                .collect();
             from_grid(grid)
         }
         "json" => {
-            let v: Vec<serde_json::Map<String, serde_json::Value>> =
-                serde_json::from_slice(bytes).map_err(|e| format!("JSON must be a flat array of objects: {e}"))?;
+            let v: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_slice(bytes)
+                .map_err(|e| format!("JSON must be a flat array of objects: {e}"))?;
             let mut columns: Vec<String> = Vec::new();
             for o in &v {
                 for k in o.keys() {
@@ -167,12 +185,20 @@ pub fn parse_addresses(cell: &str) -> Result<Vec<Mailbox>> {
     cell.split(';')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<Mailbox>().map_err(|_| format!("invalid address `{s}`")))
+        .map(|s| {
+            s.parse::<Mailbox>()
+                .map_err(|_| format!("invalid address `{s}`"))
+        })
         .collect()
 }
 
 /// Addresses of a row from its columns plus fixed ones.
-pub fn addresses(row: &Row, columns: &[String], fixed: &[String], what: &str) -> Result<Vec<Mailbox>> {
+pub fn addresses(
+    row: &Row,
+    columns: &[String],
+    fixed: &[String],
+    what: &str,
+) -> Result<Vec<Mailbox>> {
     let mut out = Vec::new();
     for c in columns {
         let v = row
@@ -188,13 +214,21 @@ pub fn addresses(row: &Row, columns: &[String], fixed: &[String], what: &str) ->
 
 /// `nein`, `no`, `false` or `0` in the skip column leaves a row out.
 pub fn is_skip_value(v: &str) -> bool {
-    matches!(v.trim().to_ascii_lowercase().as_str(), "nein" | "no" | "false" | "0")
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "nein" | "no" | "false" | "0"
+    )
 }
 
 /// Trim values and remove control characters (they must never reach a header or the markup).
 pub fn sanitize(row: &Row) -> Row {
     row.iter()
-        .map(|(k, v)| (k.clone(), v.trim().chars().filter(|c| !c.is_control()).collect()))
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                v.trim().chars().filter(|c| !c.is_control()).collect(),
+            )
+        })
         .collect()
 }
 
@@ -204,7 +238,13 @@ mod tests {
 
     #[test]
     fn csv_with_semicolons_bom_and_empty_rows() {
-        let t = read_table("\u{feff}Name;Mail\nAnn;a@x.example\n;\nBob;\"b@x.example; c@x.example\"\n".as_bytes(), "csv", None, None).unwrap();
+        let t = read_table(
+            "\u{feff}Name;Mail\nAnn;a@x.example\n;\nBob;\"b@x.example; c@x.example\"\n".as_bytes(),
+            "csv",
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(t.columns, vec!["Name", "Mail"]);
         assert_eq!(t.rows.len(), 2);
         assert_eq!(t.rows[1].0, 4);

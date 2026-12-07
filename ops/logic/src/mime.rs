@@ -134,8 +134,15 @@ pub fn build_eml(
     }
     let message_id = match &h.message_id {
         Some(id) => {
-            let id = id.trim().trim_start_matches('<').trim_end_matches('>').to_string();
-            if id.is_empty() || !id.contains('@') || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            let id = id
+                .trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_string();
+            if id.is_empty()
+                || !id.contains('@')
+                || id.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
                 bail!("invalid Message-ID `{id}`");
             }
             id
@@ -175,13 +182,16 @@ pub fn build_eml(
         Some(html) => {
             let html_part = SinglePart::html(html.clone());
             if r.images.is_empty() {
-                MultiPart::alternative().singlepart(text).singlepart(html_part)
+                MultiPart::alternative()
+                    .singlepart(text)
+                    .singlepart(html_part)
             } else {
                 let mut related = MultiPart::related().singlepart(html_part);
                 for img in &r.images {
                     let ct = ct(&img.media_type)?;
-                    let part = Attachment::new_inline_with_name(img.cid.clone(), img.filename.clone())
-                        .body(img.bytes.clone(), ct);
+                    let part =
+                        Attachment::new_inline_with_name(img.cid.clone(), img.filename.clone())
+                            .body(img.bytes.clone(), ct);
                     related = related.singlepart(part);
                 }
                 MultiPart::alternative().singlepart(text).multipart(related)
@@ -189,7 +199,11 @@ pub fn build_eml(
         }
         None if attachments.is_empty() => {
             let msg = b.singlepart(text).map_err(lettre_err)?;
-            return Ok(Built { eml: msg.formatted(), message_id, rcpt: env.rcpt() });
+            return Ok(Built {
+                eml: msg.formatted(),
+                message_id,
+                rcpt: env.rcpt(),
+            });
         }
         None => MultiPart::mixed().singlepart(text),
     };
@@ -207,7 +221,11 @@ pub fn build_eml(
         }
         b.multipart(mixed).map_err(lettre_err)?
     };
-    Ok(Built { eml: msg.formatted(), message_id, rcpt: env.rcpt() })
+    Ok(Built {
+        eml: msg.formatted(),
+        message_id,
+        rcpt: env.rcpt(),
+    })
 }
 
 #[cfg(test)]
@@ -256,7 +274,17 @@ mod tests {
             to: vec![mb("a@x.example")],
             ..Default::default()
         };
-        let b = build_eml(&env, &r, &[FileAttachment { filename: "a.pdf".into(), bytes: b"%PDF".to_vec(), mime: "application/pdf".into() }], &Headers::default()).unwrap();
+        let b = build_eml(
+            &env,
+            &r,
+            &[FileAttachment {
+                filename: "a.pdf".into(),
+                bytes: b"%PDF".to_vec(),
+                mime: "application/pdf".into(),
+            }],
+            &Headers::default(),
+        )
+        .unwrap();
         assert!(b.message_id.ends_with("@club.example"));
         assert!(String::from_utf8_lossy(&b.eml).contains("multipart/mixed"));
     }
@@ -265,8 +293,15 @@ mod tests {
     fn control_characters_in_headers_are_refused() {
         let t = Template::new(Format::Txt, "x", "s");
         let r = render(&t, &Default::default(), &Assets::default()).unwrap();
-        let env = Envelope { from: Some(mb("i@c.example")), to: vec![mb("a@x.example")], ..Default::default() };
-        let h = Headers { ses_tags: Some("a=b\r\nBcc: evil@x".into()), ..Default::default() };
+        let env = Envelope {
+            from: Some(mb("i@c.example")),
+            to: vec![mb("a@x.example")],
+            ..Default::default()
+        };
+        let h = Headers {
+            ses_tags: Some("a=b\r\nBcc: evil@x".into()),
+            ..Default::default()
+        };
         assert!(build_eml(&env, &r, &[], &h).is_err());
     }
 }

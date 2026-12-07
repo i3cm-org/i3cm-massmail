@@ -37,7 +37,10 @@ pub mod send;
 use serde_json::{Map, Value, json};
 
 pub use events::record_event;
-pub use mailing::{approve, cancel, check_mailing, create_mailing, load_recipients, preview, progress, render_batch};
+pub use mailing::{
+    approve, cancel, check_mailing, create_mailing, load_recipients, preview, progress,
+    render_batch,
+};
 pub use send::{send_job, sent};
 
 pub const MAILING: &str = "massmail:Mailing";
@@ -95,16 +98,36 @@ pub trait Host {
 /// The HTTP status of an error of this module.
 pub fn status(id: &str) -> u16 {
     match id {
-        "massmail.not_draft" | "massmail.already_loaded" | "massmail.not_rendered" | "massmail.not_queued"
-        | "massmail.changed" | "massmail.count_mismatch" | "massmail.not_approvable" | "massmail.four_eyes"
-        | "massmail.cancelled" | "massmail.no_rows" | "massmail.render_failed_rows" | "massmail.mailing_fixed"
+        "massmail.not_draft"
+        | "massmail.already_loaded"
+        | "massmail.not_rendered"
+        | "massmail.not_queued"
+        | "massmail.changed"
+        | "massmail.count_mismatch"
+        | "massmail.not_approvable"
+        | "massmail.four_eyes"
+        | "massmail.cancelled"
+        | "massmail.no_rows"
+        | "massmail.render_failed_rows"
+        | "massmail.mailing_fixed"
         | "massmail.not_approved" => 409,
         "massmail.human_required" => 403,
-        "massmail.not_a_mailing" | "massmail.not_a_delivery" | "massmail.not_dispatcher" | "massmail.not_event_sink"
-        | "massmail.not_readable" | "massmail.no_line" => 404,
-        "massmail.bad_list" | "massmail.bad_rows" | "massmail.missing_columns" | "massmail.bad_template"
-        | "massmail.render_failed" | "massmail.too_large" | "massmail.too_many_rows" | "massmail.no_sender"
-        | "massmail.bad_address" | "massmail.no_recipient" => 422,
+        "massmail.not_a_mailing"
+        | "massmail.not_a_delivery"
+        | "massmail.not_dispatcher"
+        | "massmail.not_event_sink"
+        | "massmail.not_readable"
+        | "massmail.no_line" => 404,
+        "massmail.bad_list"
+        | "massmail.bad_rows"
+        | "massmail.missing_columns"
+        | "massmail.bad_template"
+        | "massmail.render_failed"
+        | "massmail.too_large"
+        | "massmail.too_many_rows"
+        | "massmail.no_sender"
+        | "massmail.bad_address"
+        | "massmail.no_recipient" => 422,
         _ => 400,
     }
 }
@@ -120,7 +143,11 @@ pub fn error(id: &str, description: &str, params: Value) -> String {
 }
 
 pub(crate) fn bad(param: &str, description: &str, hint: &str) -> String {
-    error("massmail.bad_params", description, json!({ "param": param, "hint": hint }))
+    error(
+        "massmail.bad_params",
+        description,
+        json!({ "param": param, "hint": hint }),
+    )
 }
 
 /// The attributes of one type of an object view.
@@ -134,14 +161,23 @@ pub(crate) fn part<'a>(view: &'a Value, t: &str) -> Option<&'a Map<String, Value
 }
 
 pub(crate) fn attr_str(attrs: &Map<String, Value>, key: &str) -> Option<String> {
-    attrs.get(key).and_then(Value::as_str).map(String::from).filter(|s| !s.is_empty())
+    attrs
+        .get(key)
+        .and_then(Value::as_str)
+        .map(String::from)
+        .filter(|s| !s.is_empty())
 }
 
 pub(crate) fn attr_list(attrs: &Map<String, Value>, key: &str) -> Vec<String> {
     attrs
         .get(key)
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -149,12 +185,22 @@ pub(crate) fn refs(view: &Value, end: &str) -> Vec<String> {
     view.get("references")
         .and_then(|r| r.get(end))
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 pub(crate) fn str_param(params: &Value, key: &str) -> Option<String> {
-    params.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 pub(crate) fn id_param(params: &Value, hint: &str) -> Result<String, String> {
@@ -166,7 +212,10 @@ pub(crate) fn items(found: &Value) -> (Vec<Value>, Option<String>) {
     match found {
         Value::Array(a) => (a.clone(), None),
         Value::Object(o) => (
-            o.get("items").and_then(Value::as_array).cloned().unwrap_or_default(),
+            o.get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
             o.get("next").and_then(Value::as_str).map(String::from),
         ),
         _ => (Vec::new(), None),
@@ -180,7 +229,10 @@ pub(crate) fn stamp(t: chrono::DateTime<chrono::Utc>) -> String {
 
 /// One line of at most `max` bytes, control characters removed (for errors and server answers).
 pub(crate) fn line(s: &str, max: usize) -> String {
-    let mut out: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let mut out: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     if out.len() > max {
         let mut cut = max;
         while !out.is_char_boundary(cut) {
@@ -193,7 +245,10 @@ pub(crate) fn line(s: &str, max: usize) -> String {
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[cfg(test)]

@@ -9,7 +9,11 @@ use serde_json::{Map, Value, json};
 use crate::*;
 
 fn not_a_delivery(id: &str) -> String {
-    error("massmail.not_a_delivery", "the object is not a delivery", json!({ "id": id, "hint": "give the id of a massmail:Delivery" }))
+    error(
+        "massmail.not_a_delivery",
+        "the object is not a delivery",
+        json!({ "id": id, "hint": "give the id of a massmail:Delivery" }),
+    )
 }
 
 /// The wait before the next try after `retry`: 1, 2, 4 … minutes, at most 6 hours.
@@ -28,23 +32,45 @@ pub fn send_job(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let attrs = part(&view, DELIVERY).ok_or_else(|| not_a_delivery(&id))?;
     let current = attr_str(attrs, "status");
     if current.as_deref() != Some("queued") {
-        return Err(error("massmail.not_queued", "the delivery is not queued for sending", json!({ "id": id, "status": current, "hint": "take deliveries from the filter readyToSend" })));
+        return Err(error(
+            "massmail.not_queued",
+            "the delivery is not queued for sending",
+            json!({ "id": id, "status": current, "hint": "take deliveries from the filter readyToSend" }),
+        ));
     }
-    let mailing = refs(&view, "mailing").into_iter().next().or_else(|| attr_str(attrs, "mailingId")).ok_or_else(|| not_a_delivery(&id))?;
+    let mailing = refs(&view, "mailing")
+        .into_iter()
+        .next()
+        .or_else(|| attr_str(attrs, "mailingId"))
+        .ok_or_else(|| not_a_delivery(&id))?;
     let mv = host.get(&mailing)?;
     let ma = part(&mv, MAILING).ok_or_else(|| not_a_delivery(&id))?;
     if attr_str(ma, "status").as_deref() != Some("approved") {
-        return Err(error("massmail.cancelled", "the mailing is not approved (any more)", json!({ "id": id, "mailing": mailing, "hint": "report it as failed" })));
+        return Err(error(
+            "massmail.cancelled",
+            "the mailing is not approved (any more)",
+            json!({ "id": id, "mailing": mailing, "hint": "report it as failed" }),
+        ));
     }
     let mb = refs(&mv, "mailbox").into_iter().next().ok_or_else(|| {
-        error("massmail.no_sender", "the mailing has no mailbox", json!({ "id": mailing, "hint": "report it as failed" }))
+        error(
+            "massmail.no_sender",
+            "the mailing has no mailbox",
+            json!({ "id": mailing, "hint": "report it as failed" }),
+        )
     })?;
     let rcpt = attr_list(attrs, "rcpt");
     if rcpt.is_empty() {
-        return Err(error("massmail.no_recipient", "the delivery has no recipient", json!({ "id": id, "hint": "report it as failed" })));
+        return Err(error(
+            "massmail.no_recipient",
+            "the delivery has no recipient",
+            json!({ "id": id, "hint": "report it as failed" }),
+        ));
     }
     let eml = host.content(&id)?;
-    Ok(json!({ "eml": B64.encode(&eml), "rcpt": rcpt, "mailbox": mb, "messageId": attr_str(attrs, "messageId") }))
+    Ok(
+        json!({ "eml": B64.encode(&eml), "rcpt": rcpt, "mailbox": mb, "messageId": attr_str(attrs, "messageId") }),
+    )
 }
 
 /// `sent {id, status, at?, error?, smtpResponse?}`: the drone's report on one delivery. `sent`
@@ -57,23 +83,51 @@ pub fn sent(host: &dyn Host, params: &Value) -> Result<Value, String> {
         Some("sent" | "done") => "sent",
         Some("failed") => "failed",
         Some("retry") => "retry",
-        _ => return Err(bad("status", "status must be sent (or done), failed or retry", "report sent, failed (giving up) or retry (trying again later)")),
+        _ => {
+            return Err(bad(
+                "status",
+                "status must be sent (or done), failed or retry",
+                "report sent, failed (giving up) or retry (trying again later)",
+            ));
+        }
     };
     let at = match str_param(params, "at") {
         None => host.now(),
-        Some(s) => DateTime::parse_from_rfc3339(&s).map_err(|_| bad("at", "at is not an RFC 3339 time", "for example 2026-12-04T19:00:00Z"))?.with_timezone(&Utc),
+        Some(s) => DateTime::parse_from_rfc3339(&s)
+            .map_err(|_| {
+                bad(
+                    "at",
+                    "at is not an RFC 3339 time",
+                    "for example 2026-12-04T19:00:00Z",
+                )
+            })?
+            .with_timezone(&Utc),
     };
-    let not_dispatcher = || error("massmail.not_dispatcher", "the delivery is not queued for you", json!({ "id": id, "hint": "report only deliveries taken from the filter readyToSend, as the sending drone" }));
+    let not_dispatcher = || {
+        error(
+            "massmail.not_dispatcher",
+            "the delivery is not queued for you",
+            json!({ "id": id, "hint": "report only deliveries taken from the filter readyToSend, as the sending drone" }),
+        )
+    };
     let view = host.get(&id).map_err(|_| not_dispatcher())?;
     let attrs = part(&view, DELIVERY).ok_or_else(|| not_a_delivery(&id))?;
     let current = attr_str(attrs, "status");
     if current.as_deref() != Some("queued") {
-        return Err(error("massmail.not_queued", "the delivery is not queued for sending", json!({ "id": id, "status": current, "hint": "nothing to report: it was reported already, cancelled or never queued" })));
+        return Err(error(
+            "massmail.not_queued",
+            "the delivery is not queued for sending",
+            json!({ "id": id, "status": current, "hint": "nothing to report: it was reported already, cancelled or never queued" }),
+        ));
     }
     if !host.may(&id, "write@massmail:Delivery")? {
         return Err(not_dispatcher());
     }
-    let attempts = attrs.get("sendAttempts").and_then(Value::as_u64).unwrap_or(0) + 1;
+    let attempts = attrs
+        .get("sendAttempts")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        + 1;
     let mut a = Map::new();
     a.insert("sendAttempts".into(), json!(attempts));
     match status {
@@ -89,13 +143,26 @@ pub fn sent(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         // the wait counts from now, not from `at`, so a wrong clock of the drone cannot park it
         _ => {
-            a.insert("retryAfter".into(), json!(stamp(host.now() + retry_wait(attempts))));
+            a.insert(
+                "retryAfter".into(),
+                json!(stamp(host.now() + retry_wait(attempts))),
+            );
         }
     }
-    if let Some(e) = params.get("error").and_then(Value::as_str).map(|s| line(s, 2000)).filter(|s| !s.is_empty()) {
+    if let Some(e) = params
+        .get("error")
+        .and_then(Value::as_str)
+        .map(|s| line(s, 2000))
+        .filter(|s| !s.is_empty())
+    {
         a.insert("sendError".into(), json!(e));
     }
-    if let Some(r) = params.get("smtpResponse").and_then(Value::as_str).map(|s| line(s, 2000)).filter(|s| !s.is_empty()) {
+    if let Some(r) = params
+        .get("smtpResponse")
+        .and_then(Value::as_str)
+        .map(|s| line(s, 2000))
+        .filter(|s| !s.is_empty())
+    {
         a.insert("smtpResponse".into(), json!(r));
     }
     let ops = json!([{ "op": "update", "id": id, "types": { DELIVERY: a } }]);
