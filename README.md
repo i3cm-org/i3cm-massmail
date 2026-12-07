@@ -1,5 +1,7 @@
 # i3cm-massmail
 
+Due to limitations in my Claude plan, work on the next milestone is paused: this repo contains the current implementation plus the spec and decisions for the next milestone; its implementation will be delivered soon.
+
 **i3cm brings agentic work to systems of record.** AI agents are fast, flexible and productive. Business software has to be traceable, true to its data and reliable. i3cm joins the two. Every change is a transaction and creates a new version, nothing is overwritten, and every state can be traced and restored. That makes it safe to let agents work directly on the data a business depends on. The same base scales from one person's knowledge store to replacing an ERP.
 
 **Agents work the way they already do.** Today's agents are at home with Unix tools and file systems: `ls`, `cat`, `grep`, `find`, editors and pipes. i3cm meets them there instead of inventing a protocol of their own. The data appears as a file system, and Unix tools read and write it, with the same rights and the same versioning as the API. Agents need no adapter and no training on a new interface, so they work at full speed; our current tests confirm this.
@@ -20,18 +22,24 @@
 
 Mail merge module for [i3cm](https://github.com/i3cm-org/i3cm-base), namespace `massmail:`.
 
-A mailing combines a template, a letterhead and a list of recipients (CSV) into one mail per
-recipient. The module checks the list, renders previews, and lets a person approve the mailing;
-nothing is handed on for sending before that approval. The mails themselves are built with the
-`compose` function of the kernel crate `i3cm-text`, the same function the `mail` module uses.
+A mailing combines a template, a letterhead and a list of recipients into one mail per row of the
+list. The module checks the list, builds every mail, shows previews, and lets a person approve the
+mailing; nothing is queued for sending before that approval, and an agent cannot give it. A sending
+drone delivers the queued mails, and the event reader in `crates/ses-events` records what Amazon SES
+reports afterwards (deliveries, bounces, complaints).
 
-**State:** the module is being moved onto the `mail` module: every mail of an approved mailing
-becomes a `mail:Mail` handed over through `mail:sendRendered` in packages, and the module keeps
-only recipients, rendering checks and the approval. Until that is done, the operations and types in
-this repository describe the earlier stand-alone design and are not released.
+For the next milestone the module becomes a thin layer over the `mail` module: the approved mails
+are handed to `mail:sendRendered` in packages and built with the kernel's `compose` function, and
+the SES events move into a module of their own (`mail-ses`). See
+[docs/architecture.md](docs/architecture.md#next-milestone).
 
-The crate `crates/ses-events` takes Amazon SES delivery events from a queue; it is moving into a
-module of its own.
+| You want to | Read |
+|---|---|
+| Understand how it works | [docs/architecture.md](docs/architecture.md), [docs/decisions/](docs/decisions/README.md) |
+| Set up mailings and rights in a tenant | [docs/tenant-admin/README.md](docs/tenant-admin/README.md) |
+| Run the module and the event reader | [docs/operator/README.md](docs/operator/README.md) |
+| Call the operations, read the types | [docs/developer/types.md](docs/developer/types.md), [docs/developer/operations.md](docs/developer/operations.md) |
+| Try it | [examples/club-invitation](examples/club-invitation) |
 
 ## License
 

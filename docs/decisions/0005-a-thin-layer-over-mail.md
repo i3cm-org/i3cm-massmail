@@ -1,0 +1,24 @@
+# 0005 — A thin layer over the mail module
+
+- Status: accepted (implementation planned)
+- Date: 2026-12-05
+
+## Context
+
+The first version of the module queued its own deliveries for a sending drone and kept the built messages itself. The `mail` module already stores, sends and files mails with rooms and rights per mailbox. Two sending paths mean two places for retries, cancelling and the record of what went out.
+
+## Decision
+
+1. `massmail` keeps what is particular to a mail merge: the recipient list, building and checking every row, the approval.
+2. Every mail of an approved mailing becomes a `mail:Mail` of the mailbox, handed over through `mail:sendRendered` in packages of at most 50 mails and 2 MB; `mail` sends it and keeps it.
+3. The mailing is the campaign of these mails: `mail` checks at every package that it is approved, and cancelling it cancels the mails not yet sent.
+4. The own queue (`sendJob`, `sent`, the profile `dispatcher`) goes away.
+
+## Alternatives considered
+
+- **Keep an own queue:** duplicates sending, retries and filing.
+- **One mail per call:** too slow for thousands of rows within the kernel's time per order.
+
+## Consequences
+
+Mails of a mailing are found with all other mails of the mailbox. Packages must be sized to fit the kernel's time and size limits; a failed package is retried smaller by the caller.
