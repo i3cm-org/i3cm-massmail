@@ -60,6 +60,8 @@ pub(crate) struct Obj {
     pub parts: BTreeMap<String, Map<String, Value>>,
     pub refs: BTreeMap<String, Vec<String>>,
     pub content: Option<(Vec<u8>, String)>,
+    /// The file name of the content.
+    pub filename: Option<String>,
     pub version: i64,
 }
 
@@ -102,6 +104,8 @@ pub(crate) struct Fake {
     failure: RefCell<Option<String>>,
     /// Objects written by the last job.
     pub last_writes: RefCell<usize>,
+    /// How often the content of each object was read.
+    pub content_reads: RefCell<BTreeMap<String, usize>>,
 }
 
 fn end_of(reference: &str) -> (&str, String) {
@@ -139,6 +143,7 @@ impl Fake {
             written: RefCell::new(BTreeSet::new()),
             failure: RefCell::new(None),
             last_writes: RefCell::new(0),
+            content_reads: RefCell::new(BTreeMap::new()),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -282,16 +287,7 @@ impl Fake {
             .objects
             .get(id)
             .ok_or_else(|| error("object.not_found", "no such object", json!({ "id": id })))?;
-        let parts: Vec<Value> = o
-            .parts
-            .iter()
-            .map(|(t, a)| json!({ "type": t, "attributes": a }))
-            .collect();
-        let mut v = json!({ "id": id, "room": o.room, "parts": parts, "references": o.refs, "_version": o.version });
-        if let Some((c, mt)) = &o.content {
-            v["content"] = json!({ "size": c.len(), "mediaType": mt });
-        }
-        Ok(v)
+        Ok(object_view(id, o))
     }
 
     pub fn apply(&self, system: bool, ops: &Value) -> Result<Value, String> {
@@ -376,6 +372,7 @@ impl Fake {
                         .ok_or("upload gone")?;
                     let o = k.objects.get_mut(&id).ok_or("no object")?;
                     o.content = Some((bytes, op["mediaType"].as_str().unwrap().into()));
+                    o.filename = op["filename"].as_str().map(String::from);
                     o.version += 1;
                     written.insert(id);
                 }
@@ -403,16 +400,12 @@ impl Fake {
         let hits: Vec<Value> = k
             .objects
             .iter()
-            .filter(|(id, o)| o.parts.get(t).is_some_and(|a| matches(w, a)) && after.is_none_or(|x| id.as_str() > x))
-            .take(limit)
-            .map(|(id, o)| {
-                let parts: Vec<Value> = o.parts.iter().map(|(t, a)| json!({ "type": t, "attributes": a })).collect();
-                let mut v = json!({ "id": id, "room": o.room, "parts": parts, "references": o.refs, "_version": o.version });
-                if let Some((_, mt)) = &o.content {
-                    v["content"] = json!({ "mediaType": mt });
-                }
-                v
+            .filter(|(id, o)| {
+                o.parts.get(t).is_some_and(|a| matches(w, a))
+                    && after.is_none_or(|x| id.as_str() > x)
             })
+            .take(limit)
+            .map(|(id, o)| object_view(id, o))
             .collect();
         let next = if hits.len() == limit {
             hits.last().and_then(|v| v["id"].as_str()).map(String::from)
@@ -692,6 +685,20 @@ fn check_item(it: &Value, attachments: &[usize]) -> Result<usize, String> {
     Ok(size)
 }
 
+/// An object as the kernel shows it: parts, references, rooms, version and content.
+fn object_view(id: &str, o: &Obj) -> Value {
+    let parts: Vec<Value> = o
+        .parts
+        .iter()
+        .map(|(t, a)| json!({ "type": t, "attributes": a }))
+        .collect();
+    let mut v = json!({ "id": id, "room": o.room, "rooms": [o.room], "parts": parts, "references": o.refs, "_version": o.version });
+    if let Some((c, mt)) = &o.content {
+        v["content"] = json!({ "size": c.len(), "mediaType": mt, "filename": o.filename, "sha256": sha256_hex(c) });
+    }
+    v
+}
+
 /// `a = 'x' and (b = 'y' or b = 'z') and n = 3`, as the operations write them.
 pub(crate) fn matches(w: &str, a: &Map<String, Value>) -> bool {
     if w.is_empty() {
@@ -754,10 +761,12 @@ impl Host for Fake {
             .cloned()
             .ok_or_else(|| error("upload.not_found", "no upload", json!({})))
     }
-    fn put_upload_as_system(&self, data: &[u8]) -> Result<String, String> {
-        Ok(Fake::upload(self, data))
-    }
     fn content(&self, id: &str) -> Result<Vec<u8>, String> {
+        *self
+            .content_reads
+            .borrow_mut()
+            .entry(id.to_string())
+            .or_default() += 1;
         self.k
             .borrow()
             .objects

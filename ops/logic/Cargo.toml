@@ -1,6 +1,6 @@
 [package]
 name = "massmail-logic"
-description = "Operations of the massmail module (mailings, recipients, rendering, sending reports, events), free of host bindings"
+description = "Operations of the massmail module (mailings, recipients, checking the mails of a mailing, approval), free of host bindings"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,10 +11,8 @@ base64 = "0.22"
 calamine = { version = "0.38", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 csv = "1.4"
-lettre = { version = "0.11", default-features = false, features = ["builder"] }
 serde_json = "1"
 sha2 = "0.10"
-# The mail pipeline of i3cm-text (feature `mail`). The git source names kernel v0.11.3, which does
-# not carry that feature: `[patch]` in ../Cargo.toml replaces the crate with the copy in
-# ../../vendor/i3cm-text. Planned: the kernel's own feature `merge`, without patch and copy.
-i3cm-text = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "18c3dc5dc4cad75951bb1e0b09d6408f28e33335", default-features = false, features = ["mail"] }
+# The kernel's mail merge (feature `merge`, which includes `compose`), without `svg`: an SVG image
+# is an error of its row, as in the module `mail`.
+i3cm-text = { git = "https://github.com/i3cm-org/i3cm-base.git", rev = "1f2d77c4738bd562c55932a87b058c06fe97f3ff", default-features = false, features = ["merge"] }

@@ -50,10 +50,6 @@ impl massmail_logic::Host for Kernel<'_> {
         self.0.upload(handle)
     }
 
-    fn put_upload_as_system(&self, data: &[u8]) -> Result<String, String> {
-        self.0.impersonate(CARRIER)?.put_upload(data)
-    }
-
     fn content(&self, id: &str) -> Result<Vec<u8>, String> {
         self.0.content(id)
     }
@@ -100,15 +96,12 @@ impl Guest for Massmail {
             "progress" => m::progress,
             "approve" => m::approve,
             "cancel" => m::cancel,
-            "sendJob" => m::send_job,
-            "sent" => m::sent,
-            "recordEvent" => m::record_event,
             "checkMailing" => m::check_mailing,
             other => {
                 return Err(m::error(
                     "massmail.unknown_operation",
                     "no such operation",
-                    json!({ "op": other, "hint": "the operations are createMailing, loadRecipients, preview, renderBatch, progress, approve, cancel, sendJob, sent and recordEvent" }),
+                    json!({ "op": other, "hint": "the operations are createMailing, loadRecipients, preview, renderBatch, progress, approve and cancel" }),
                 ));
             }
         };

@@ -8,51 +8,43 @@
 //!    columns); assets (images, stylesheets, fonts, attachments) are `massmail:Asset` objects,
 //!    part of the mailing or of a letterhead, written through the API.
 //! 2. `loadRecipients` reads the recipient list (CSV, XLSX, ODS, JSON), checks its columns
-//!    against the template and stores one `massmail:Delivery` per row.
-//! 3. `preview` renders one row and stores nothing.
-//! 4. `renderBatch` builds the messages of pending deliveries, a limited number per call; it is
-//!    called until nothing is left. The rendering itself is `i3cm_text::mail` of the kernel.
-//! 5. `approve` is the confirmation before sending: only when every row was built and none
+//!    against the template and stores one row (`massmail:Delivery`) per recipient.
+//! 3. `preview` builds the mail of one row and stores nothing.
+//! 4. `renderBatch` checks the rows, a limited number per call, until nothing is left: it builds
+//!    the entry each row would hand to the module `mail` (`entry`, with the kernel's mail merge
+//!    `i3cm_text::merge`) and records at the row whether it can be sent, its size and the
+//!    fingerprint of its parts. It stores no message.
+//! 5. `approve` is the confirmation of a person: only when every row was checked and none
 //!    failed, with the number of mails the approver saw, by a person allowed to approve (profile
-//!    `approver`; with `fourEyes` not the author). It queues the deliveries, again a limited
-//!    number per call. The state of a mailing (`status`, `createdBy`, `renderedHash`,
-//!    `approvedBy`, …) is written by the module only: the hook `checkMailing` refuses it to
-//!    everyone else, and a mailing past `rendering` cannot be changed at all.
-//! 6. The SMTP drone takes queued deliveries (`sendJob`) and reports (`sent`); the module itself
-//!    never sends.
-//! 7. The event drone records what the mail provider reports later (`recordEvent`: bounce,
-//!    complaint, delivery).
+//!    `approver`; with `fourEyes` not the author). The state of a mailing (`status`, `createdBy`,
+//!    `renderedHash`, `approvedBy`, …) is written by the module only: the hook `checkMailing`
+//!    refuses it to everyone else, and a mailing past `rendering` cannot be changed at all.
 //!
-//! `cancel` stops a mailing; `progress` counts its deliveries by state.
+//! Handing an approved mailing over to `mail:sendRendered` is not built yet; the module never
+//! sends itself. `cancel` stops a mailing; `progress` counts its rows by state.
 //!
 //! Errors are JSON strings made by `error`, with an HTTP `status`; errors of the kernel are passed
 //! on unchanged.
 
-pub mod events;
+pub mod entry;
 pub mod mailing;
-pub mod mime;
 pub mod recipients;
-pub mod send;
 
 use serde_json::{Map, Value, json};
 
-pub use events::record_event;
 pub use mailing::{
     approve, cancel, check_mailing, create_mailing, load_recipients, preview, progress,
     render_batch,
 };
-pub use send::{send_job, sent};
 
 pub const MAILING: &str = "massmail:Mailing";
 pub const DELIVERY: &str = "massmail:Delivery";
 pub const ASSET: &str = "massmail:Asset";
 pub const LETTERHEAD: &str = "massmail:Letterhead";
-pub const EVENT: &str = "massmail:Event";
 pub const APPROVAL: &str = "massmail:Approval";
 pub const MAILBOX: &str = "mail:Mailbox";
 
 pub const LINK_DELIVERY: &str = "massmail:Delivery.mailing";
-pub const LINK_EVENT: &str = "massmail:Event.delivery";
 pub const LINK_APPROVAL: &str = "massmail:Approval.mailing";
 
 /// The module's own room, where mailings are created unless a room is given.
@@ -75,8 +67,6 @@ pub trait Host {
     fn query_as_system(&self, type_: &str, filter: &Value) -> Result<Value, String>;
     /// The bytes behind an upload handle of the caller.
     fn upload(&self, handle: &str) -> Result<Vec<u8>, String>;
-    /// Store bytes as a new upload of the carrier `system`, for an order of the carrier.
-    fn put_upload_as_system(&self, data: &[u8]) -> Result<String, String>;
     /// The content of an object the caller can read.
     fn content(&self, id: &str) -> Result<Vec<u8>, String>;
     /// The content of an object, read as the carrier `system`.
@@ -108,21 +98,18 @@ pub fn status(id: &str) -> u16 {
         "massmail.not_draft"
         | "massmail.already_loaded"
         | "massmail.not_rendered"
-        | "massmail.not_queued"
         | "massmail.changed"
         | "massmail.count_mismatch"
         | "massmail.not_approvable"
         | "massmail.four_eyes"
-        | "massmail.cancelled"
         | "massmail.no_rows"
         | "massmail.render_failed_rows"
         | "massmail.mailing_fixed"
-        | "massmail.not_approved" => 409,
+        | "massmail.not_approved"
+        | "massmail.loading" => 409,
         "massmail.human_required" => 403,
         "massmail.not_a_mailing"
-        | "massmail.not_a_delivery"
         | "massmail.not_dispatcher"
-        | "massmail.not_event_sink"
         | "massmail.not_readable"
         | "massmail.no_line" => 404,
         "massmail.bad_list"
@@ -186,6 +173,16 @@ pub(crate) fn attr_list(attrs: &Map<String, Value>, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The room of an object as read: the first of `rooms` (kernel 0.12), else `room`.
+pub(crate) fn room_of(view: &Value) -> Option<String> {
+    view.get("rooms")
+        .and_then(Value::as_array)
+        .and_then(|r| r.first())
+        .or_else(|| view.get("room"))
+        .and_then(Value::as_str)
+        .map(String::from)
 }
 
 pub(crate) fn refs(view: &Value, end: &str) -> Vec<String> {

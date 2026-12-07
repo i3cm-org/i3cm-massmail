@@ -1,0 +1,504 @@
+//! The entry of one row: what the module `mail` gets for one mail of a mailing (`items[]` of
+//! `mail:sendRendered`), built in one place for `preview`, `renderBatch` and the hand-over.
+//!
+//! The mail merge of the kernel (`i3cm_text::merge`) fills subject and body from the row and
+//! builds the parts (HTML, text, images); it has no I/O, clock or randomness, so the same inputs
+//! give the same parts. The entry adds the recipients, the headers, the attachments of the call
+//! and two numbers: its size as `mail` counts it, and `partsHash`, the fingerprint of everything
+//! the mail is made of.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use i3cm_text::compose::{Assets, InlineImage, normalize_name};
+use i3cm_text::merge::{self, Template};
+use serde_json::{Map, Value, json};
+
+use crate::mailing::Loaded;
+use crate::recipients::{self, Row};
+use crate::*;
+
+/// The size limit of one entry and of one call of `mail:sendRendered` (after the size rule).
+pub const MAX_ENTRY_BYTES: usize = 2_097_152;
+/// Recipients (To, Cc, Bcc) of one entry.
+pub const MAX_RECIPIENTS: usize = 100;
+/// Images of one entry.
+pub const MAX_IMAGES: usize = 100;
+/// Attachments of one entry: those of the mailing and the file of the row.
+pub const MAX_ATTACHMENTS: usize = 50;
+/// Length of the header with the original recipients of a test mail.
+pub const MAX_ORIGINAL_RECIPIENTS: usize = 900;
+
+pub const HEADER_SES_CONFIGURATION_SET: &str = "X-SES-CONFIGURATION-SET";
+pub const HEADER_SES_TAGS: &str = "X-SES-MESSAGE-TAGS";
+pub const HEADER_ORIGINAL_RECIPIENTS: &str = "X-Massmail-Original-Recipients";
+
+/// An asset with content as the module reads it from the kernel, without its bytes.
+#[derive(Clone, Debug)]
+pub(crate) struct FileRef {
+    pub id: String,
+    pub name: String,
+    pub media_type: String,
+    /// The file name of the content: the name the attachment has in the mail.
+    pub filename: Option<String>,
+    pub size: u64,
+    pub version: Value,
+}
+
+/// What the mails of a mailing are built from besides template and row.
+pub(crate) struct Inputs {
+    pub assets: Assets,
+    /// Assets of role `attachment`, ordered by name, with their bytes: attached to every mail.
+    pub attachments: Vec<(FileRef, Vec<u8>)>,
+    /// Assets of role `file` by their normalized name; read only when a row names one.
+    pub files: BTreeMap<String, FileRef>,
+    /// One entry per asset for the fingerprint of the mailing.
+    pub keys: Vec<Value>,
+    system: bool,
+    read: RefCell<BTreeMap<String, Vec<u8>>>,
+}
+
+impl Inputs {
+    /// The bytes of a file asset, read once per call.
+    pub fn file_bytes(&self, host: &dyn Host, f: &FileRef) -> Result<Vec<u8>, String> {
+        if let Some(b) = self.read.borrow().get(&f.id) {
+            return Ok(b.clone());
+        }
+        let b = if self.system {
+            host.content_as_system(&f.id)
+        } else {
+            host.content(&f.id)
+        }?;
+        self.read.borrow_mut().insert(f.id.clone(), b.clone());
+        Ok(b)
+    }
+}
+
+fn file_ref(v: &Value, name: &str) -> FileRef {
+    let c = v.get("content").cloned().unwrap_or(Value::Null);
+    FileRef {
+        id: v
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        name: name.to_string(),
+        media_type: c
+            .get("mediaType")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| i3cm_text::compose::media_type_for(name).to_string()),
+        filename: c
+            .get("filename")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        size: c.get("size").and_then(Value::as_u64).unwrap_or(0),
+        version: v.get("_version").cloned().unwrap_or(Value::Null),
+    }
+}
+
+/// The assets of a mailing or letterhead: `ownerId` names it and the asset is linked to it
+/// (`mailing` or `letterhead`); an asset that only names it is left out.
+fn assets_of(
+    host: &dyn Host,
+    owner: &str,
+    end: &str,
+    system: bool,
+    out: &mut Inputs,
+) -> Result<(), String> {
+    let filter =
+        json!({ "where": format!("ownerId = '{owner}'"), "limit": 500, "references": true });
+    let found = if system {
+        host.query_as_system(ASSET, &filter)
+    } else {
+        host.query(ASSET, &filter)
+    }?;
+    let (list, next) = items(&found);
+    if next.is_some() {
+        return Err(error(
+            "massmail.too_many_parts",
+            "more than 500 assets",
+            json!({ "id": owner, "hint": "use fewer assets" }),
+        ));
+    }
+    for v in list {
+        if !refs(&v, end).iter().any(|r| r == owner) {
+            continue;
+        }
+        let id = v
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let a = part(&v, ASSET).cloned().unwrap_or_default();
+        let name = attr_str(&a, "name").ok_or_else(|| {
+            error(
+                "massmail.bad_template",
+                "an asset has no name",
+                json!({ "id": id, "hint": "give every asset the name the template uses for it" }),
+            )
+        })?;
+        let role = attr_str(&a, "role").unwrap_or_else(|| "asset".into());
+        let f = file_ref(&v, &name);
+        if role == "file" {
+            // not read here: a changed file shows at the rows that name it (partsHash)
+            out.keys
+                .push(json!([name, role, f.media_type, f.size, f.version]));
+            out.files.insert(normalize_name(&name), f);
+            continue;
+        }
+        let bytes = if system {
+            host.content_as_system(&id)
+        } else {
+            host.content(&id)
+        }?;
+        out.keys
+            .push(json!([name, role, f.media_type, sha256_hex(&bytes)]));
+        match role.as_str() {
+            "attachment" => {
+                out.attachments.retain(|(o, _)| o.name != name);
+                out.attachments.push((f, bytes));
+            }
+            _ => out.assets.insert(name, bytes, Some(f.media_type)),
+        }
+    }
+    Ok(())
+}
+
+/// The inputs of a mailing: the letterhead's assets, then the mailing's own, which win over the
+/// letterhead's of the same name.
+pub(crate) fn inputs(host: &dyn Host, m: &Loaded, system: bool) -> Result<Inputs, String> {
+    let mut out = Inputs {
+        assets: Assets::default(),
+        attachments: Vec::new(),
+        files: BTreeMap::new(),
+        keys: Vec::new(),
+        system,
+        read: RefCell::new(BTreeMap::new()),
+    };
+    if let Some((l, _)) = &m.letterhead {
+        assets_of(host, l, "letterhead", system, &mut out)?;
+    }
+    assets_of(host, &m.id, "mailing", system, &mut out)?;
+    out.attachments.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    out.keys.sort_by_key(Value::to_string);
+    Ok(out)
+}
+
+/// One attachment of an entry: the asset, its file name in the mail, and its bytes.
+pub(crate) struct Attached {
+    pub id: String,
+    pub filename: String,
+    pub bytes: Vec<u8>,
+}
+
+/// The entry of one row.
+pub(crate) struct Entry {
+    pub subject: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub html: Option<String>,
+    pub text: String,
+    pub images: Vec<InlineImage>,
+    /// Headers of the entry (`items[].headers`).
+    // part of `parts_hash` now; handed to `mail` with the entry once the hand-over is built
+    #[allow(dead_code)]
+    pub headers: Vec<(String, String)>,
+    /// Attachments of the call: those of the mailing, then the file of the row.
+    pub attachments: Vec<Attached>,
+    /// The normalized name of the file (role `file`) the row names.
+    pub file: Option<String>,
+    pub warnings: Vec<String>,
+    /// The size as `mail` counts it: 4·⌈n/3⌉ over HTML, text, every image and every attachment.
+    pub size: usize,
+    pub parts_hash: String,
+}
+
+/// 4·⌈n/3⌉: the length of `n` bytes in base64.
+pub fn b64_len(n: usize) -> usize {
+    n.div_ceil(3) * 4
+}
+
+/// The SES tags of an entry: they name the mailing (`campaign`) and the row (`key`) as given to
+/// `mail`, so that an event can be matched to its mail.
+pub fn ses_tags(campaign: &str, key: &str) -> String {
+    format!("massmail-mailing={campaign}, massmail-delivery={key}")
+}
+
+/// The original recipients of a test mail, cut at an address boundary to at most `max` bytes.
+fn original_recipients(rcpt: &[String], max: usize) -> String {
+    let mut out = String::new();
+    for a in rcpt {
+        let add = if out.is_empty() { a.len() } else { a.len() + 2 };
+        if out.len() + add > max {
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(a);
+    }
+    out
+}
+
+fn fail(id: &str, description: &str, hint: &str) -> String {
+    error(id, description, json!({ "hint": hint }))
+}
+
+fn render_failed(description: &str, hint: &str) -> String {
+    fail("massmail.render_failed", description, hint)
+}
+
+/// Whether a file name can be written in a filter expression (`file = '<name>'`).
+fn filter_safe(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|c| c == '\'' || c == '\\' || c.is_control())
+}
+
+fn is_svg(media_type: &str, filename: &str) -> bool {
+    media_type.eq_ignore_ascii_case("image/svg+xml")
+        || filename.to_ascii_lowercase().ends_with(".svg")
+}
+
+/// Build the entry of one row. `key` is the key of the entry at `mail` (the id of the row's
+/// delivery). Everything `mail` would refuse for this entry is an error here.
+pub(crate) fn build(
+    host: &dyn Host,
+    m: &Loaded,
+    t: &Template,
+    inp: &Inputs,
+    row: &Row,
+    key: &str,
+) -> Result<Entry, String> {
+    let a = &m.attrs;
+    let row = recipients::sanitize(row);
+    let data = Value::Object(
+        row.iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect::<Map<_, _>>(),
+    );
+    let r = merge::render(t, &data, &inp.assets).map_err(|e| {
+        render_failed(
+            &e.message,
+            "fix the template, the row or the assets it names",
+        )
+    })?;
+    let mut subject = r.subject;
+    if subject.trim().is_empty() {
+        return Err(render_failed(
+            "the subject is empty",
+            "fill the value the subject uses, or change the subject",
+        ));
+    }
+    let addr = |cols: &str, fixed: &str, what: &str| {
+        recipients::addresses(&row, &attr_list(a, cols), &attr_list(a, fixed), what).map_err(|e| {
+            fail(
+                "massmail.bad_address",
+                &e,
+                "fix the address columns of the row",
+            )
+        })
+    };
+    let (mut to, mut cc, mut bcc) = (
+        addr("toColumns", "to", "to")?,
+        addr("ccColumns", "cc", "cc")?,
+        addr("bccColumns", "bcc", "bcc")?,
+    );
+    if to.is_empty() {
+        return Err(fail(
+            "massmail.no_recipient",
+            "the row has no To address",
+            "fill the To column, or mark the row in the skip column",
+        ));
+    }
+    if to.len() + cc.len() + bcc.len() > MAX_RECIPIENTS {
+        return Err(render_failed(
+            "more than 100 recipients",
+            "give at most 100 addresses per row",
+        ));
+    }
+    let mut headers = Vec::new();
+    if attr_str(a, "sesConfigurationSet").is_some() {
+        headers.push((HEADER_SES_TAGS.to_string(), ses_tags(&m.id, key)));
+    }
+    if let Some(r) = attr_str(a, "redirectTo") {
+        if !recipients::address_ok(&r) {
+            return Err(fail(
+                "massmail.bad_address",
+                &format!("invalid redirectTo `{r}`"),
+                "give one address",
+            ));
+        }
+        let original = recipients::rcpt(&[&to, &cc, &bcc]);
+        subject = format!("[TEST to {}] {subject}", original.join(", "));
+        headers.push((
+            HEADER_ORIGINAL_RECIPIENTS.to_string(),
+            original_recipients(&original, MAX_ORIGINAL_RECIPIENTS),
+        ));
+        to = vec![r];
+        cc.clear();
+        bcc.clear();
+    }
+    if let Some((n, _)) = headers
+        .iter()
+        .find(|(_, v)| v.chars().any(|c| c.is_control() && c != '\t'))
+    {
+        return Err(render_failed(
+            &format!("the header {n} holds a control character"),
+            "remove line breaks and control characters from the values the header is made of",
+        ));
+    }
+    let parts = r.parts;
+    if parts.images.len() > MAX_IMAGES {
+        return Err(render_failed(
+            "more than 100 images",
+            "use fewer images, or link them",
+        ));
+    }
+    if let Some(i) = parts
+        .images
+        .iter()
+        .find(|i| is_svg(&i.media_type, &i.filename))
+    {
+        return Err(render_failed(
+            &format!("image {}: SVG images are not sent", i.filename),
+            "use a PNG or JPEG image instead",
+        ));
+    }
+    let mut warnings = parts.warnings;
+    let mut attachments: Vec<Attached> = Vec::new();
+    for (f, bytes) in &inp.attachments {
+        let filename = match &f.filename {
+            Some(n) => n.clone(),
+            None => {
+                warnings.push(format!(
+                    "attachment {}: no file name at its content",
+                    f.name
+                ));
+                f.name
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("attachment")
+                    .to_string()
+            }
+        };
+        if filename != f.name {
+            warnings.push(format!(
+                "attachment {} is named {filename} in the mail",
+                f.name
+            ));
+        }
+        attachments.push(Attached {
+            id: f.id.clone(),
+            filename,
+            bytes: bytes.clone(),
+        });
+    }
+    let mut file = None;
+    if let Some(col) = attr_str(a, "attachmentColumn") {
+        let v = row.get(&col).cloned().unwrap_or_default();
+        if !v.is_empty() {
+            let f = inp.files.get(&normalize_name(&v)).ok_or_else(|| {
+                render_failed(
+                    &format!("the row names the file `{v}`, which is not an asset of role file"),
+                    "add the file as an asset (role file) under that name",
+                )
+            })?;
+            let norm = normalize_name(&f.name);
+            if !filter_safe(&norm) {
+                return Err(render_failed(
+                    &format!("the file name `{}` cannot be used", f.name),
+                    "rename the asset without quotes, backslashes and control characters",
+                ));
+            }
+            let filename = f.filename.clone().ok_or_else(|| {
+                render_failed(
+                    &format!("the file `{}` has no file name at its content", f.name),
+                    "upload the file again with its file name",
+                )
+            })?;
+            if filename != f.name {
+                warnings.push(format!("file {} is named {filename} in the mail", f.name));
+            }
+            attachments.push(Attached {
+                id: f.id.clone(),
+                filename,
+                bytes: inp.file_bytes(host, f)?,
+            });
+            file = Some(norm);
+        }
+    }
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(render_failed(
+            "more than 50 attachments",
+            "attach fewer files",
+        ));
+    }
+    let size = parts.html.as_ref().map_or(0, |h| b64_len(h.len()))
+        + b64_len(parts.text.len())
+        + parts
+            .images
+            .iter()
+            .map(|i| b64_len(i.bytes.len()))
+            .sum::<usize>()
+        + attachments
+            .iter()
+            .map(|f| b64_len(f.bytes.len()))
+            .sum::<usize>();
+    let max_kb = a
+        .get("maxMailSizeKb")
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::mailing::DEFAULT_MAX_KB);
+    let max = ((max_kb as usize) * 1024).min(MAX_ENTRY_BYTES);
+    if size > max {
+        return Err(error(
+            "massmail.too_large",
+            &format!("the mail is {size} bytes after encoding, above the limit of {max}"),
+            json!({ "bytes": size, "limit": max, "hint": "make attachments or images smaller" }),
+        ));
+    }
+    let parts_hash = sha256_hex(
+        json!([
+            subject,
+            to,
+            cc,
+            bcc,
+            parts.text,
+            parts.html,
+            parts
+                .images
+                .iter()
+                .map(|i| json!([i.cid, i.filename, i.media_type, sha256_hex(&i.bytes)]))
+                .collect::<Vec<_>>(),
+            attachments
+                .iter()
+                .map(|f| json!([f.id, f.filename, sha256_hex(&f.bytes)]))
+                .collect::<Vec<_>>(),
+            headers
+                .iter()
+                .map(|(n, v)| json!([n, v]))
+                .collect::<Vec<_>>(),
+        ])
+        .to_string()
+        .as_bytes(),
+    );
+    Ok(Entry {
+        subject,
+        to,
+        cc,
+        bcc,
+        html: parts.html,
+        text: parts.text,
+        images: parts.images,
+        headers,
+        attachments,
+        file,
+        warnings,
+        size,
+        parts_hash,
+    })
+}

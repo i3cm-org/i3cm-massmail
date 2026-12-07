@@ -1,39 +1,29 @@
-//! Mailings: template, recipients, preview, rendering in batches, approval, cancelling, progress.
+//! Mailings: template, recipients, preview, checking the mails in batches, approval, cancelling,
+//! progress.
 
-use std::collections::BTreeMap;
-
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
-use i3cm_text::mail::{Assets, Format, Images, Letterhead, Rendered, Template, render};
-use lettre::message::Mailbox;
+use i3cm_text::merge::{Format, Images, Letterhead, Template};
 use serde_json::{Map, Value, json};
 
-use crate::mime::{Envelope, FileAttachment, Headers, build_eml, content_type_for};
+use crate::entry::{self, Inputs};
 use crate::recipients::{self, Row};
 use crate::*;
 
-/// Rows one `loadRecipients` stores (one order).
+/// Rows of one mailing.
 pub const MAX_ROWS: usize = 2000;
-/// Mails one `renderBatch` builds: default and limit (the kernel takes 200 uploads per order).
-pub const RENDER_BATCH: usize = 50;
-pub const MAX_RENDER_BATCH: usize = 150;
-/// Deliveries one `approve` or `cancel` changes: default and limit (one page of a query).
-pub const QUEUE_BATCH: usize = 500;
-/// Size limit of one mail after encoding, in KiB: default and the Amazon SES maximum (40 MB).
-pub const DEFAULT_MAX_KB: u64 = 5 * 1024;
-pub const MAX_KB: u64 = 40 * 1024;
+/// Rows one `renderBatch` checks: default and limit.
+pub const RENDER_BATCH: usize = 25;
+/// Rows one `renderBatch` sets back to `pending` after a change.
+pub const RESET_BATCH: usize = 50;
+/// Milliseconds after the start of a `renderBatch` from which it checks no further row.
+pub const RENDER_BUDGET_MS: i64 = 2000;
+/// Size limit of one mail in KiB (after the size rule of `mail`): default and maximum.
+pub const DEFAULT_MAX_KB: u64 = 2048;
+pub const MAX_KB: u64 = 2048;
 /// The recipient list module code may read (the kernel's limit for contents is 16 MiB).
 pub const MAX_LIST: usize = 16 << 20;
 
-const STATES: [&str; 7] = [
-    "pending",
-    "rendered",
-    "renderFailed",
-    "queued",
-    "sent",
-    "failed",
-    "cancelled",
-];
+/// The states of a row.
+const STATES: [&str; 4] = ["pending", "rendered", "renderFailed", "failed"];
 
 /// Attributes of `massmail:Mailing` that `createMailing` takes, with their kind.
 const TEMPLATE_ATTRS: &[(&str, &str)] = &[
@@ -49,7 +39,6 @@ const TEMPLATE_ATTRS: &[(&str, &str)] = &[
     ("textWidth", "int"),
     ("fromName", "str"),
     ("replyTo", "list"),
-    ("onBehalfOf", "str"),
     ("to", "list"),
     ("cc", "list"),
     ("bcc", "list"),
@@ -69,6 +58,14 @@ fn not_a_mailing(id: &str) -> String {
         "massmail.not_a_mailing",
         "the object is not a mailing you can read",
         json!({ "id": id, "hint": "give the id of a massmail:Mailing" }),
+    )
+}
+
+fn denied(id: &str) -> String {
+    error(
+        "rights.denied",
+        "you may not change this mailing",
+        json!({ "id": id, "hint": "ask its author" }),
     )
 }
 
@@ -136,6 +133,25 @@ fn status_of(attrs: &Map<String, Value>) -> String {
     attr_str(attrs, "status").unwrap_or_else(|| "draft".into())
 }
 
+/// The version of an object as read, for `expectVersions`.
+fn version_of(view: &Value) -> Value {
+    view.get("_version").cloned().unwrap_or(Value::Null)
+}
+
+/// An order of the carrier that applies only if the mailing is still at the version read.
+fn order_expecting(
+    host: &dyn Host,
+    id: &str,
+    version: &Value,
+    ops: Vec<Value>,
+) -> Result<Value, String> {
+    if version.is_null() {
+        host.order_as_system(&Value::Array(ops))
+    } else {
+        host.order_as_system(&json!({ "ops": ops, "expectVersions": { id: version } }))
+    }
+}
+
 /// The template of a mailing.
 pub(crate) fn template(m: &Loaded) -> Result<Template, String> {
     let a = &m.attrs;
@@ -157,164 +173,42 @@ pub(crate) fn template(m: &Loaded) -> Result<Template, String> {
         &attr_str(a, "body").unwrap_or_default(),
         &attr_str(a, "subject").unwrap_or_default(),
     );
-    t.text_override = attr_str(a, "text");
-    t.placeholders = a
+    t.body.text = attr_str(a, "text");
+    t.body.placeholders = a
         .get("placeholders")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    t.preheader = attr_str(a, "preheader");
-    t.images = match attr_str(a, "images").as_deref() {
+    t.body.preheader = attr_str(a, "preheader");
+    t.body.images = match attr_str(a, "images").as_deref() {
         Some("link") => Images::Link,
         _ => Images::Embed,
     };
-    t.text_only = attr_str(a, "parts").as_deref() == Some("text");
+    t.body.text_only = attr_str(a, "parts").as_deref() == Some("text");
     if let Some(w) = a.get("textWidth").and_then(Value::as_u64) {
-        t.text_width = (w as usize).clamp(20, 998);
+        t.body.text_width = (w as usize).clamp(20, 998);
     }
     if let Some((_, l)) = &m.letterhead {
         let html = attr_str(l, "html").unwrap_or_default();
-        t.letterhead =
-            Some(Letterhead::new(&html, attr_str(l, "txt").as_deref()).map_err(|e| bad_t(e.0))?);
+        t.body.letterhead = Some(
+            Letterhead::new(&html, attr_str(l, "txt").as_deref()).map_err(|e| bad_t(e.message))?,
+        );
     }
     Ok(t)
 }
 
-/// What a mailing renders with besides its template: assets, attachments for all, files a row may name.
-pub(crate) struct Inputs {
-    pub assets: Assets,
-    pub attachments: Vec<FileAttachment>,
-    pub files: BTreeMap<String, FileAttachment>,
-    /// `name role sha256` of every input, for the fingerprint.
-    pub keys: Vec<String>,
+fn fields(t: &Template) -> Result<Vec<String>, String> {
+    t.fields().map_err(|e| {
+        error(
+            "massmail.bad_template",
+            &e.message,
+            json!({ "hint": "fix the template (MiniJinja: {{ Column }})" }),
+        )
+    })
 }
 
-/// The assets of a mailing or letterhead: `ownerId` names it and the asset is linked to it
-/// (`mailing` or `letterhead`); an asset that only names it is left out.
-fn assets_of(
-    host: &dyn Host,
-    owner: &str,
-    end: &str,
-    system: bool,
-    out: &mut Inputs,
-) -> Result<(), String> {
-    let filter =
-        json!({ "where": format!("ownerId = '{owner}'"), "limit": 500, "references": true });
-    let found = if system {
-        host.query_as_system(ASSET, &filter)
-    } else {
-        host.query(ASSET, &filter)
-    }?;
-    let (list, next) = items(&found);
-    if next.is_some() {
-        return Err(error(
-            "massmail.too_many_parts",
-            "more than 500 assets",
-            json!({ "id": owner, "hint": "use fewer assets" }),
-        ));
-    }
-    for v in list {
-        if !refs(&v, end).iter().any(|r| r == owner) {
-            continue;
-        }
-        let id = v
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let a = part(&v, ASSET).cloned().unwrap_or_default();
-        let name = attr_str(&a, "name").ok_or_else(|| {
-            error(
-                "massmail.bad_template",
-                "an asset has no name",
-                json!({ "id": id, "hint": "give every asset the name the template uses for it" }),
-            )
-        })?;
-        let role = attr_str(&a, "role").unwrap_or_else(|| "asset".into());
-        let bytes = if system {
-            host.content_as_system(&id)
-        } else {
-            host.content(&id)
-        }?;
-        let media = v
-            .get("content")
-            .and_then(|c| c.get("mediaType"))
-            .and_then(Value::as_str)
-            .map(String::from);
-        out.keys
-            .push(format!("{name} {role} {}", sha256_hex(&bytes)));
-        let file = |bytes: Vec<u8>| {
-            let filename = name.rsplit('/').next().unwrap_or("attachment").to_string();
-            let mime = media
-                .clone()
-                .filter(|m| m != "application/octet-stream")
-                .unwrap_or_else(|| content_type_for(&filename).into());
-            FileAttachment {
-                filename,
-                bytes,
-                mime,
-            }
-        };
-        match role.as_str() {
-            "attachment" => out.attachments.push(file(bytes)),
-            "file" => {
-                out.files.insert(name.clone(), file(bytes));
-            }
-            _ => out.assets.insert(name, bytes, media.clone()),
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn inputs(host: &dyn Host, m: &Loaded, system: bool) -> Result<Inputs, String> {
-    let mut out = Inputs {
-        assets: Assets::default(),
-        attachments: Vec::new(),
-        files: BTreeMap::new(),
-        keys: Vec::new(),
-    };
-    if let Some((l, _)) = &m.letterhead {
-        assets_of(host, l, "letterhead", system, &mut out)?;
-    }
-    // the mailing's own assets come second and win over the letterhead's of the same name
-    assets_of(host, &m.id, "mailing", system, &mut out)?;
-    out.keys.sort();
-    Ok(out)
-}
-
-/// A fingerprint of everything that goes into the mails: template attributes, letterhead,
-/// mailbox, assets and the list. `approve` refuses when it changed since the mails were built.
-pub(crate) fn fingerprint(m: &Loaded, inp: &Inputs) -> String {
-    let mut s = String::new();
-    for (k, _) in TEMPLATE_ATTRS {
-        if *k == "name" || *k == "fourEyes" {
-            continue;
-        }
-        s.push_str(&format!(
-            "{k}={}\n",
-            m.attrs.get(*k).cloned().unwrap_or(Value::Null)
-        ));
-    }
-    s.push_str(&format!("mailbox={}\n", m.mailbox));
-    if let Some((l, a)) = &m.letterhead {
-        s.push_str(&format!(
-            "letterhead={l} {} {}\n",
-            a.get("html").cloned().unwrap_or(Value::Null),
-            a.get("txt").cloned().unwrap_or(Value::Null)
-        ));
-    }
-    s.push_str(&format!(
-        "list={}\n",
-        m.attrs.get("listSha256").cloned().unwrap_or(Value::Null)
-    ));
-    for k in &inp.keys {
-        s.push_str(k);
-        s.push('\n');
-    }
-    sha256_hex(s.as_bytes())
-}
-
-/// The sender of a mailbox: `smtpAccount`, else `account`, as an address.
-pub(crate) fn sender(host: &dyn Host, m: &Loaded, system: bool) -> Result<Mailbox, String> {
+/// The sender address of the mailbox as the module `mail` determines it: the first value that
+/// is set of `sendFrom`, `smtpAccount` and `account`, if it is an address.
+pub(crate) fn sender(host: &dyn Host, m: &Loaded, system: bool) -> Result<String, String> {
     let v = if system { host.get_as_system(&m.mailbox) } else { host.get(&m.mailbox) }.map_err(|_| {
         error("massmail.no_sender", "the mailbox cannot be read", json!({ "id": m.mailbox, "hint": "the caller needs read on the mailbox (profile mail:mailboxUser)" }))
     })?;
@@ -325,167 +219,50 @@ pub(crate) fn sender(host: &dyn Host, m: &Loaded, system: bool) -> Result<Mailbo
             json!({ "id": m.mailbox, "hint": "link a mail:Mailbox" }),
         )
     })?;
-    let address = attr_str(a, "smtpAccount")
+    let address = attr_str(a, "sendFrom")
+        .or_else(|| attr_str(a, "smtpAccount"))
         .or_else(|| attr_str(a, "account"))
         .unwrap_or_default();
-    let name = attr_str(&m.attrs, "fromName");
-    let mb = format!("<{address}>").parse::<Mailbox>().map_err(|_| {
-        error("massmail.no_sender", "the mailbox has no sender address", json!({ "id": m.mailbox, "hint": "set smtpAccount (or account) of the mailbox to an address" }))
-    })?;
-    Ok(Mailbox::new(name, mb.email))
-}
-
-fn list_attr(attrs: &Map<String, Value>, key: &str) -> Vec<String> {
-    attr_list(attrs, key)
-}
-
-/// The SES tags of a delivery: they let the event drone find it again (SES replaces Message-ID).
-pub fn ses_tags(mailing: &str, delivery: &str) -> String {
-    format!("massmail-mailing={mailing}, massmail-delivery={delivery}")
-}
-
-/// Build the message of one row. Returns the rendered parts, the `.eml`, the Message-ID and the
-/// envelope recipients.
-pub(crate) fn build(
-    m: &Loaded,
-    t: &Template,
-    inp: &Inputs,
-    from: &Mailbox,
-    row: &Row,
-    delivery: Option<&str>,
-    message_id: Option<String>,
-) -> Result<(Rendered, crate::mime::Built), String> {
-    let a = &m.attrs;
-    let fail = |id: &str, e: String, hint: &str| error(id, &e, json!({ "hint": hint }));
-    let row = recipients::sanitize(row);
-    let mut rendered = render(t, &row, &inp.assets).map_err(|e| {
-        fail(
-            "massmail.render_failed",
-            e.0,
-            "fix the template, the row or the assets it names",
-        )
-    })?;
-    let addr = |cols: &str, fixed: &str, what: &str| {
-        recipients::addresses(&row, &list_attr(a, cols), &list_attr(a, fixed), what)
-    };
-    let mut env = Envelope {
-        from: Some(from.clone()),
-        on_behalf_of: match attr_str(a, "onBehalfOf") {
-            Some(s) => Some(s.parse().map_err(|_| {
-                fail(
-                    "massmail.bad_address",
-                    format!("invalid onBehalfOf `{s}`"),
-                    "give one address",
-                )
-            })?),
-            None => None,
-        },
-        reply_to: recipients::addresses(&Row::new(), &[], &list_attr(a, "replyTo"), "replyTo")
-            .map_err(|e| fail("massmail.bad_address", e, "fix replyTo"))?,
-        to: addr("toColumns", "to", "to").map_err(|e| {
-            fail(
-                "massmail.bad_address",
-                e,
-                "fix the address columns of the row",
-            )
-        })?,
-        cc: addr("ccColumns", "cc", "cc").map_err(|e| {
-            fail(
-                "massmail.bad_address",
-                e,
-                "fix the address columns of the row",
-            )
-        })?,
-        bcc: addr("bccColumns", "bcc", "bcc").map_err(|e| {
-            fail(
-                "massmail.bad_address",
-                e,
-                "fix the address columns of the row",
-            )
-        })?,
-    };
-    if env.to.is_empty() {
-        return Err(fail(
-            "massmail.no_recipient",
-            "the row has no To address".into(),
-            "fill the To column, or mark the row in the skip column",
+    if !recipients::address_ok(&address) {
+        return Err(error(
+            "massmail.no_sender",
+            "the mailbox has no sender address",
+            json!({ "id": m.mailbox, "hint": "set sendFrom, smtpAccount or account of the mailbox to an address" }),
         ));
     }
-    let mut original = None;
-    if let Some(r) = attr_str(a, "redirectTo") {
-        let r: Mailbox = r.parse().map_err(|_| {
-            fail(
-                "massmail.bad_address",
-                format!("invalid redirectTo `{r}`"),
-                "give one address",
-            )
-        })?;
-        let orig = env.rcpt().join(", ");
-        rendered.subject = format!("[TEST to {orig}] {}", rendered.subject);
-        original = Some(orig);
-        env.to = vec![r];
-        env.cc.clear();
-        env.bcc.clear();
-    }
-    let mut attachments: Vec<FileAttachment> = inp
-        .attachments
+    Ok(address)
+}
+
+/// The fingerprint of everything the mails are built from: template attributes, mailbox and its
+/// sender address, letterhead, list and assets, as canonical JSON. `approve` refuses when it
+/// changed since the mails were checked, and the next `renderBatch` starts over.
+pub(crate) fn fingerprint(m: &Loaded, inp: &Inputs, sender: &str) -> String {
+    let template: Map<String, Value> = TEMPLATE_ATTRS
         .iter()
-        .map(|f| FileAttachment {
-            filename: f.filename.clone(),
-            bytes: f.bytes.clone(),
-            mime: f.mime.clone(),
+        .filter(|(k, _)| !matches!(*k, "name" | "fourEyes"))
+        .map(|(k, _)| {
+            (
+                (*k).to_string(),
+                m.attrs.get(*k).cloned().unwrap_or(Value::Null),
+            )
         })
         .collect();
-    if let Some(col) = attr_str(a, "attachmentColumn") {
-        let v = row.get(&col).cloned().unwrap_or_default();
-        if !v.is_empty() {
-            let f = inp
-                .files
-                .get(&v)
-                .or_else(|| inp.files.get(&i3cm_text::mail::normalize_name(&v)))
-                .ok_or_else(|| {
-                    fail(
-                        "massmail.render_failed",
-                        format!("the row names the file `{v}`, which is not an asset of role file"),
-                        "add the file as an asset (role file) under that name",
-                    )
-                })?;
-            attachments.push(FileAttachment {
-                filename: f.filename.clone(),
-                bytes: f.bytes.clone(),
-                mime: f.mime.clone(),
-            });
-        }
-    }
-    let ses = attr_str(a, "sesConfigurationSet");
-    let headers = Headers {
-        message_id,
-        date: None,
-        ses_tags: match (&ses, delivery) {
-            (Some(_), Some(d)) => Some(ses_tags(&m.id, d)),
-            _ => None,
-        },
-        ses_configuration_set: ses,
-        original_recipients: original,
-    };
-    let built = build_eml(&env, &rendered, &attachments, &headers)
-        .map_err(|e| fail("massmail.render_failed", e, "check sender and recipients"))?;
-    let max_kb = a
-        .get("maxMailSizeKb")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_MAX_KB)
-        .min(MAX_KB);
-    if built.eml.len() as u64 > max_kb * 1024 {
-        return Err(error(
-            "massmail.too_large",
-            &format!(
-                "the mail is {} KiB, above the limit of {max_kb} KiB",
-                built.eml.len().div_ceil(1024)
-            ),
-            json!({ "bytes": built.eml.len(), "hint": "make attachments or images smaller, or raise maxMailSizeKb (at most 40960)" }),
-        ));
-    }
-    Ok((rendered, built))
+    let letterhead = m
+        .letterhead
+        .as_ref()
+        .map(|(l, a)| json!([l, a.get("html"), a.get("txt")]));
+    sha256_hex(
+        json!([
+            template,
+            m.mailbox,
+            sender,
+            letterhead,
+            m.attrs.get("listSha256"),
+            inp.keys
+        ])
+        .to_string()
+        .as_bytes(),
+    )
 }
 
 fn put_template_attrs(params: &Value, out: &mut Map<String, Value>) -> Result<(), String> {
@@ -501,18 +278,16 @@ fn put_template_attrs(params: &Value, out: &mut Map<String, Value>) -> Result<()
             _ => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
         };
         if !ok {
+            let what = match *kind {
+                "str" => "a string",
+                "bool" => "true or false",
+                "int" => "a whole number",
+                _ => "a list of strings",
+            };
             return Err(bad(
                 k,
                 &format!("{k} has the wrong kind of value"),
-                &format!(
-                    "give {k} as {}",
-                    match *kind {
-                        "str" => "a string",
-                        "bool" => "true or false",
-                        "int" => "a whole number",
-                        _ => "a list of strings",
-                    }
-                ),
+                &format!("give {k} as {what}"),
             ));
         }
         out.insert((*k).to_string(), v.clone());
@@ -539,6 +314,13 @@ pub fn create_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> 
             "give the text of the mail (Markdown by default)",
         ));
     }
+    if params.get("onBehalfOf").is_some_and(|v| !v.is_null()) {
+        return Err(bad(
+            "onBehalfOf",
+            "onBehalfOf is not supported",
+            "leave it out: the module mail writes the Sender header itself",
+        ));
+    }
     let mut a = Map::new();
     put_template_attrs(params, &mut a)?;
     if let Some(kb) = a.get("maxMailSizeKb").and_then(Value::as_u64)
@@ -547,10 +329,10 @@ pub fn create_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> 
         return Err(bad(
             "maxMailSizeKb",
             "maxMailSizeKb is out of range",
-            "from 1 to 40960 (40 MB, the Amazon SES limit)",
+            "from 1 to 2048 (2 MiB, the limit of one mail handed to the module mail)",
         ));
     }
-    if list_attr(&a, "toColumns").is_empty() && list_attr(&a, "to").is_empty() {
+    if attr_list(&a, "toColumns").is_empty() && attr_list(&a, "to").is_empty() {
         return Err(bad(
             "toColumns",
             "no To address",
@@ -605,14 +387,7 @@ pub fn create_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> 
             }
         },
     };
-    let t = template(&probe)?;
-    let fields = t.fields().map_err(|e| {
-        error(
-            "massmail.bad_template",
-            &e.0,
-            json!({ "hint": "fix the template (MiniJinja: {{ Column }})" }),
-        )
-    })?;
+    let fields = fields(&template(&probe)?)?;
     sender(host, &probe, false)?;
     let mut ops = vec![
         json!({ "op": "create", "ref": "m", "room": room, "types": { MAILING: a } }),
@@ -626,9 +401,10 @@ pub fn create_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> 
 }
 
 /// `loadRecipients {id, upload, filename?, mediaType?, format?, delimiter?, sheet?}`: reads the
-/// list, checks its columns against the template, stores it as the mailing's content and one
-/// delivery per row (state `pending`). Only for a mailing in `draft` without deliveries; the
-/// caller needs write on the mailing; the deliveries are written by the carrier.
+/// list, checks its columns against the template and the addresses of every row, stores it as the
+/// mailing's content and one row (`massmail:Delivery`, state `pending`, numbered by `seq` in the
+/// order of the list) per recipient. Only for a mailing in `draft` without a list; the caller
+/// needs write on the mailing; the rows are written by the carrier.
 pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
@@ -640,11 +416,7 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
         ));
     }
     if !host.may(&id, "write@massmail:Mailing")? {
-        return Err(error(
-            "rights.denied",
-            "you may not change this mailing",
-            json!({ "id": id, "hint": "ask its author" }),
-        ));
+        return Err(denied(&id));
     }
     if m.attrs.get("rows").and_then(Value::as_u64).is_some() {
         return Err(error(
@@ -686,14 +458,7 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
             json!({ "hint": "fix the list: the header in the first line, one recipient per line" }),
         )
     })?;
-    let t = template(&m)?;
-    let fields = t.fields().map_err(|e| {
-        error(
-            "massmail.bad_template",
-            &e.0,
-            json!({ "hint": "fix the template" }),
-        )
-    })?;
+    let fields = fields(&template(&m)?)?;
     let a = &m.attrs;
     let mut missing: Vec<String> = fields
         .iter()
@@ -702,7 +467,7 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
         .collect();
     for k in ["toColumns", "ccColumns", "bccColumns"] {
         missing.extend(
-            list_attr(a, k)
+            attr_list(a, k)
                 .into_iter()
                 .filter(|c| !table.columns.contains(c)),
         );
@@ -735,35 +500,23 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
             continue;
         }
         let row = recipients::sanitize(row);
-        let check = (|| -> Result<Vec<String>, String> {
-            let env = Envelope {
-                to: recipients::addresses(
-                    &row,
-                    &list_attr(a, "toColumns"),
-                    &list_attr(a, "to"),
-                    "to",
-                )?,
-                cc: recipients::addresses(
-                    &row,
-                    &list_attr(a, "ccColumns"),
-                    &list_attr(a, "cc"),
-                    "cc",
-                )?,
-                bcc: recipients::addresses(
-                    &row,
-                    &list_attr(a, "bccColumns"),
-                    &list_attr(a, "bcc"),
-                    "bcc",
-                )?,
-                ..Default::default()
-            };
-            if env.to.is_empty() {
+        let check = (|| -> Result<(), String> {
+            let to =
+                recipients::addresses(&row, &attr_list(a, "toColumns"), &attr_list(a, "to"), "to")?;
+            recipients::addresses(&row, &attr_list(a, "ccColumns"), &attr_list(a, "cc"), "cc")?;
+            recipients::addresses(
+                &row,
+                &attr_list(a, "bccColumns"),
+                &attr_list(a, "bcc"),
+                "bcc",
+            )?;
+            if to.is_empty() {
                 return Err("no To address".into());
             }
-            Ok(env.rcpt())
+            Ok(())
         })();
         match check {
-            Ok(rcpt) => rows.push((*line, row, rcpt)),
+            Ok(()) => rows.push((*line, row)),
             Err(e) => bad_rows.push(format!("line {line}: {e}")),
         }
     }
@@ -790,38 +543,35 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
             json!({ "limit": MAX_ROWS, "hint": "split the list into several mailings" }),
         ));
     }
-    let room = m
-        .view
-        .get("room")
-        .and_then(Value::as_str)
-        .map(String::from)
-        .ok_or_else(|| {
-            error(
-                "massmail.bad_params",
-                "the room of the mailing is unknown",
-                json!({ "id": id, "hint": "read the mailing through the kernel" }),
-            )
-        })?;
+    let room = room_of(&m.view).ok_or_else(|| {
+        error(
+            "massmail.bad_params",
+            "the room of the mailing is unknown",
+            json!({ "id": id, "hint": "read the mailing through the kernel" }),
+        )
+    })?;
     let count = rows.len() as u64;
     let list_sha = sha256_hex(&bytes);
-    // the list as the mailing's content, by the caller; deliveries by the carrier
-    host.order(&json!([
-        { "op": "content", "id": id, "mediaType": media.clone().unwrap_or_else(|| match format.as_str() {
-            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into(),
-            "ods" => "application/vnd.oasis.opendocument.spreadsheet".into(),
-            "json" => "application/json".into(),
-            _ => "text/csv".into(),
-        }), "filename": filename, "upload": handle },
-    ]))?;
+    let media_type = media.unwrap_or_else(|| {
+        match format.as_str() {
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+            "json" => "application/json",
+            _ => "text/csv",
+        }
+        .into()
+    });
+    // the list as the mailing's content, by the caller; rows by the carrier
+    host.order(&json!([{ "op": "content", "id": id, "mediaType": media_type, "filename": filename, "upload": handle }]))?;
     let mut ops = Vec::with_capacity(rows.len() * 2 + 1);
-    for (i, (line, row, rcpt)) in rows.into_iter().enumerate() {
+    for (i, (line, row)) in rows.into_iter().enumerate() {
         let r = format!("d{i}");
         let values: Map<String, Value> = row
             .into_iter()
             .map(|(k, v)| (k, Value::String(v)))
             .collect();
         ops.push(json!({ "op": "create", "ref": r, "room": room, "types": { DELIVERY: {
-            "mailingId": id, "line": line, "values": Value::Object(values).to_string(), "rcpt": rcpt, "status": "pending" } } }));
+            "mailingId": id, "line": line, "seq": i + 1, "values": Value::Object(values).to_string(), "status": "pending" } } }));
         ops.push(json!({ "op": "link", "reference": LINK_DELIVERY, "from": r, "to": id }));
     }
     ops.push(json!({ "op": "update", "id": id, "types": { MAILING: {
@@ -843,141 +593,214 @@ fn delivery_values(attrs: &Map<String, Value>) -> Row {
         .unwrap_or_default()
 }
 
-/// `preview {id, line?, row?}`: the mail of one row as it would be built, without storing
-/// anything: `{subject, html, text, eml (base64), rcpt, warnings, bytes}`. `line` picks a
-/// delivery by its line in the list (default: the first), `row` gives values of its own.
+/// `preview {id, line?, row?}`: the mail of one row as it would be handed to `mail`, without
+/// storing anything: `{subject, html, text, images, to, cc, bcc, attachments, size, warnings}`.
+/// `line` picks a row by its line in the list (default: the first row), `row` gives values of
+/// its own.
 pub fn preview(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
-    let row: Row = match params.get("row").and_then(Value::as_object) {
-        Some(r) => r
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    v.as_str()
-                        .map(String::from)
-                        .unwrap_or_else(|| v.to_string()),
-                )
-            })
-            .collect(),
+    let (row, key): (Row, String) = match params.get("row").and_then(Value::as_object) {
+        Some(r) => (
+            r.iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| v.to_string()),
+                    )
+                })
+                .collect(),
+            "preview".into(),
+        ),
         None => {
             let line = params.get("line").and_then(Value::as_u64);
             let w = match line {
                 Some(l) => format!("mailingId = '{id}' and line = {l}"),
-                None => format!("mailingId = '{id}'"),
+                None => format!("mailingId = '{id}' and seq = 1"),
             };
-            let found = host.query(
-                DELIVERY,
-                &json!({ "where": w, "limit": if line.is_some() { 1 } else { 500 } }),
-            )?;
+            let found = host.query(DELIVERY, &json!({ "where": w, "limit": 1 }))?;
             let (list, _) = items(&found);
-            let first = list
-                .iter()
-                .filter_map(|v| part(v, DELIVERY))
-                .min_by_key(|a| a.get("line").and_then(Value::as_u64).unwrap_or(u64::MAX))
-                .ok_or_else(|| error("massmail.no_line", "no such row", json!({ "id": id, "line": line, "hint": "load the recipients first, or give row" })))?;
-            delivery_values(first)
+            let first = list.first().ok_or_else(|| error("massmail.no_line", "no such row", json!({ "id": id, "line": line, "hint": "load the recipients first, or give row" })))?;
+            let a = part(first, DELIVERY).cloned().unwrap_or_default();
+            (
+                delivery_values(&a),
+                first
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("preview")
+                    .to_string(),
+            )
         }
     };
     let t = template(&m)?;
-    let inp = inputs(host, &m, false)?;
-    let from = sender(host, &m, false)?;
-    let (r, built) = build(&m, &t, &inp, &from, &row, Some("preview"), None)?;
+    let inp = entry::inputs(host, &m, false)?;
+    sender(host, &m, false)?;
+    let e = entry::build(host, &m, &t, &inp, &row, &key)?;
     Ok(json!({
-        "subject": r.subject, "html": r.html, "text": r.text, "eml": B64.encode(&built.eml),
-        "rcpt": built.rcpt, "bytes": built.eml.len(), "warnings": r.warnings,
+        "subject": e.subject, "html": e.html, "text": e.text,
+        "images": e.images.iter().map(|i| json!({ "cid": i.cid, "filename": i.filename, "mediaType": i.media_type, "bytes": i.bytes.len() })).collect::<Vec<_>>(),
+        "to": e.to, "cc": e.cc, "bcc": e.bcc,
+        "attachments": e.attachments.iter().map(|f| f.filename.clone()).collect::<Vec<_>>(),
+        "size": e.size, "warnings": e.warnings,
     }))
 }
 
+/// `limit`: a whole number from 1 to `max`, `default` when not given; anything else is
+/// `massmail.bad_params`.
 fn limit_param(params: &Value, default: usize, max: usize) -> Result<usize, String> {
     match params.get("limit") {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v
             .as_u64()
-            .filter(|n| *n >= 1)
-            .map(|n| (n as usize).min(max))
+            .filter(|n| (1..=max as u64).contains(n))
+            .map(|n| n as usize)
             .ok_or_else(|| {
                 bad(
                     "limit",
-                    "limit must be a whole number above 0",
-                    &format!("at most {max}"),
+                    &format!("limit must be a whole number from 1 to {max}"),
+                    &format!("give at most {max}"),
                 )
             }),
     }
 }
 
-/// `renderBatch {id, limit?}`: builds the messages of up to `limit` (50, at most 150) pending
-/// deliveries and stores each as the delivery's content (`rendered`, with Message-ID and
-/// subject) or records why it failed (`renderFailed`). Call it until `left` is 0. The caller
-/// needs write on the mailing and read on its mailbox; deliveries are written by the carrier.
+/// The attributes a check writes at a row, all of them, so that a row checked again carries
+/// nothing of the check before.
+fn checked(status: &str) -> Map<String, Value> {
+    [
+        "renderError",
+        "warnings",
+        "subject",
+        "bytes",
+        "file",
+        "partsHash",
+    ]
+    .into_iter()
+    .map(|k| (k.to_string(), Value::Null))
+    .chain([("status".to_string(), json!(status))])
+    .collect()
+}
+
+/// Every row of a mailing matching a filter expression, read as the carrier over all pages.
+fn rows_where(host: &dyn Host, w: &str) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let mut f = json!({ "where": w, "limit": 500 });
+        if let Some(a) = &after {
+            f["after"] = json!(a);
+        }
+        let found = host.query_as_system(DELIVERY, &f)?;
+        let (list, next) = items(&found);
+        let empty = list.is_empty();
+        out.extend(list);
+        match next {
+            Some(nx) if !empty => after = Some(nx),
+            _ => return Ok(out),
+        }
+    }
+}
+
+fn seq_of(v: &Value) -> u64 {
+    part(v, DELIVERY)
+        .and_then(|a| a.get("seq"))
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::MAX)
+}
+
+/// `renderBatch {id, limit?}`: checks up to `limit` (25, also the most) pending rows in the order
+/// of `seq`: builds the entry of each as it would go to `mail` and records the result at the row
+/// (`rendered` with subject, size, warnings, file and `partsHash`, or `renderFailed` with
+/// `renderError`). Stores no message. Call it until `left` is 0. After a change of the mailing
+/// (its fingerprint) a call only sets up to 50 checked rows back to `pending` and answers
+/// `restarted: true`. After 2 seconds a call checks no further row, but it always checks one.
+/// The caller needs write on the mailing and read on its mailbox; rows are written by the carrier.
 pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let start = host.now();
     let id = id_param(params, "give the id of the mailing")?;
-    let limit = limit_param(params, RENDER_BATCH, MAX_RENDER_BATCH)?;
+    let limit = limit_param(params, RENDER_BATCH, RENDER_BATCH)?;
     let m = load(host, &id, false)?;
     let st = status_of(&m.attrs);
     if st != "draft" && st != "rendering" {
         return Err(error(
             "massmail.not_draft",
-            "only a mailing not yet approved is built",
+            "only a mailing not yet approved is checked",
             json!({ "id": id, "status": st, "hint": "create a new mailing" }),
         ));
     }
     if !host.may(&id, "write@massmail:Mailing")? {
-        return Err(error(
-            "rights.denied",
-            "you may not change this mailing",
-            json!({ "id": id, "hint": "ask its author" }),
-        ));
+        return Err(denied(&id));
     }
-    if m.attrs.get("rows").and_then(Value::as_u64).is_none() {
+    let Some(rows) = m.attrs.get("rows").and_then(Value::as_u64) else {
         return Err(error(
             "massmail.no_rows",
             "the mailing has no recipients yet",
             json!({ "id": id, "hint": "call loadRecipients first" }),
         ));
+    };
+    if m.attrs
+        .get("loaded")
+        .and_then(Value::as_u64)
+        .unwrap_or(rows)
+        < rows
+    {
+        return Err(error(
+            "massmail.loading",
+            "the list is not loaded completely",
+            json!({ "id": id, "hint": "call loadRecipients until left is 0" }),
+        ));
     }
     let t = template(&m)?;
-    let inp = inputs(host, &m, false)?;
-    let from = sender(host, &m, false)?;
-    let fp = fingerprint(&m, &inp);
-    // a change since the last batch: what was built so far no longer matches, start again
-    let restart = attr_str(&m.attrs, "renderedHash").is_some_and(|h| h != fp);
-    if restart {
-        reset_rendered(host, &id)?;
+    let inp = entry::inputs(host, &m, false)?;
+    let fp = fingerprint(&m, &inp, &sender(host, &m, false)?);
+    let version = version_of(&m.view);
+    // a change since the last batch: set the checked rows back first, a call of its own
+    if attr_str(&m.attrs, "renderedHash").is_some_and(|h| h != fp) {
+        let done = rows_where(
+            host,
+            &format!("mailingId = '{id}' and (status = 'rendered' or status = 'renderFailed')"),
+        )?;
+        if !done.is_empty() {
+            let reset: Vec<&Value> = done.iter().take(RESET_BATCH).collect();
+            let mut ops: Vec<Value> = reset
+                .iter()
+                .filter_map(|v| v.get("id").and_then(Value::as_str))
+                .map(|d| json!({ "op": "update", "id": d, "types": { DELIVERY: checked("pending") } }))
+                .collect();
+            ops.push(json!({ "op": "update", "id": id, "types": { MAILING: { "status": "rendering" } } }));
+            order_expecting(host, &id, &version, ops)?;
+            return Ok(
+                json!({ "mailing": id, "restarted": true, "reset": reset.len(), "left": done.len() - reset.len() }),
+            );
+        }
     }
-    let found = host.query_as_system(
-        DELIVERY,
-        &json!({ "where": format!("mailingId = '{id}' and status = 'pending'"), "limit": limit }),
-    )?;
-    let (list, _) = items(&found);
-    let domain = from.email.domain().to_string();
+    let mut pending = rows_where(host, &format!("mailingId = '{id}' and status = 'pending'"))?;
+    pending.sort_by_key(seq_of);
     let mut ops = Vec::new();
-    let (mut ok, mut failed) = (0u64, 0u64);
-    for v in &list {
+    let (mut ok, mut failed) = (0usize, 0usize);
+    for v in pending.iter().take(limit) {
+        // the time budget; at least one row per call, so that every call makes progress
+        if ok + failed > 0 && (host.now() - start).num_milliseconds() >= RENDER_BUDGET_MS {
+            break;
+        }
         let did = v
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let a = part(v, DELIVERY).cloned().unwrap_or_default();
-        let row = delivery_values(&a);
-        // stable per delivery and mailing state, so a repeated batch writes the same id
-        let mid = format!(
-            "massmail.{}@{domain}",
-            &sha256_hex(format!("{did} {fp}").as_bytes())[..32]
-        );
-        match build(&m, &t, &inp, &from, &row, Some(&did), Some(mid)) {
-            Ok((r, built)) => {
-                let handle = host.put_upload_as_system(&built.eml)?;
-                ops.push(json!({ "op": "content", "id": did, "mediaType": "message/rfc822", "filename": format!("{did}.eml"), "upload": handle }));
-                let mut u = json!({ "status": "rendered", "messageId": built.message_id, "subject": r.subject, "bytes": built.eml.len(), "rcpt": built.rcpt, "renderError": Value::Null });
-                u["warnings"] = if r.warnings.is_empty() {
-                    Value::Null
-                } else {
-                    json!(line(&r.warnings.join("; "), 2000))
-                };
-                ops.push(json!({ "op": "update", "id": did, "types": { DELIVERY: u } }));
+        let row = delivery_values(&part(v, DELIVERY).cloned().unwrap_or_default());
+        let mut u = checked("rendered");
+        match entry::build(host, &m, &t, &inp, &row, &did) {
+            Ok(e) => {
+                u.insert("subject".into(), json!(e.subject));
+                u.insert("bytes".into(), json!(e.size));
+                u.insert("partsHash".into(), json!(e.parts_hash));
+                u.insert("file".into(), json!(e.file));
+                if !e.warnings.is_empty() {
+                    u.insert("warnings".into(), json!(line(&e.warnings.join("; "), 2000)));
+                }
                 ok += 1;
             }
             Err(e) => {
@@ -987,62 +810,24 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     .and_then(Value::as_str)
                     .unwrap_or(&e)
                     .to_string();
-                ops.push(json!({ "op": "update", "id": did, "types": { DELIVERY: { "status": "renderFailed", "renderError": line(&msg, 2000) } } }));
+                u.insert("status".into(), json!("renderFailed"));
+                u.insert("renderError".into(), json!(line(&msg, 2000)));
                 failed += 1;
             }
         }
+        ops.push(json!({ "op": "update", "id": did, "types": { DELIVERY: u } }));
     }
-    let left_q = host.query_as_system(DELIVERY, &json!({ "where": format!("mailingId = '{id}' and status = 'pending'"), "limit": limit + 1 }))?;
-    let left = (items(&left_q).0.len() as u64).saturating_sub(list.len() as u64);
+    let left = pending.len() - (ok + failed);
     ops.push(json!({ "op": "update", "id": id, "types": { MAILING: { "status": if left == 0 { "draft" } else { "rendering" }, "renderedHash": fp } } }));
-    host.order_as_system(&Value::Array(ops))?;
-    let mut out = json!({ "mailing": id, "rendered": ok, "failed": failed, "left": left });
-    if restart {
-        out["restarted"] = json!(true);
-    }
-    Ok(out)
-}
-
-/// Back to `pending` for every built or failed delivery (the template changed).
-fn reset_rendered(host: &dyn Host, id: &str) -> Result<(), String> {
-    loop {
-        let found = host.query_as_system(DELIVERY, &json!({ "where": format!("mailingId = '{id}' and (status = 'rendered' or status = 'renderFailed')"), "limit": QUEUE_BATCH }))?;
-        let (list, _) = items(&found);
-        if list.is_empty() {
-            return Ok(());
-        }
-        let ops: Vec<Value> = list
-            .iter()
-            .filter_map(|v| v.get("id").and_then(Value::as_str))
-            .map(|d| json!({ "op": "update", "id": d, "types": { DELIVERY: { "status": "pending", "renderError": Value::Null, "messageId": Value::Null } } }))
-            .collect();
-        host.order_as_system(&Value::Array(ops))?;
-        if list.len() < QUEUE_BATCH {
-            return Ok(());
-        }
-    }
+    order_expecting(host, &id, &version, ops)?;
+    Ok(json!({ "mailing": id, "rendered": ok, "failed": failed, "left": left }))
 }
 
 fn count(host: &dyn Host, id: &str, state: &str) -> Result<u64, String> {
-    let mut n = 0u64;
-    let mut after: Option<String> = None;
-    loop {
-        let mut f =
-            json!({ "where": format!("mailingId = '{id}' and status = '{state}'"), "limit": 500 });
-        if let Some(a) = &after {
-            f["after"] = json!(a);
-        }
-        let found = host.query_as_system(DELIVERY, &f)?;
-        let (list, next) = items(&found);
-        n += list.len() as u64;
-        match next {
-            Some(nx) if !list.is_empty() => after = Some(nx),
-            _ => return Ok(n),
-        }
-    }
+    Ok(rows_where(host, &format!("mailingId = '{id}' and status = '{state}'"))?.len() as u64)
 }
 
-/// `progress {id}`: the deliveries of a mailing by state, and its own state.
+/// `progress {id}`: the rows of a mailing by state, and its own state.
 pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
@@ -1091,23 +876,21 @@ fn approver(host: &dyn Host, id: &str) -> Result<String, String> {
     Ok(me)
 }
 
-/// `approve {id, count}`: the confirmation before sending. Only when every delivery was built and
-/// none failed, nothing changed since (template, letterhead, assets, list, mailbox), `count` is
-/// the number of mails, and the caller is a person who may approve (profile `approver`; with
-/// `fourEyes` not the author). Queues up to 500 deliveries per call; call again until `left` is 0.
+/// `approve {id, count}`: the confirmation of a person. Only when every row was checked and none
+/// failed, nothing changed since (template, letterhead, assets, list, mailbox and its sender
+/// address), `count` is the number of mails, and the caller is a person who may approve (profile
+/// `approver`; with `fourEyes` not the author). Creates the approval in the caller's identity and
+/// sets the mailing to `approved`; it queues nothing.
 pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
     let me = approver(host, &id)?;
     let st = status_of(&m.attrs);
-    if st == "approved" {
-        return queue_more(host, &id);
-    }
     if st != "draft" {
         return Err(error(
             "massmail.not_approvable",
             "the mailing cannot be approved now",
-            json!({ "id": id, "status": st, "hint": "build all mails first (renderBatch until left is 0)" }),
+            json!({ "id": id, "status": st, "hint": "only a draft whose mails are all checked is approved, once" }),
         ));
     }
     let given = params.get("count").and_then(Value::as_u64).ok_or_else(|| {
@@ -1122,8 +905,8 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if pending > 0 || failed > 0 {
         return Err(error(
             "massmail.render_failed_rows",
-            "not every mail was built",
-            json!({ "pending": pending, "renderFailed": failed, "hint": "fix the failed rows (renderError) and build again; nothing is sent while one row fails" }),
+            "not every mail was checked",
+            json!({ "pending": pending, "renderFailed": failed, "hint": "fix the failed rows (renderError) and check again; nothing is sent while one row fails" }),
         ));
     }
     let rendered = count(host, &id, "rendered")?;
@@ -1131,7 +914,7 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Err(error(
             "massmail.no_rows",
             "there is nothing to send",
-            json!({ "id": id, "hint": "load recipients and build the mails" }),
+            json!({ "id": id, "hint": "load recipients and check the mails" }),
         ));
     }
     if given != rendered {
@@ -1141,12 +924,14 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "given": given, "rendered": rendered, "hint": "check the mailing again and give the current number" }),
         ));
     }
-    let inp = inputs(host, &m, false)?;
-    if attr_str(&m.attrs, "renderedHash").as_deref() != Some(fingerprint(&m, &inp).as_str()) {
+    let inp = entry::inputs(host, &m, false)?;
+    if attr_str(&m.attrs, "renderedHash").as_deref()
+        != Some(fingerprint(&m, &inp, &sender(host, &m, false)?).as_str())
+    {
         return Err(error(
             "massmail.changed",
-            "the mailing changed after its mails were built",
-            json!({ "id": id, "hint": "build the mails again (renderBatch) and check them" }),
+            "the mailing changed after its mails were checked",
+            json!({ "id": id, "hint": "check the mails again (renderBatch) and look at them" }),
         ));
     }
     if m.attrs.get("fourEyes").and_then(Value::as_bool) == Some(true)
@@ -1159,71 +944,18 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     // the approval is the caller's own object: the kernel checks the right to approve
-    let room = m
-        .view
-        .get("room")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let room = room_of(&m.view).unwrap_or_default();
     let now = stamp(host.now());
     host.order(&json!([
         { "op": "create", "ref": "a", "room": room, "types": { APPROVAL: { "mailingId": id, "count": rendered, "fingerprint": attr_str(&m.attrs, "renderedHash"), "at": now } } },
         { "op": "link", "reference": LINK_APPROVAL, "from": "a", "to": id },
     ]))?;
     // the state changes only if the mailing is still the one checked above
-    let version = m.view.get("_version").cloned().unwrap_or(Value::Null);
-    let update = json!([{ "op": "update", "id": id, "types": { MAILING: { "status": "approved", "approvedBy": me, "approvedAt": now } } }]);
-    if version.is_null() {
-        host.order_as_system(&update)?;
-    } else {
-        host.order_as_system(&json!({ "ops": update, "expectVersions": { &id: version } }))?;
-    }
-    let mut out = queue_more(host, &id)?;
-    out["approved"] = json!(rendered);
-    Ok(out)
-}
-
-/// Queues the next built deliveries of an approved mailing: only with an approval of the
-/// mailing's current fingerprint (`massmail.not_approved` otherwise).
-fn queue_more(host: &dyn Host, id: &str) -> Result<Value, String> {
-    let m = load(host, id, true)?;
-    let fp = attr_str(&m.attrs, "renderedHash");
-    let found = host.query_as_system(
-        APPROVAL,
-        &json!({ "where": format!("mailingId = '{id}'"), "limit": 100 }),
-    )?;
-    let approved = status_of(&m.attrs) == "approved"
-        && fp.is_some()
-        && items(&found).0.iter().any(|a| {
-            part(a, APPROVAL).is_some_and(|p| attr_str(p, "fingerprint") == fp)
-                && refs(a, "mailing").iter().any(|r| r == id)
-        });
-    if !approved {
-        return Err(error(
-            "massmail.not_approved",
-            "the mailing has no approval of its current state",
-            json!({ "id": id, "hint": "approve it (approve with count)" }),
-        ));
-    }
-    let found = host.query_as_system(DELIVERY, &json!({ "where": format!("mailingId = '{id}' and status = 'rendered'"), "limit": QUEUE_BATCH }))?;
-    let (list, _) = items(&found);
-    let now = stamp(host.now());
-    let ops: Vec<Value> = list
-        .iter()
-        .filter_map(|v| v.get("id").and_then(Value::as_str))
-        .map(|d| json!({ "op": "update", "id": d, "types": { DELIVERY: { "status": "queued", "queuedAt": now } } }))
-        .collect();
-    let n = ops.len() as u64;
-    if !ops.is_empty() {
-        host.order_as_system(&Value::Array(ops))?;
-    }
-    // counted after the write: what is still built and not queued
-    let left = if n as usize == QUEUE_BATCH {
-        count(host, id, "rendered")?
-    } else {
-        0
-    };
-    Ok(json!({ "mailing": id, "queued": n, "left": left }))
+    let update = vec![
+        json!({ "op": "update", "id": id, "types": { MAILING: { "status": "approved", "approvedBy": me, "approvedAt": now } } }),
+    ];
+    order_expecting(host, &id, &version_of(&m.view), update)?;
+    Ok(json!({ "mailing": id, "approved": rendered }))
 }
 
 /// Attributes of a mailing that only the module writes.
@@ -1327,44 +1059,19 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// `cancel {id}`: stops a mailing. Deliveries not yet sent become `cancelled` (up to 500 per call;
-/// call again until `left` is 0); what the drone sends meanwhile is still reported.
+/// `cancel {id}`: stops a mailing. Only the mailing is written (`status = cancelled`); its rows
+/// stay as they are, and the module `mail` is not called.
 pub fn cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
     if !host.may(&id, "write@massmail:Mailing")? {
-        return Err(error(
-            "rights.denied",
-            "you may not change this mailing",
-            json!({ "id": id, "hint": "ask its author" }),
-        ));
+        return Err(denied(&id));
     }
-    let mut ops = Vec::new();
     if status_of(&m.attrs) != "cancelled" {
-        ops.push(
+        let update = vec![
             json!({ "op": "update", "id": id, "types": { MAILING: { "status": "cancelled" } } }),
-        );
+        ];
+        order_expecting(host, &id, &version_of(&m.view), update)?;
     }
-    let found = host.query_as_system(DELIVERY, &json!({ "where": format!("mailingId = '{id}' and (status = 'queued' or status = 'rendered' or status = 'pending' or status = 'renderFailed')"), "limit": QUEUE_BATCH }))?;
-    let (list, _) = items(&found);
-    for d in list
-        .iter()
-        .filter_map(|v| v.get("id").and_then(Value::as_str))
-    {
-        ops.push(
-            json!({ "op": "update", "id": d, "types": { DELIVERY: { "status": "cancelled" } } }),
-        );
-    }
-    let n = list.len();
-    if !ops.is_empty() {
-        host.order_as_system(&Value::Array(ops))?;
-    }
-    // counted after the write: what is still to cancel
-    let mut left = 0;
-    if n == QUEUE_BATCH {
-        for st in ["queued", "rendered", "pending", "renderFailed"] {
-            left += count(host, &id, st)?;
-        }
-    }
-    Ok(json!({ "mailing": id, "cancelled": n, "left": left }))
+    Ok(json!({ "mailing": id, "status": "cancelled" }))
 }

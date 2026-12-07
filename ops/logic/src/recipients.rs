@@ -3,7 +3,6 @@
 use std::io::Cursor;
 
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
-use lettre::message::Mailbox;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -11,7 +10,8 @@ macro_rules! bail {
     ($($t:tt)*) => { return Err(format!($($t)*)) };
 }
 
-pub use i3cm_text::mail::Row;
+/// One row of a list: column → value.
+pub type Row = std::collections::BTreeMap<String, String>;
 
 #[derive(Debug)]
 pub struct Table {
@@ -180,14 +180,42 @@ pub fn read_table(
     }
 }
 
-/// Split a cell holding several addresses separated by `;`.
-pub fn parse_addresses(cell: &str) -> Result<Vec<Mailbox>> {
-    cell.split(';')
+/// Whether `s` is an address the module `mail` takes: exactly one `@` with something on both
+/// sides, printable ASCII only, none of `<>,;:"()[]\\`.
+pub fn address_ok(s: &str) -> bool {
+    match s.split_once('@') {
+        Some((local, domain)) => {
+            !local.is_empty()
+                && !domain.is_empty()
+                && !domain.contains('@')
+                && s.chars()
+                    .all(|c| c.is_ascii_graphic() && !"<>,;:\"()[]\\".contains(c))
+        }
+        None => false,
+    }
+}
+
+/// Split a cell holding several addresses, separated by `,` or `;`; `Name <address>` becomes the
+/// address.
+pub fn parse_addresses(cell: &str) -> Result<Vec<String>> {
+    let one_line: String = cell
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    one_line
+        .split([',', ';'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            s.parse::<Mailbox>()
-                .map_err(|_| format!("invalid address `{s}`"))
+            let a = match (s.rfind('<'), s.ends_with('>')) {
+                (Some(i), true) => s[i + 1..s.len() - 1].trim(),
+                _ => s,
+            };
+            if address_ok(a) {
+                Ok(a.to_string())
+            } else {
+                Err(format!("invalid address `{s}`"))
+            }
         })
         .collect()
 }
@@ -198,7 +226,7 @@ pub fn addresses(
     columns: &[String],
     fixed: &[String],
     what: &str,
-) -> Result<Vec<Mailbox>> {
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for c in columns {
         let v = row
@@ -210,6 +238,17 @@ pub fn addresses(
         out.extend(parse_addresses(f)?);
     }
     Ok(out)
+}
+
+/// Every address once, in the order of first appearance (To, Cc, Bcc).
+pub fn rcpt(lists: &[&[String]]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in lists.iter().flat_map(|l| l.iter()) {
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+            out.push(a.clone());
+        }
+    }
+    out
 }
 
 /// `nein`, `no`, `false` or `0` in the skip column leaves a row out.
@@ -254,9 +293,13 @@ mod tests {
 
     #[test]
     fn several_addresses_in_one_cell() {
-        let a = parse_addresses("a@x.example; B <b@x.example>").unwrap();
-        assert_eq!(a.len(), 2);
+        let a = parse_addresses("a@x.example; B <b@x.example>, c@x.example").unwrap();
+        assert_eq!(a, vec!["a@x.example", "b@x.example", "c@x.example"]);
         assert!(parse_addresses("not an address").is_err());
+        assert!(parse_addresses("a@b@x.example").is_err());
+        assert!(parse_addresses("Ann <a(x)@x.example>").is_err());
+        assert!(parse_addresses("ä@x.example").is_err());
+        assert_eq!(rcpt(&[&a, &["A@x.example".into()]]), a);
     }
 
     #[test]

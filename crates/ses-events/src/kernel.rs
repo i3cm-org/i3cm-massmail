@@ -32,7 +32,7 @@ impl Client {
     /// `server` is the kernel's base URL; `token` the drone's bearer token.
     pub fn new(server: &str, token: String) -> Result<Self, String> {
         let u = url::Url::parse(server).map_err(|_| "--server is not a URL".to_string())?;
-        let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+        let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
         if u.scheme() != "https" && !local {
             return Err("--server must be https (http only for localhost)".into());
         }

@@ -38,24 +38,28 @@ export class Asset {
  * from the row and escaped for the format; `letterhead` frames it. The content is the recipient
  * list as loaded (`loadRecipients`); `columns`, `rows`, `skipped` and `listSha256` describe it.
  *
- * Sender: the address of `mailbox` (`smtpAccount`, else `account`) with `fromName`; the sending
- * drone uses the mailbox's SMTP access (for Amazon SES its SMTP endpoint). Recipients: the
- * address columns `toColumns`, `ccColumns`, `bccColumns` of the row and the fixed lists `to`,
- * `cc`, `bcc` (Bcc only in the envelope). `skipColumn`: a row with `nein`, `no`, `false` or `0`
- * there is left out. `attachmentColumn`: the name of an asset (role `file`) to attach. With
+ * Sender: the address the module `mail` sends from for `mailbox` (the first that is set of
+ * `sendFrom`, `smtpAccount` and `account`) with `fromName`; `mail` writes the sender headers
+ * itself. Recipients: the address columns `toColumns`, `ccColumns`, `bccColumns` of the row and
+ * the fixed lists `to`, `cc`, `bcc`. `skipColumn`: a row with `nein`, `no`, `false` or `0` there
+ * is left out. `attachmentColumn`: the name of an asset (role `file`) to attach. With
  * `redirectTo` every mail goes to that one address instead, its subject marked `[TEST to …]`.
  * `sesConfigurationSet` adds the SES headers: the configuration set, and the tags
- * `massmail-mailing` and `massmail-delivery` by which the event drone finds a delivery again.
+ * `massmail-mailing` and `massmail-delivery`, which name the mailing and the row of a mail.
+ * `maxMailSizeKb` (1 to 2048, default 2048) limits one mail as the module `mail` counts it.
  *
- * `status`: `draft` (template and list may still change; mails are built), `rendering` (a
- * `renderBatch` left rows pending), `approved` (sending; `approvedBy`, `approvedAt`) or
- * `cancelled`. `renderedHash` is the fingerprint of everything the built mails came from; a
- * change of template, letterhead, assets, list or mailbox makes `approve` refuse and the next
- * `renderBatch` start over. With `fourEyes` the author may not approve; once on, it stays on.
- * `dispatcher` is reserved for the account that may hand the approved mails over to the module
- * `mail`; nothing sets it yet. The state attributes (`status`, `createdBy`, `renderedHash`,
- * `approvedBy`, `approvedAt`, `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`) are
- * written by the module only; an approved or cancelled mailing does not change.
+ * `status`: `draft` (template and list may still change; mails are checked), `rendering` (a
+ * `renderBatch` left rows pending), `approved` (`approvedBy`, `approvedAt`) or `cancelled`.
+ * `renderedHash` is the fingerprint of everything the checked mails came from; a change of
+ * template, letterhead, assets, list, mailbox or its sender address makes `approve` refuse and the
+ * next `renderBatch` start over. With `fourEyes` the author may not approve; once on, it stays on.
+ * Reserved for handing an approved mailing over to the module `mail`, and not set yet:
+ * `dispatcher` (the account that hands it over), `sender` (the sender address at the approval),
+ * `loaded` and `listOptions` (loading the list in portions), `handedSeq` and `handedAt` (how far
+ * the rows are handed over), `generator` (the time order that hands them over). The state
+ * attributes (`status`, `createdBy`, `renderedHash`, `approvedBy`, `approvedAt`, `dispatcher`,
+ * `columns`, `rows`, `skipped`, `listSha256`) are written by the module only; an approved or
+ * cancelled mailing does not change.
  */
 @ns("massmail")
 @hasContent()
@@ -72,7 +76,6 @@ export class Mailing {
   textWidth?: Int;
   fromName?: string;
   replyTo?: string[];
-  onBehalfOf?: string;
   to?: string[];
   cc?: string[];
   bcc?: string[];
@@ -95,67 +98,50 @@ export class Mailing {
   approvedBy?: string;
   approvedAt?: DateTime;
   dispatcher?: string;
+  sender?: string;
+  loaded?: Int;
+  listOptions?: string;
+  handedSeq?: Int;
+  handedAt?: DateTime;
+  generator?: string;
   mailbox!: Ref<Mailbox, "massmailMailings">;
   letterhead?: Ref<Letterhead, "mailings">;
 }
 
 /**
- * One mail of a mailing: one row of the list. `values` is the row (JSON object of column to
- * value), `line` its line in the list, `rcpt` the envelope recipients. The content is the built
- * message (`message/rfc822`, `renderBatch`), stable for the sending drone (same `messageId` on
- * every `sendJob`).
+ * One row of a mailing's list and the result of checking its mail. `values` is the row (JSON
+ * object of column to value), `line` its line in the list, `seq` its number in the order rows
+ * are handed over (1 to the number of rows, without gaps). The row holds no message: the mail is
+ * built by the module `mail` when the row is handed over.
  *
- * `status`: `pending` → `rendered` (or `renderFailed` with `renderError`) → `queued` (`approve`)
- * → `sent` or `failed` (the drone's report, `sent`), or `cancelled`. A `retry` report keeps it
- * queued until `retryAfter`. `outcome` is what the provider reported later (`recordEvent`):
- * `delivered`, `bounced` or `complained`, the strongest wins.
+ * `status`: `pending` → `rendered` (checked: `subject`, `bytes` as `mail` counts them,
+ * `warnings`, `file` the normalized name of the file the row attaches, `partsHash` the fingerprint
+ * of everything its mail is made of) or `renderFailed` (`renderError`). `failed` is a row `mail`
+ * refused when it was handed over (`error`).
  */
 @ns("massmail")
-@hasContent("message/rfc822")
 export class Delivery {
   @indexed mailingId!: string;
   line!: Int;
+  @indexed seq!: Int;
   values!: string;
-  rcpt!: string[];
-  @indexed status!: Enum<"pending" | "rendered" | "renderFailed" | "queued" | "sent" | "failed" | "cancelled">;
+  @indexed status!: Enum<"pending" | "rendered" | "renderFailed" | "failed">;
   renderError?: string;
   warnings?: string;
-  @indexed messageId?: string;
   subject?: string;
   bytes?: Int;
-  queuedAt?: DateTime;
-  retryAfter?: DateTime;
-  sendAttempts?: Int;
-  sendError?: string;
-  smtpResponse?: string;
-  sentAt?: DateTime;
-  @indexed outcome?: Enum<"delivered" | "bounced" | "complained">;
-  outcomeAt?: DateTime;
+  @indexed file?: string;
+  partsHash?: string;
+  error?: string;
   @partOf mailing!: Ref<Mailing, "deliveries">;
 }
 
 /**
- * What the mail provider reported about a delivery (Amazon SES over SNS/SQS): `kind` as SES names
- * it, `subType` (bounce type, complaint feedback type), the `recipients` concerned and the
- * `diagnostic`. `eventKey` is the SNS message id; one event is recorded once.
- */
-@ns("massmail")
-export class Event {
-  @indexed deliveryId!: string;
-  kind!: Enum<"delivery" | "bounce" | "complaint" | "reject" | "deliveryDelay" | "send" | "open" | "click" | "renderingFailure">;
-  @indexed eventKey!: string;
-  at!: DateTime;
-  subType?: string;
-  recipients?: string[];
-  diagnostic?: string;
-  providerMessageId?: string;
-  @partOf delivery!: Ref<Delivery, "events">;
-}
-
-/**
  * The confirmation that a mailing may be sent: by whom (the creator), when, how many mails and
- * the fingerprint they were built from. Created by `approve` in the approver's identity, so the
- * right to create it is the right to approve.
+ * the fingerprint they were checked with. Created by `approve` in the approver's identity, so the
+ * right to create it is the right to approve. `mailing` is a plain reference, not a part: the
+ * rights on an approval come from its room only, and it stays as a record when its mailing is
+ * deleted (`mailingId`).
  */
 @ns("massmail")
 export class Approval {
@@ -163,5 +149,5 @@ export class Approval {
   count!: Int;
   fingerprint?: string;
   at!: DateTime;
-  @partOf mailing!: Ref<Mailing, "approvals">;
+  mailing?: Ref<Mailing, "approvals">;
 }
