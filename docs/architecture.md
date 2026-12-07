@@ -79,7 +79,7 @@ mailbox or its letterhead. See [developer/operations.md](developer/operations.md
 
 ## Next milestone
 
-**Planned** for the next milestone, specified and reviewed in the module's workshop and not yet on
+**Planned** for the next milestone, specified and under review, not yet on
 `main`:
 
 - **Sending through the `mail` module.** The module becomes a thin layer over `mail`: recipients,
