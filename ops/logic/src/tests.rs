@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::*;
 
-const EX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/pc-freunde-fulda");
+const EX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/club-invitation");
 
 fn ex(name: &str) -> Vec<u8> {
     std::fs::read(format!("{EX}/{name}")).unwrap()
@@ -272,7 +272,7 @@ fn err_id(e: &str) -> String {
 
 fn mailing_params() -> Value {
     json!({
-        "name": "Jahrestreffen", "mailbox": "mb1", "letterhead": "lh1", "fromName": "PC-Freunde Fulda",
+        "name": "Jahrestreffen", "mailbox": "mb1", "letterhead": "lh1", "fromName": "Example Club",
         "subject": "Einladung für {{ vorname }}", "body": String::from_utf8(ex("message.md")).unwrap(),
         "toColumns": ["to"], "ccColumns": ["cc"], "sesConfigurationSet": "massmail",
     })
@@ -398,7 +398,7 @@ fn preview_renders_the_first_row_and_stores_nothing() {
     let eml = String::from_utf8(B64.decode(p["eml"].as_str().unwrap()).unwrap()).unwrap();
     assert!(eml.contains("X-SES-CONFIGURATION-SET: massmail"), "{eml}");
     assert!(eml.contains("massmail-delivery=preview"));
-    assert!(eml.contains("From: \"PC-Freunde Fulda\" <vorstand@example.org>") || eml.contains("From: PC-Freunde Fulda <vorstand@example.org>"), "{eml}");
+    assert!(eml.contains("From: \"Example Club\" <vorstand@example.org>") || eml.contains("From: Example Club <vorstand@example.org>"), "{eml}");
     let p2 = preview(&h, &json!({ "id": id, "line": 3 })).unwrap();
     assert_eq!(p2["rcpt"], json!(["bob@example.org", "carla@example.org", "dora@example.org"]));
     assert!(p2["html"].as_str().unwrap().contains("&lt;b&gt;Meier&lt;/b&gt;"));

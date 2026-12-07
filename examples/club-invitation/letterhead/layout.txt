@@ -1,0 +1,8 @@
+Example Club e.V.
+=====================
+
+{{ content }}
+
+--
+Example Club e.V. · Musterstraße 1 · 12345 Musterstadt
+vorstand@example.org
