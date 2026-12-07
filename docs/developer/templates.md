@@ -23,8 +23,10 @@ list. A name must be a valid MiniJinja identifier (letters, digits and `_`, not 
   value is escaped, in an HTML body and in the letterhead `<`, `>`, `&` and quotes are. A cell
   `*Stern*` or `<b>Meier</b>` appears in the mail exactly as typed. The subject and the text part
   take values as they are.
-- **Values are single lines.** Line breaks and other control characters in a cell are removed when
-  the list is loaded.
+- **Line breaks in a cell are kept.** When the list is loaded, `\r\n` and `\r` become `\n`, tabs
+  become spaces, other control characters are removed and the value is trimmed. Where a value
+  goes, the template decides what its line breaks do; in the subject a line break makes the row
+  fail. Address cells are made one line before they are checked.
 - `placeholders: false` on the mailing takes `body` and `text` literally (for a body that contains
   `{{` itself). The subject and the letterhead are always filled.
 
@@ -96,11 +98,11 @@ Every row needs at least one To address. A mailing needs `toColumns` or `to`.
 
 Empty rows are left out. The list has at most 2000 rows and 16 MiB. A list with one unusable row
 (a bad address, no To address) is refused as a whole and the error names the lines; fix them or
-mark them in the skip column.
+mark them in the skip column. The list is loaded in calls of 40 rows (`loadRecipients` until
+`left` is 0). Once loaded, rows are fixed: a mistake in a row needs a new mailing.
 
 ## What the next milestone changes
 
-**Planned (next milestone):** the template language stays. Line breaks inside a cell are kept, and
-a template decides what to do with them (as line breaks or as one line). (Built already: SVG
-images are refused, attachments are called by the file name of their content, and address cells
-may be separated by `,`.)
+**Planned (next milestone):** the template language stays. (Built already: line breaks inside a
+cell are kept, and a template decides what to do with them; SVG images are refused; attachments
+are called by the file name of their content; address cells may be separated by `,`.)

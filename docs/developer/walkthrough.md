@@ -77,14 +77,25 @@ MAILING=$(jq -n --arg mailbox "$MAILBOX" --arg lh "$LETTERHEAD" --rawfile body m
 
 ```sh
 LIST=$(upload recipients.csv text/csv)
-op loadRecipients "{\"id\": \"$MAILING\", \"upload\": \"$LIST\", \"filename\": \"recipients.csv\"}"
+r=$(op loadRecipients "{\"id\": \"$MAILING\", \"upload\": \"$LIST\", \"filename\": \"recipients.csv\"}")
+echo "$r"
+# the first call creates at most 40 rows; the following calls, without upload, the next 40
+while [ "$(echo "$r" | jq -r .left)" != 0 ]; do
+  r=$(op loadRecipients "{\"id\": \"$MAILING\"}"); echo "$r"
+  echo "$r" | jq -e .error_id >/dev/null && break   # stop on an error
+done
 ```
 
 ```json
-{"mailing": "<mailing id>", "rows": 2, "skipped": 0,
+{"mailing": "<mailing id>", "rows": 2, "loaded": 2, "left": 0, "skipped": 0,
  "columns": ["to", "cc", "vorname", "nachname", "funktion", "datum"],
  "fields": ["datum", "funktion", "nachname", "vorname"]}
 ```
+
+The sample has two rows, so one call loads them. With a longer list, `rows` is the total,
+`loaded` the rows created so far; until `left` is 0 the address columns, `skipColumn` and
+`attachmentColumn` cannot change and `renderBatch` answers `massmail.loading`. Rows are numbered
+(`seq`) with rows that name no per-row file first, then by file, then by line.
 
 ## 4. `preview`
 
@@ -114,13 +125,14 @@ op progress "{\"id\": \"$MAILING\"}"
 
 ```json
 {"mailing": "<mailing id>", "rendered": 2, "failed": 0, "left": 0}
-{"mailing": "<mailing id>", "status": "draft", "rows": 2,
+{"mailing": "<mailing id>", "status": "draft", "rows": 2, "loaded": 2, "checked": 2,
  "deliveries": {"pending": 0, "rendered": 2, "renderFailed": 0, "failed": 0}}
 ```
 
-Each call checks at most 25 rows and stores no message. After a change of the template, the
-letterhead, an asset or the mailbox the next calls answer `{"restarted": true, "reset": …, "left":
-…}` while they set the rows back; the loop above simply goes on until `left` is 0 twice over.
+Each call checks at most 25 rows and stores no message; `left` is the number of rows still to
+check. After a change of the template, the letterhead, an asset or the mailbox the next calls
+answer `{"restarted": true, "reset": …, "left": …}` while they set the rows back, with `left`
+again the rows still to check; the loop above simply goes on until every row is checked again.
 
 A row that could not be checked is `renderFailed` and carries the reason in `renderError`; list
 them with the filter:
@@ -130,8 +142,9 @@ curl -sS -H "$AUTH" --get "$SERVER/v1/types/massmail:Delivery/objects" \
   --data-urlencode "where=@massmail:renderFailed and mailingId = '$MAILING'"
 ```
 
-Nothing can be approved while one row fails. Fix the template, the assets or the list (a new list
-needs a new mailing) and check again.
+Nothing can be approved while one row fails. Fix the template or the assets and check again. A
+row itself cannot be changed: rows are written by the module only (`massmail.module_only`), so a
+mistake in the list needs a new mailing with a corrected list.
 
 ## 6. `approve`
 
@@ -167,8 +180,7 @@ op cancel "{\"id\": \"$MAILING\"}"
 
 ## Next milestone
 
-**Planned (next milestone):** the flow of steps 1 to 7 stays, with these changes:
-`loadRecipients` is repeated until `left` is 0; `approve` then starts the hand-over to the `mail`
-module in the approver's identity (`sendBatch`), and `cancel` is repeated while `more` is true to
-cancel the mails already handed over
+**Planned (next milestone):** the flow of steps 1 to 7 stays, with these changes: `approve` then
+starts the hand-over to the `mail` module in the approver's identity (`sendBatch`), and `cancel`
+is repeated while `more` is true to cancel the mails already handed over
 ([operations](operations.md#planned-interface-next-milestone)).

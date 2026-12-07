@@ -20,4 +20,4 @@ Amazon SES reports deliveries, bounces and complaints after sending. These repor
 
 ## Consequences
 
-Each provider gets its own small module. Until `mail-ses` exists, the events stay at the deliveries as described in the developer documentation. A suppression list is not part of either module ([0013](0013-no-suppression-list-yet.md)).
+Each provider gets its own small module. The events have left this module already; until `mail-ses` exists, nothing records them. A suppression list is not part of either module ([0013](0013-no-suppression-list-yet.md)).

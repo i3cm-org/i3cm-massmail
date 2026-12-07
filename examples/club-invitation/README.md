@@ -34,5 +34,6 @@ every call: the letterhead with its two assets, `createMailing`, `loadRecipients
 How templates, letterheads and lists are written is in
 [docs/developer/templates.md](../../docs/developer/templates.md).
 
-To send it somewhere without reaching `example.org`, create the mailing with `redirectTo` set to
-an address of your own.
+This state of the module sends nothing yet: the hand-over to the `mail` module is planned. To try
+it later without reaching `example.org`, create the mailing with `redirectTo` set to an address
+of your own.

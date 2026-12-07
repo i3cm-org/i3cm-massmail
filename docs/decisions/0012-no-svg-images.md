@@ -1,6 +1,6 @@
 # 0012 — SVG images are refused
 
-- Status: proposed (specified for the next milestone; built)
+- Status: accepted (built)
 - Date: 2026-12-06
 
 ## Context

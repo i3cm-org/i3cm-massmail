@@ -1,6 +1,6 @@
 # 0011 — The module freezes nothing
 
-- Status: proposed (specified for the next milestone; built)
+- Status: accepted (built)
 - Date: 2026-12-06
 
 ## Context

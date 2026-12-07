@@ -29,10 +29,11 @@ approval, and an agent cannot give it.
 
 **Work in progress.** The module is becoming a thin layer over the `mail` module. Built: the mails
 are checked with the kernel's mail merge (`i3cm-text`, feature `merge`), the module stores no
-message, and its own sending queue and the SES events are gone. **Not built yet:** handing the
-approved mails to `mail:sendRendered` in packages, in the identity of the person who approved. Until
-then an approved mailing is not sent. Module version `0.1.0`, built against kernel 0.12, not
-released yet. For the SES events a new module, `mail-ses`, is planned; the old event reader in
+message, and its own sending queue and the SES events are gone; the list is loaded in portions of
+40 rows, and its rows can be written by the module only. **Not built yet:** handing the approved
+mails to `mail:sendRendered` in packages, in the identity of the person who approved. Until then
+an approved mailing is not sent. Module version `0.2.0` (`0.1.0` had its own sending queue), built
+against kernel 0.12, not released yet. For the SES events a new module, `mail-ses`, is planned; the old event reader in
 `crates/ses-events` is kept only as its starting point. See [docs/architecture.md](docs/architecture.md#next-milestone) and the
 [planned interface](docs/developer/operations.md#planned-interface-next-milestone). The letterhead
 becomes an object shared with single mails in a later milestone.

@@ -3,7 +3,8 @@
 All types live in the namespace `massmail:` and, unless a mailing names another room, in the
 module's room `massmail`. The declaration is [`i3cm/types/massmail.ts`](../../i3cm/types/massmail.ts).
 Attributes marked *(module)* are written only by the module's operations; the hook `checkMailing`
-refuses them from anyone else.
+refuses them from anyone else. Rows (`massmail:Delivery`) are written by the module only; the hook
+`checkRow` refuses every create, change and delete of a row by anyone else.
 
 The tables describe what is built. **Planned (next milestone)** notes name what is declared or
 specified and not used yet; the whole planned interface is in
@@ -27,20 +28,23 @@ One template sent to every row of a recipient list. Its content is the recipient
 | `fromName` | string? | Display name of the sender; the address is the mailbox's |
 | `replyTo` | string[]? | Reply-To addresses |
 | `to`, `cc`, `bcc` | string[]? | Fixed recipients of every mail (Bcc only in the envelope). A mailing needs `to` or `toColumns` |
-| `toColumns`, `ccColumns`, `bccColumns` | string[]? | Columns of the list that hold addresses (several per cell, separated by `,` or `;`, each bare or as `Name <address>`) |
-| `skipColumn` | string? | A row with `nein`, `no`, `false` or `0` there is left out |
-| `attachmentColumn` | string? | Column naming an asset (role `file`) to attach to that row's mail |
-| `sesConfigurationSet` | string? | Adds the header `X-SES-MESSAGE-TAGS` with the tags `massmail-mailing` (the mailing) and `massmail-delivery` (the row) to every mail; the configuration set itself is chosen by `mail` |
+| `toColumns`, `ccColumns`, `bccColumns` | string[]? | Columns of the list that hold addresses (several per cell, separated by `,` or `;`, each bare or as `Name <address>`). Cannot change while the list is being loaded |
+| `skipColumn` | string? | A row with `nein`, `no`, `false` or `0` there is left out. Cannot change while the list is being loaded |
+| `attachmentColumn` | string? | Column naming an asset (role `file`) to attach to that row's mail; rows naming the same file are numbered one after the other. Cannot change while the list is being loaded |
+| `sesConfigurationSet` | string? | Adds the header `X-SES-MESSAGE-TAGS` with the tags `massmail-mailing` (the mailing) and `massmail-delivery` (the row) to every mail (built). **Planned (next milestone):** the header `X-SES-CONFIGURATION-SET` with this value goes with each package handed to `mail` |
 | `redirectTo` | string? | Test mode: every mail goes to this one address, its subject marked `[TEST to …]`; the original recipients go into the header `X-Massmail-Original-Recipients` (at most 900 characters, cut at an address) |
-| `maxMailSizeKb` | int? | Largest mail in KiB, 1 to 2048 (default 2048), counted as `mail` counts it, see [limits](../architecture.md#limits) |
+| `maxMailSizeKb` | int? | Largest mail in KiB, 1 to 2048 (default 2048, also checked when changed), counted as `mail` counts it, see [limits](../architecture.md#limits) |
 | `fourEyes` | boolean? | The author may not approve; once on, it stays on |
-| `status` | `draft` \| `rendering` \| `approved` \| `cancelled`, indexed *(module)* | See [architecture](../architecture.md#the-life-of-a-mailing) |
+| `status` | `draft` \| `rendering` \| `approved` \| `cancelled`, indexed *(module)* | `rendering` while `renderBatch` has rows left to check; see [architecture](../architecture.md#the-life-of-a-mailing) |
 | `createdBy` | string *(module)* | Account that created the mailing |
 | `columns`, `rows`, `skipped`, `listSha256` | *(module)* | The loaded list: its columns, rows used, rows skipped, SHA-256 |
+| `loaded` | int? *(module)* | Rows created so far; the list is loaded completely when it equals `rows` |
+| `listOptions` | string? *(module)* | JSON: the reading options of the first `loadRecipients` (`format`, `delimiter`, `sheet`) and the column settings then (`toColumns`, `ccColumns`, `bccColumns`, `skipColumn`, `attachmentColumn`); the following calls read the list with these |
 | `renderedHash` | string *(module)* | Fingerprint of everything the built mails came from |
+| `checkedSeq` | int? *(module)* | Every row up to this `seq` is checked, every row after it is `pending`; `renderBatch` moves it |
 | `approvedBy`, `approvedAt` | *(module)* | Who approved, when |
 | `dispatcher` | string? *(module)* | Reserved; nothing sets it yet. **Planned (next milestone):** the account of the person who approved, the only one that may hand the mails over; `mail:sendRendered` checks it |
-| `sender`, `loaded`, `listOptions`, `handedSeq`, `handedAt`, `generator` | *(module)* | Declared, not written yet. **Planned (next milestone):** the sender address at approval, the rows loaded so far, the reading options of the list, the last row handed over and when, the generator that hands over |
+| `sender`, `handedSeq`, `handedAt`, `generator` | *(module)* | Declared, not written yet. **Planned (next milestone):** the sender address at approval, the last row handed over and when, the generator that hands over |
 | `mailbox` | reference to `mail:Mailbox` | The mailbox the mailing is sent from; the first of its `sendFrom`, `smtpAccount` and `account` that is set is the sender address, as `mail` takes it |
 | `letterhead` | reference to `massmail:Letterhead`? | The frame of every mail |
 
@@ -72,14 +76,18 @@ mailing or letterhead and the asset is linked to it.
 ## `massmail:Delivery`
 
 One row of the list and the check of its mail. It has no content: the message is written by the
-`mail` module when the row is handed over. Created and written by the module only (profile
-`keeper` of its carrier).
+`mail` module when the row is handed over. Rows are fixed once loaded: the hook `checkRow` lets
+only the module's carrier create, change or delete a row, in every state of the mailing
+(`massmail.module_only`). That is needed because a row is a part of its mailing, and on kernel
+0.12 the rights on the mailing reach its rows. Deleting the mailing deletes its rows. A wrong
+value in a row cannot be corrected; the way is a new mailing with a corrected list
+([decisions/0014](../decisions/0014-rows-are-fixed-once-loaded.md)).
 
 | Attribute | Type | Meaning |
 |---|---|---|
 | `mailingId` | string, indexed | The mailing |
-| `line`, `values` | int, JSON | Line in the list and the row (column → value) |
-| `seq` | int, indexed | Order of the row: 1, 2, … in the order of the list; rows are checked and handed over in this order |
+| `line`, `values` | int, JSON | Line in the list and the row (column → value; line breaks in a cell are kept) |
+| `seq` | int, indexed | Order of the row, 1 to `rows` without gaps: rows naming no file first, then by the file they name, within that by line; rows are checked and handed over in this order |
 | `status` | indexed *(module)* | `pending` → `rendered` or `renderFailed`; `failed` when `mail` refused the row at the hand-over (planned) |
 | `renderError`, `warnings` | string? | Why the check failed; what the check noticed |
 | `subject`, `bytes` | | Subject and size of the checked mail, the size as `mail` counts it |

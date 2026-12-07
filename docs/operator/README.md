@@ -7,7 +7,7 @@ component from [`ops/`](../../ops). It requires the modules `base` and `mail`.
 
 | | Version |
 |---|---|
-| Module `massmail` | `0.1.0`, not released yet; pin a commit |
+| Module `massmail` | `0.2.0`, not released yet; pin a commit (`0.1.0` was the version with its own sending queue) |
 | Kernel it is built against | 0.12, not tagged yet: CI pins a commit. The profiles name whom they are for (`assign`), which earlier kernels do not know |
 | **Planned (next milestone)** | a `mail` module of the 0.12 line that provides `sendRendered` and `cancelCampaign` |
 
@@ -49,14 +49,12 @@ A mailing has at most 2000 rows and a list of at most 16 MiB. A mail is at most 
 1 to 2048 KiB (default 2048), counted as the `mail` module counts it: the base64 length of HTML,
 text, images and attachments. A larger mail fails at its row.
 
-Checking runs in calls of at most 25 rows, which also stop after about two seconds; after a change
-the rows are first set back in calls of 50. `loadRecipients` still writes the whole list in one
-call. Every call is one order of the kernel and has 10 seconds; a call that runs longer is aborted
-with `module.timeout` and has written nothing. A list of many hundred rows is where to expect it
-for now: split a list that does not load. The details are in
-[architecture](../architecture.md#limits).
+`loadRecipients` writes 40 rows per call; checking runs in calls of at most 25 rows, which also
+stop after about two seconds and read only the rows they check; after a change the rows are first
+set back in calls of 50. Every call is one order of the kernel and has 10 seconds; a call that
+runs longer is aborted with `module.timeout` and has written nothing. `approve` is the one call
+that reads every row of a mailing. The details are in [architecture](../architecture.md#limits).
 
 **Planned (next milestone):** with the hand-over to the `mail` module, the sending drone and its
-access belong to `mail`, `loadRecipients` writes 40 rows per call, and packages are at most 50
-mails and 2 MiB. The event reader is replaced by the drone of the new module `mail-ses`, which is
+access belong to `mail`, and packages are at most 20 mails and 2 MiB. The event reader is replaced by the drone of the new module `mail-ses`, which is
 installed and run on its own ([architecture](../architecture.md#next-milestone)).

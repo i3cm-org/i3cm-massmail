@@ -16,7 +16,9 @@ rights apply in the room `massmail` and below.
 Each profile says whom it is for (`assign`): `reader`, `author` and `approver` are given to
 persons, `keeper` to an account. An author also needs read on the mailbox a mailing is sent from
 (`mail:mailboxUser`). The state of a mailing and its rows is written by the module's operations
-only.
+only. For the rows that takes a hook (`checkRow`): a row is a part of its mailing, and the rights
+on the mailing reach it, so `author` alone would let a person change rows. Rows are fixed once
+loaded; a mistake in the list needs a new mailing. Deleting a mailing deletes its rows.
 
 ## The approval
 
@@ -30,8 +32,9 @@ Nothing is handed over for sending until a person approves the mailing:
 - **Four eyes.** With `fourEyes` on a mailing its author may not approve it; once on, it stays on.
 - **Fixed after approval.** An approved or cancelled mailing, its mailbox and its letterhead cannot
   change.
-- **Test first.** `redirectTo` sends every mail of a mailing to one address with its subject marked
-  `[TEST to …]`; use it with a copy of the mailing before the real one.
+- **Test first.** With `redirectTo` every mail of a mailing goes to that one address instead, with
+  its subject marked `[TEST to …]`; use it with a copy of the mailing before the real one (once
+  the hand-over is built; nothing is sent yet).
 
 ## A first mailing
 
@@ -42,7 +45,7 @@ With the sample in [`examples/club-invitation`](../../examples/club-invitation):
    it).
 2. `createMailing` with `subject`, the body from `message.md`, the letterhead, a mailbox and
    `toColumns: ["to"]`, `ccColumns: ["cc"]`.
-3. Upload `recipients.csv` and call `loadRecipients`.
+3. Upload `recipients.csv` and call `loadRecipients` until `left` is 0 (40 rows per call).
 4. `preview` a line, then `renderBatch` until `left` is 0, then `progress`.
 5. A person with `approver` calls `approve` with the number of checked mails. Nothing is sent yet:
    the hand-over to `mail` is planned.

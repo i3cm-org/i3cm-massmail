@@ -21,6 +21,8 @@ New records start from [the template](0000-template.md).
 | [0008](0008-handed-over-in-the-approvers-identity.md) | Mails are handed over in the identity of the person who approved | proposed |
 | [0009](0009-the-letterhead-is-an-object-of-the-base.md) | The letterhead is an object of the base | proposed (later milestone) |
 | [0010](0010-cross-check-at-hand-over.md) | A mail is checked against the approved state when it is handed over | proposed |
-| [0011](0011-the-module-freezes-nothing.md) | The module freezes nothing | proposed |
-| [0012](0012-no-svg-images.md) | SVG images are refused | proposed |
+| [0011](0011-the-module-freezes-nothing.md) | The module freezes nothing | accepted |
+| [0012](0012-no-svg-images.md) | SVG images are refused | accepted |
 | [0013](0013-no-suppression-list-yet.md) | No suppression list yet | proposed (open) |
+| [0014](0014-rows-are-fixed-once-loaded.md) | Rows are fixed once loaded | accepted |
+| [0015](0015-checking-moves-by-a-pointer.md) | Checking moves by a pointer | accepted |
