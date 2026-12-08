@@ -33,8 +33,15 @@ Nothing is handed over for sending until a person approves the mailing:
 - **Fixed after approval.** An approved or cancelled mailing, its mailbox and its letterhead cannot
   change.
 - **Test first.** With `redirectTo` every mail of a mailing goes to that one address instead, with
-  its subject marked `[TEST to …]`; use it with a copy of the mailing before the real one (once
-  the hand-over is built; nothing is sent yet).
+  its subject marked `[TEST to …]`; use it with a copy of the mailing before the real one.
+- **The person who approves also hands over.** `approve` records the approver as the mailing's
+  `dispatcher`, and only that person can hand its mails to `mail` (`sendBatch`), in their own
+  identity. An approver therefore needs, besides `massmail:approver`, read on the mailbox
+  (`mail:mailboxUser`) and the right to create mails in its room (`mail:importer` or
+  `mail:clerk`); without it `approve` refuses with `massmail.not_sender`. If that person loses
+  these rights or the account is deactivated while a mailing is going out, the hand-over stops;
+  what should happen then (another approver takes over, or cancel and start again) is not decided
+  yet.
 
 ## A first mailing
 
@@ -47,8 +54,9 @@ With the sample in [`examples/club-invitation`](../../examples/club-invitation):
    `toColumns: ["to"]`, `ccColumns: ["cc"]`.
 3. Upload `recipients.csv` and call `loadRecipients` until `left` is 0 (40 rows per call).
 4. `preview` a line, then `renderBatch` until `left` is 0, then `progress`.
-5. A person with `approver` calls `approve` with the number of checked mails. Nothing is sent yet:
-   the hand-over to `mail` is planned.
+5. A person with `approver` calls `approve` with the number of checked mails, then `sendBatch`
+   until `more` is false. Every call hands a package of mails to `mail`, which sends them: set
+   `redirectTo` on the mailing first to keep the sample from reaching its addresses.
 
 [developer/walkthrough.md](../developer/walkthrough.md) has every step as a `curl` call,
 [developer/templates.md](../developer/templates.md) explains templates, letterheads and lists.
@@ -58,14 +66,9 @@ With the sample in [`examples/club-invitation`](../../examples/club-invitation):
 **Planned (next milestone)**, not built yet
 ([architecture](../architecture.md#next-milestone)):
 
-- Approved mails are handed to the `mail` module and appear there as mails of the mailbox.
-- **The person who approves also hands over.** The hand-over runs in the approver's identity, by a
-  schedule the approval creates. An approver therefore needs, besides `massmail:approver`, read on
-  the mailbox (`mail:mailboxUser`) and the right to create mails in its room (`mail:importer` or
-  `mail:clerk`); without it `approve` refuses with `massmail.not_sender`. If that person loses
-  these rights or the account is deactivated while a mailing is going out, the hand-over stops;
-  what should happen then (another approver takes over, or cancel and start again) is not decided
-  yet.
+- **A schedule hands over.** The approval creates a schedule in the approver's identity that
+  hands the mails over once a minute, so the approver no longer calls `sendBatch` by hand.
+- **Cancelling reaches `mail`.** A second `cancel` also cancels the mails already queued at `mail`.
 - The sending drone needs only its access at `mail`; events are recorded by the new module
   `mail-ses` with profiles of its own. (The profiles `massmail:dispatcher` and
   `massmail:eventSink` are removed already.)

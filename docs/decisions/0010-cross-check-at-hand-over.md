@@ -1,6 +1,6 @@
 # 0010 — A mail is checked against the approved state when it is handed over
 
-- Status: proposed (specified for the next milestone; `partsHash` at `renderBatch` is built, the check at hand-over is not)
+- Status: accepted
 - Date: 2026-12-05
 
 ## Context

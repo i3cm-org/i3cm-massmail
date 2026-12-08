@@ -27,13 +27,14 @@ The pages describe what is built. Three markers separate everything else from it
 - **Built** (no marker): mailings, letterheads and assets; loading the recipient list in portions
   of 40 rows, with rows that only the module writes; checking every mail as an entry for `mail`
   with the kernel's mail merge (`i3cm-text`, feature `merge`), without storing a message;
-  previews; approval by a person, bound to what was checked; cancelling. The own sending queue and
-  the SES events are gone. **Nothing is sent yet**: the hand-over to `mail` is not built. The
-  module is version `0.2.0` (`0.1.0` was the version with its own sending queue), built against
+  previews; approval by a person, bound to what was checked and to the rows; handing the approved
+  mails to the `mail` module (`mail:sendRendered`) in packages, in the identity of the person who
+  approved, each mail checked again against the approval; cancelling. The own sending queue and
+  the SES events are gone. The module is version `0.2.0` (`0.1.0` was the version with its own sending queue), built against
   kernel 0.12, and not released.
-- **Planned (next milestone):** specified, not built. Handing the approved mails to the `mail`
-  module (`mail:sendRendered`) in packages, in the identity of the person who approved; a
-  cross-check at hand-over against what was approved. Beside it a
+- **Planned (next milestone):** specified, not built. A schedule (generator) that hands over in
+  the approver's identity; cancelling the mails already queued at `mail`; the state of the mails
+  in `progress`. Beside it a
   new module, `mail-ses`, is built for the SES events. See
   [architecture.md#next-milestone](architecture.md#next-milestone) and
   [developer/operations.md](developer/operations.md#planned-interface-next-milestone).

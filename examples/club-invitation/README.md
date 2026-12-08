@@ -28,12 +28,11 @@ bring Markdown or HTML of its own. Both appear in the mail exactly as typed.
 
 [docs/developer/walkthrough.md](../../docs/developer/walkthrough.md) takes this folder through
 every call: the letterhead with its two assets, `createMailing`, `loadRecipients`, `preview`,
-`renderBatch` and the approval by a person. A subject for it:
+`renderBatch`, the approval by a person and the hand-over with `sendBatch`. A subject for it:
 `Einladung zum Jahrestreffen, {{ vorname }}`.
 
 How templates, letterheads and lists are written is in
 [docs/developer/templates.md](../../docs/developer/templates.md).
 
-This state of the module sends nothing yet: the hand-over to the `mail` module is planned. To try
-it later without reaching `example.org`, create the mailing with `redirectTo` set to an address
-of your own.
+The hand-over queues real mails at the `mail` module. To try it without reaching `example.org`,
+create the mailing with `redirectTo` set to an address of your own.

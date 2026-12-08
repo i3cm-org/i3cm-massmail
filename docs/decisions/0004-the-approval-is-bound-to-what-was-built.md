@@ -12,7 +12,7 @@ A person approves after looking at previews and the number of mails. If the temp
 1. The mailing keeps a fingerprint of everything its mails are built from: template, letterhead, assets, recipient list, mailbox and its sender address.
 2. `approve` names the number of mails and is accepted only when every row is built, none failed and the fingerprint is unchanged; the approval stores the fingerprint.
 3. After approval the mailing, its mailbox and its letterhead cannot change.
-4. Each row keeps the hash of its built parts (`partsHash`, built). **Planned (next milestone):** the mails are built again at hand-over, and the hand-over stops on any difference ([0010](0010-cross-check-at-hand-over.md)).
+4. Each row keeps the hash of its built parts (`partsHash`). The mails are built again at hand-over, and the hand-over stops on any difference ([0010](0010-cross-check-at-hand-over.md)); the approval also holds a fingerprint of the rows themselves ([0016](0016-the-approval-fingerprints-the-rows.md)).
 
 ## Alternatives considered
 

@@ -9,7 +9,7 @@ component from [`ops/`](../../ops). It requires the modules `base` and `mail`.
 |---|---|
 | Module `massmail` | `0.2.0`, not released yet; pin a commit (`0.1.0` was the version with its own sending queue) |
 | Kernel it is built against | 0.12, not tagged yet: CI pins a commit. The profiles name whom they are for (`assign`), which earlier kernels do not know |
-| **Planned (next milestone)** | a `mail` module of the 0.12 line that provides `sendRendered` and `cancelCampaign` |
+| Module `mail` | of the 0.12 line, providing `sendRendered`; **planned (next milestone):** also `cancelCampaign` |
 
 Install it into a tenant like any other module (see the kernel's
 [operator documentation](https://github.com/i3cm-org/i3cm-base/tree/main/docs/operator)); it creates
@@ -32,9 +32,9 @@ reader.
 |---|---|---|
 | A `mail:Mailbox` per sender | every mailing | The first of its `sendFrom`, `smtpAccount` and `account` that is set is the sender address; it must be an address |
 
-The module itself holds no credentials and opens no network connection. It sends nothing yet: the
-hand-over to the `mail` module is planned, and with it the sending belongs to `mail` and its
-drone.
+The module itself holds no credentials and opens no network connection. It hands the approved
+mails to the `mail` module (`mail:sendRendered`); queueing, sending and retrying belong to `mail`
+and its drone.
 
 ## The old event reader
 
@@ -53,8 +53,9 @@ text, images and attachments. A larger mail fails at its row.
 stop after about two seconds and read only the rows they check; after a change the rows are first
 set back in calls of 50. Every call is one order of the kernel and has 10 seconds; a call that
 runs longer is aborted with `module.timeout` and has written nothing. `approve` is the one call
-that reads every row of a mailing. The details are in [architecture](../architecture.md#limits).
+that reads every row of a mailing. A hand-over (`sendBatch`) is one package of at most 20 mails
+and 2 MiB, reads at most 40 rows and writes only the rows `mail` refused. The details are in
+[architecture](../architecture.md#limits).
 
-**Planned (next milestone):** with the hand-over to the `mail` module, the sending drone and its
-access belong to `mail`, and packages are at most 20 mails and 2 MiB. The event reader is replaced by the drone of the new module `mail-ses`, which is
+The sending drone and its access belong to `mail`. **Planned (next milestone):** the event reader is replaced by the drone of the new module `mail-ses`, which is
 installed and run on its own ([architecture](../architecture.md#next-milestone)).

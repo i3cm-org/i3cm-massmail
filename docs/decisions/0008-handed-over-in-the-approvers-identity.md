@@ -1,6 +1,6 @@
 # 0008 — Mails are handed over in the identity of the person who approved
 
-- Status: proposed (specified for the next milestone, not built)
+- Status: accepted (partly built: points 1, 3, 4 and 5 are built; the generator of point 2 is planned, and `autoSend` has no effect yet, so the person calls `sendBatch`)
 - Date: 2026-12-06
 
 ## Context

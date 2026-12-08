@@ -1,15 +1,19 @@
 # A mailing, call by call
 
 The sample in [`examples/club-invitation`](../../examples/club-invitation) from the first upload to
-the approval, with `curl` and [`jq`](https://jqlang.github.io/jq/). It uses what is built; the
-hand-over to the `mail` module after the approval is not built yet, so nothing is sent.
+the hand-over to the `mail` module, with `curl` and [`jq`](https://jqlang.github.io/jq/). It uses
+what is built: the person who approved hands the mails over by calling `sendBatch` in a loop.
+**Step 7 queues real mails at `mail`**, which sends them; to try it, create the mailing with
+`"redirectTo"` set to an address of your own (step 2), so that no mail reaches `example.org`.
 
 You need:
 
 - a tenant with the modules `mail` and `massmail` ([operator](../operator/README.md));
 - `SERVER`, the base URL of the kernel, and `TOKEN`, a token of an account with the profiles
   `massmail:author` and `mail:mailboxUser`;
-- `TOKEN_PERSON`, a token of a person with `massmail:approver` (an agent cannot approve);
+- `TOKEN_PERSON`, a token of a person with `massmail:approver` (an agent cannot approve), and at
+  the mailbox `mail:mailboxUser` and `mail:importer` or `mail:clerk`: that person also hands the
+  mails over;
 - `MAILBOX`, the id of a `mail:Mailbox` whose `sendFrom`, `smtpAccount` or `account` (the first
   that is set) is the sender address.
 
@@ -73,6 +77,10 @@ MAILING=$(jq -n --arg mailbox "$MAILBOX" --arg lh "$LETTERHEAD" --rawfile body m
 
 `fields` are the columns the list must have. `toColumns` (or `to`) is required.
 
+To try the hand-over (step 7) without reaching the made-up recipients of the sample, add
+`redirectTo: "<an address of your own>"` here: every mail then goes to that address only, its
+subject marked `[TEST to …]`. It cannot be added after the approval.
+
 ## 3. `loadRecipients`
 
 ```sh
@@ -126,6 +134,7 @@ op progress "{\"id\": \"$MAILING\"}"
 ```json
 {"mailing": "<mailing id>", "rendered": 2, "failed": 0, "left": 0}
 {"mailing": "<mailing id>", "status": "draft", "rows": 2, "loaded": 2, "checked": 2,
+ "handedSeq": 0, "handed": 0, "dispatcher": null,
  "deliveries": {"pending": 0, "rendered": 2, "renderFailed": 0, "failed": 0}}
 ```
 
@@ -157,30 +166,61 @@ curl -sS -X POST -H "Authorization: Bearer $TOKEN_PERSON" -H "$JSON" \
 ```
 
 ```json
-{"mailing": "<mailing id>", "approved": 2}
+{"mailing": "<mailing id>", "approved": 2, "dispatcher": "<account of the person>"}
 ```
 
 The call is made once. An agent or drone gets `massmail.human_required`; a wrong number
-`massmail.count_mismatch`; a change since checking `massmail.changed`. The approval queues
-nothing: the hand-over to `mail` is planned. To try a mailing without reaching the real
-recipients, create it with `"redirectTo": "you@example.org"`: every mail then goes to that
-address only.
+`massmail.count_mismatch`; a change since checking `massmail.changed`; a person who may not create
+mails at the mailbox `massmail.not_sender`. The approval queues nothing. It makes the person the
+mailing's `dispatcher`, the only account that hands it over, and records the fingerprints of the
+rows, against which every package is checked.
 
-## 7. `cancel`
+## 7. `sendBatch`
+
+The person who approved hands the rows over, at most 20 per call, until `more` is false:
+
+```sh
+PERSON="Authorization: Bearer $TOKEN_PERSON"
+send() { curl -sS -X POST -H "$PERSON" -H "$JSON" -d "{\"id\": \"$MAILING\"}" "$SERVER/v1/modules/massmail/ops/sendBatch"; }
+while :; do
+  r=$(send); echo "$r" >&2
+  echo "$r" | jq -e .error_id >/dev/null && break   # stop on an error, see below
+  [ "$(echo "$r" | jq -r .more)" = false ] && break
+done
+```
+
+```json
+{"mailing": "<mailing id>", "status": "approved", "handed": 2, "existing": 0, "failed": 0,
+ "handedSeq": 2, "rows": 2, "more": false,
+ "results": [{"delivery": "<row id>", "line": 2, "seq": 1, "mail": "<mail id>", "messageId": "<…>"},
+             {"delivery": "<row id>", "line": 3, "seq": 2, "mail": "<mail id>", "messageId": "<…>"}]}
+```
+
+Each mail is now a `mail:Mail` in the mailbox's room, with `campaign` the id of the mailing and
+`campaignKey` the id of its row; `mail` and its sending drone send it. Before each package the
+call checks the rows against the approval and builds every mail again; a change after the approval
+stops it with `massmail.changed` and nothing goes out. An error such as `module.timeout` or
+`version.changed` wrote nothing and the same call is repeated; which errors to repeat is in
+[operations](operations.md#rules-for-the-caller). A row `mail` refused is `failed`, with the
+reason in `error`, and is found with the filter `handFailed`.
+
+## 8. `cancel`
 
 ```sh
 op cancel "{\"id\": \"$MAILING\"}"
 ```
 
 ```json
-{"mailing": "<mailing id>", "status": "cancelled"}
+{"mailing": "<mailing id>", "status": "cancelled", "handedSeq": 2, "more": true}
 ```
 
-`cancel` writes only the status of the mailing; the rows keep theirs.
+`cancel` writes only the status of the mailing; the rows keep theirs. Nothing more is handed
+over, and mails of the mailing still waiting at `mail` no longer move into its send window. `more`
+says that rows were handed over already; cancelling their mails at `mail` is planned.
 
 ## Next milestone
 
-**Planned (next milestone):** the flow of steps 1 to 7 stays, with these changes: `approve` then
-starts the hand-over to the `mail` module in the approver's identity (`sendBatch`), and `cancel`
-is repeated while `more` is true to cancel the mails already handed over
-([operations](operations.md#planned-interface-next-milestone)).
+**Planned (next milestone):** the flow stays, with these changes: `approve` creates a generator
+in the approver's identity that calls `sendBatch` once a minute, so step 7 is no longer needed by
+hand (it stays possible), and `cancel` is repeated while `more` is true to cancel the mails already
+handed over ([operations](operations.md#planned-interface-next-milestone)).

@@ -31,11 +31,11 @@ One template sent to every row of a recipient list. Its content is the recipient
 | `toColumns`, `ccColumns`, `bccColumns` | string[]? | Columns of the list that hold addresses (several per cell, separated by `,` or `;`, each bare or as `Name <address>`). Cannot change while the list is being loaded |
 | `skipColumn` | string? | A row with `nein`, `no`, `false` or `0` there is left out. Cannot change while the list is being loaded |
 | `attachmentColumn` | string? | Column naming an asset (role `file`) to attach to that row's mail; rows naming the same file are numbered one after the other. Cannot change while the list is being loaded |
-| `sesConfigurationSet` | string? | Adds the header `X-SES-MESSAGE-TAGS` with the tags `massmail-mailing` (the mailing) and `massmail-delivery` (the row) to every mail (built). **Planned (next milestone):** the header `X-SES-CONFIGURATION-SET` with this value goes with each package handed to `mail` |
+| `sesConfigurationSet` | string? | Adds the header `X-SES-MESSAGE-TAGS` with the tags `massmail-mailing` (the mailing) and `massmail-delivery` (the row) to every mail, and the header `X-SES-CONFIGURATION-SET` with this value to each package handed to `mail` |
 | `redirectTo` | string? | Test mode: every mail goes to this one address, its subject marked `[TEST to …]`; the original recipients go into the header `X-Massmail-Original-Recipients` (at most 900 characters, cut at an address) |
 | `maxMailSizeKb` | int? | Largest mail in KiB, 1 to 2048 (default 2048, also checked when changed), counted as `mail` counts it, see [limits](../architecture.md#limits) |
 | `fourEyes` | boolean? | The author may not approve; once on, it stays on |
-| `status` | `draft` \| `rendering` \| `approved` \| `cancelled`, indexed *(module)* | `rendering` while `renderBatch` has rows left to check; see [architecture](../architecture.md#the-life-of-a-mailing) |
+| `status` | `draft` \| `rendering` \| `approved` \| `cancelled`, indexed *(module)* | `rendering` while `renderBatch` has rows left to check; `approved` stays while and after the rows are handed over; see [architecture](../architecture.md#the-life-of-a-mailing) |
 | `createdBy` | string *(module)* | Account that created the mailing |
 | `columns`, `rows`, `skipped`, `listSha256` | *(module)* | The loaded list: its columns, rows used, rows skipped, SHA-256 |
 | `loaded` | int? *(module)* | Rows created so far; the list is loaded completely when it equals `rows` |
@@ -43,8 +43,10 @@ One template sent to every row of a recipient list. Its content is the recipient
 | `renderedHash` | string *(module)* | Fingerprint of everything the built mails came from |
 | `checkedSeq` | int? *(module)* | Every row up to this `seq` is checked, every row after it is `pending`; `renderBatch` moves it |
 | `approvedBy`, `approvedAt` | *(module)* | Who approved, when |
-| `dispatcher` | string? *(module)* | Reserved; nothing sets it yet. **Planned (next milestone):** the account of the person who approved, the only one that may hand the mails over; `mail:sendRendered` checks it |
-| `sender`, `handedSeq`, `handedAt`, `generator` | *(module)* | Declared, not written yet. **Planned (next milestone):** the sender address at approval, the last row handed over and when, the generator that hands over |
+| `dispatcher` | string? *(module)* | Set by `approve`: the account of the person who approved, the only one that may hand the mails over (`sendBatch`); `mail:sendRendered` checks it |
+| `sender` | string? *(module)* | Set by `approve`: the sender address of the mailbox at the approval; `sendBatch` hands nothing over while the mailbox gives another one |
+| `handedSeq`, `handedAt` | int?, datetime? *(module)* | Every row up to `handedSeq` is handed over or failed (0 after `approve`); when the last package went. All rows are handed over when `handedSeq` is `rows` |
+| `generator` | string? *(module)* | Declared, not written yet. **Planned (next milestone):** the generator that hands over |
 | `mailbox` | reference to `mail:Mailbox` | The mailbox the mailing is sent from; the first of its `sendFrom`, `smtpAccount` and `account` that is set is the sender address, as `mail` takes it |
 | `letterhead` | reference to `massmail:Letterhead`? | The frame of every mail |
 
@@ -88,30 +90,34 @@ value in a row cannot be corrected; the way is a new mailing with a corrected li
 | `mailingId` | string, indexed | The mailing |
 | `line`, `values` | int, JSON | Line in the list and the row (column → value; line breaks in a cell are kept) |
 | `seq` | int, indexed | Order of the row, 1 to `rows` without gaps: rows naming no file first, then by the file they name, within that by line; rows are checked and handed over in this order |
-| `status` | indexed *(module)* | `pending` → `rendered` or `renderFailed`; `failed` when `mail` refused the row at the hand-over (planned) |
+| `status` | indexed *(module)* | `pending` → `rendered` or `renderFailed`; a row handed over stays `rendered`; `failed` when `mail` refused the row at the hand-over |
 | `renderError`, `warnings` | string? | Why the check failed; what the check noticed |
 | `subject`, `bytes` | | Subject and size of the checked mail, the size as `mail` counts it |
 | `file` | string?, indexed | The per-row attachment (`attachmentColumn`), normalized |
 | `partsHash` | string? | SHA-256 of the parts as checked: subject, recipients, HTML, text, images, attachments, headers |
-| `error` | string? | Why `mail` refused the row at the hand-over (planned) |
+| `error` | string? | Why `mail` refused the row at the hand-over: `<error_id>: <description>` |
 | `mailing` | part of | The mailing |
 
-The mail itself will be a `mail:Mail` of the `mail` module, which names the mailing in `campaign`
-and the row in `campaignKey`.
+The mail itself is a `mail:Mail` of the `mail` module, which names the mailing in `campaign` and
+the row in `campaignKey`; the row keeps no reference to it. A row with `seq` up to the mailing's
+`handedSeq` and status `rendered` is handed over.
 
 ## `massmail:Approval`
 
 The confirmation that a mailing may be sent, created by `approve` in the approver's identity: the
 right to create it is the right to approve. It refers to its mailing with a plain reference, not
-as a part of it, so that rights on the mailing do not reach the approval. **Planned (next
-milestone):** the hashes of the rows it approves (`rowHashes`) and a hook that checks them.
+as a part of it, so that rights on the mailing do not reach the approval. Only the module creates,
+changes or deletes an approval: the hook `checkApproval` lets a new approval stand only together
+with the state `approve` writes at its mailing, and there is one per mailing
+([operations](operations.md#hooks)).
 
 | Attribute | Type | Meaning |
 |---|---|---|
 | `mailingId` | string, indexed | The mailing |
 | `count` | int | Number of mails approved |
 | `fingerprint` | string? | `renderedHash` at the time of approval |
-| `at` | datetime | When |
+| `at` | datetime | When; equal to the mailing's `approvedAt` |
+| `rowHashes` | string[] | The rows approved, in blocks of 20 by `seq` (block j holds `seq` 20·(j−1)+1 to 20·j, the last one may be shorter): `rowHashes[j−1]` is the SHA-256 (hex) of the canonical JSON of the list `[seq, id, partsHash]` of the rows of block j in `seq` order. `sendBatch` compares every block a package comes from. The status of a row is not part of it |
 | `mailing` | reference to `massmail:Mailing` | The mailing |
 
 ## Removed: `massmail:Event`
