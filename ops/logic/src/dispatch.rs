@@ -1,0 +1,399 @@
+//! Handing an approved mailing over to the module `mail`: `sendBatch`.
+//!
+//! Each call hands the next rows after the pointer `handedSeq` to `mail:sendRendered` in one
+//! package and, in the same order of the kernel, moves the pointer behind them. A handed-over row
+//! is not written: which mail belongs to it is recorded at the mail (`campaign` is the id of the
+//! mailing, `campaignKey` the id of the row). Only rows `mail` refused are written (`failed`).
+//! Either the mails are queued and the pointer stands behind them, or nothing happened.
+//!
+//! Before anything goes out, the call checks the rows against the approval: the rows of the
+//! blocks the package comes from must be exactly the ones numbered there and match the block
+//! fingerprints of the approval (`rowHashes`), and every mail is built again and must match the
+//! fingerprint of its parts checked before the approval (`partsHash`).
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use serde_json::{Map, Value, json};
+
+use crate::entry::{self, Entry, HEADER_SES_CONFIGURATION_SET, MAX_ENTRY_BYTES};
+use crate::mailing::{
+    self, BLOCK, block_hash, delivery_values, first_misfit, handed_of, limit_param,
+    order_expecting, rows_where, seq_of, status_of, version_of,
+};
+use crate::*;
+
+/// Rows one `sendBatch` hands over: default and limit.
+pub const SEND_BATCH: usize = 20;
+/// Milliseconds after the start of a `sendBatch` from which it builds no further mail.
+pub const SEND_BUDGET_MS: i64 = 2000;
+
+fn changed(id: &str, what: &str, mut params: Value) -> String {
+    params["id"] = json!(id);
+    params["hint"] = json!(
+        "something changed after the approval: set it back, or cancel the mailing; nothing was handed over"
+    );
+    error("massmail.changed", what, params)
+}
+
+fn not_approved(id: &str, what: &str) -> String {
+    error(
+        "massmail.not_approved",
+        what,
+        json!({ "id": id, "hint": "only a mailing approved with approve is handed over" }),
+    )
+}
+
+fn row_attrs(v: &Value) -> Map<String, Value> {
+    part(v, DELIVERY).cloned().unwrap_or_default()
+}
+
+fn row_id(v: &Value) -> String {
+    v.get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The entry of a row as `mail:sendRendered` takes it in `items`.
+fn item(key: &str, e: &Entry) -> Value {
+    let mut parts = json!({ "text": e.text });
+    if let Some(h) = &e.html {
+        parts["html"] = json!(h);
+    }
+    if !e.images.is_empty() {
+        parts["images"] = e
+            .images
+            .iter()
+            .map(|i| json!({ "cid": i.cid, "filename": i.filename, "mediaType": i.media_type, "data": B64.encode(&i.bytes) }))
+            .collect();
+    }
+    let mut it = json!({ "key": key, "to": e.to, "subject": e.subject, "parts": parts });
+    if !e.cc.is_empty() {
+        it["cc"] = json!(e.cc);
+    }
+    if !e.bcc.is_empty() {
+        it["bcc"] = json!(e.bcc);
+    }
+    if !e.headers.is_empty() {
+        it["headers"] = e.headers.iter().map(|(n, v)| json!([n, v])).collect();
+    }
+    it
+}
+
+/// An error of building the mail of a row at the hand-over: `massmail.render_failed` with the row,
+/// the cause in `cause`; errors of the kernel pass unchanged.
+fn render_failed(e: String, delivery: &str, line: &Value) -> String {
+    let v: Value = serde_json::from_str(&e).unwrap_or(Value::Null);
+    match v.get("error_id").and_then(Value::as_str) {
+        Some(cause) if cause.starts_with("massmail.") => error(
+            "massmail.render_failed",
+            &format!(
+                "the mail of a row cannot be built any more: {}",
+                v.get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or(cause)
+            ),
+            json!({ "delivery": delivery, "line": line, "cause": cause, "hint": "something changed after the approval: set it back, or cancel the mailing; nothing was handed over" }),
+        ),
+        _ => e,
+    }
+}
+
+/// `<error_id>: <description>` of an error `mail` gave for one entry, on one line of at most 2000
+/// bytes.
+fn entry_error(e: &Value) -> String {
+    let text = match e {
+        Value::String(s) => s.clone(),
+        _ => format!(
+            "{}: {}",
+            e.get("error_id")
+                .and_then(Value::as_str)
+                .unwrap_or("mail.error"),
+            e.get("description").and_then(Value::as_str).unwrap_or("")
+        ),
+    };
+    line(&text, 2000)
+}
+
+fn bad_answer(id: &str, what: &str) -> String {
+    error(
+        "massmail.bad_answer",
+        what,
+        json!({ "id": id, "hint": "the module mail answered out of contract; nothing was handed over" }),
+    )
+}
+
+/// `sendBatch {id, limit?}`: hands the next rows of an approved mailing over to `mail`, at most
+/// `limit` (20, also the most), in one call of `mail:sendRendered` in the caller's identity.
+///
+/// 1. The mailing is read in the caller's identity; the caller must be its `dispatcher`, the
+///    person who approved it (`massmail.not_dispatcher`).
+/// 2. It must be `approved` with exactly one approval of its fingerprint (`massmail.not_approved`),
+///    and the sender address of its mailbox must still be the one at the approval
+///    (`massmail.changed`).
+/// 3. The rows of the blocks of 20 the next rows lie in are read as the carrier: they must be
+///    exactly the rows numbered there, each once, match the approval's block fingerprints, and the
+///    next rows must be `rendered` (`massmail.changed` with `seq` or `block`).
+/// 4. The package: the next row, then the following ones while they name the same file (or none),
+///    their sizes stay within 2 097 152 bytes together and the package within `limit`.
+/// 5. Each mail is built again; its parts must match the row's `partsHash` (`massmail.changed`),
+///    and a row that cannot be built any more is `massmail.render_failed`. After 2 seconds the
+///    package ends with the mails built so far (at least one).
+/// 6. `mail:sendRendered` with the mailbox, `campaign` (the mailing's id), `fromName`, `replyTo`,
+///    the header `X-SES-CONFIGURATION-SET` when `sesConfigurationSet` is set, the attachments of
+///    the mailing and the package's file, and one item per row with `key` the id of the row. An
+///    error of the call is passed on unchanged; the order is aborted then and nothing is written.
+/// 7. As the carrier, at the version of the mailing read: `handedSeq` behind the package and
+///    `handedAt`; a row whose entry `mail` refused becomes `failed` with `error`.
+///
+/// Answers `{mailing, status, handed, existing, failed, handedSeq, rows, more, results}`; `handed`
+/// counts the rows whose mail is queued at `mail` (`existing` of them were queued before),
+/// `results` has `{delivery, line, seq}` with `mail`, `messageId` and `sendStatus` (if existing)
+/// or `error` per row. Call it again while `more` is true.
+pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let start = host.now();
+    let id = id_param(params, "give the id of the mailing")?;
+    let limit = limit_param(params, SEND_BATCH, SEND_BATCH)?;
+    for k in ["giveUp", "resume"] {
+        if params.get(k).is_some_and(|v| !v.is_null()) {
+            return Err(bad(
+                k,
+                &format!("{k} is not supported by this version"),
+                "leave it out",
+            ));
+        }
+    }
+    // the caller must be able to read the mailing and be its dispatcher
+    let seen = mailing::load(host, &id, false)?;
+    let me = host.me();
+    if attr_str(&seen.attrs, "dispatcher").as_deref() != Some(me.as_str()) {
+        return Err(error(
+            "massmail.not_dispatcher",
+            "only the person who approved the mailing hands it over",
+            json!({ "id": id, "hint": "the person who approved the mailing calls sendBatch" }),
+        ));
+    }
+    // from here on read as the carrier
+    let m = mailing::load(host, &id, true)?;
+    let a = &m.attrs;
+    if status_of(a) != "approved" {
+        return Err(not_approved(&id, "the mailing is not approved"));
+    }
+    if attr_str(a, "approvedBy") != attr_str(a, "dispatcher") {
+        return Err(not_approved(
+            &id,
+            "the dispatcher is not the person who approved the mailing",
+        ));
+    }
+    let rows = a.get("rows").and_then(Value::as_u64).unwrap_or(0);
+    let found = host.query_as_system(
+        APPROVAL,
+        &json!({ "where": format!("mailingId = '{id}'"), "limit": 2 }),
+    )?;
+    let (approvals, _) = items(&found);
+    if approvals.len() != 1 {
+        return Err(not_approved(
+            &id,
+            "the mailing does not have exactly one approval",
+        ));
+    }
+    let ap = part(&approvals[0], APPROVAL).cloned().unwrap_or_default();
+    let fingerprint = attr_str(&ap, "fingerprint");
+    if fingerprint.is_none() || fingerprint != attr_str(a, "renderedHash") {
+        return Err(not_approved(
+            &id,
+            "the approval is not one of the mailing's fingerprint",
+        ));
+    }
+    let hashes = attr_list(&ap, "rowHashes");
+    if rows == 0 || hashes.len() as u64 != rows.div_ceil(BLOCK) {
+        return Err(not_approved(
+            &id,
+            "the approval does not hold the fingerprints of the rows",
+        ));
+    }
+    match mailing::sender(host, &m, false) {
+        Ok(s) if Some(&s) == attr_str(a, "sender").as_ref() => {}
+        Ok(_) => {
+            return Err(changed(
+                &id,
+                "the sender address of the mailbox changed after the approval",
+                json!({}),
+            ));
+        }
+        Err(_) => {
+            return Err(changed(
+                &id,
+                "the mailbox has no sender address any more",
+                json!({ "mailbox": m.mailbox }),
+            ));
+        }
+    }
+    let handed = handed_of(a);
+    let answer = |handed_seq: u64, results: Vec<Value>, existing: u64, failed: u64| {
+        json!({
+            "mailing": id, "status": "approved", "handed": results.len() as u64 - failed,
+            "existing": existing, "failed": failed, "handedSeq": handed_seq, "rows": rows,
+            "more": handed_seq < rows, "results": results,
+        })
+    };
+    if handed >= rows {
+        return Ok(answer(handed, Vec::new(), 0, 0));
+    }
+
+    // the rows of the blocks the next rows lie in, read as the carrier
+    let end = (handed + limit as u64).min(rows);
+    let (first_block, last_block) = (handed / BLOCK, (end - 1) / BLOCK);
+    let (lo, hi) = (first_block * BLOCK, (last_block + 1) * BLOCK);
+    let mut got = rows_where(
+        host,
+        &format!("mailingId = '{id}' and seq > {lo} and seq <= {hi}"),
+    )?;
+    got.sort_by_key(seq_of);
+    if let Some(s) = first_misfit(&got, lo + 1, hi.min(rows)) {
+        return Err(changed(
+            &id,
+            "the rows of the mailing are not the ones approved",
+            json!({ "seq": s }),
+        ));
+    }
+    for j in first_block..=last_block {
+        let block: Vec<&Value> = got
+            .iter()
+            .filter(|v| (seq_of(v) - 1) / BLOCK == j)
+            .collect();
+        if block_hash(&block) != hashes[j as usize] {
+            return Err(changed(
+                &id,
+                "the rows of a block are not the ones approved",
+                json!({ "block": j + 1, "from": j * BLOCK + 1 }),
+            ));
+        }
+    }
+    for v in &got {
+        let s = seq_of(v);
+        let st = attr_str(&row_attrs(v), "status").unwrap_or_default();
+        let ok = match s {
+            s if s <= handed => st == "rendered" || st == "failed",
+            s if s <= end => st == "rendered",
+            _ => true,
+        };
+        if !ok {
+            return Err(changed(
+                &id,
+                "a row is not in the state it was approved in",
+                json!({ "seq": s, "status": st }),
+            ));
+        }
+    }
+
+    // the package: rows with the same file, within the size limit
+    let candidates: Vec<&Value> = got
+        .iter()
+        .filter(|v| (handed + 1..=end).contains(&seq_of(v)))
+        .collect();
+    let file = |v: &Value| attr_str(&row_attrs(v), "file");
+    let bytes = |v: &Value| {
+        row_attrs(v)
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize
+    };
+    let mut package = vec![candidates[0]];
+    let mut size = bytes(candidates[0]);
+    for v in &candidates[1..] {
+        if file(v) != file(candidates[0]) || size + bytes(v) > MAX_ENTRY_BYTES {
+            break;
+        }
+        size += bytes(v);
+        package.push(v);
+    }
+
+    // every mail built again, as the carrier, and compared with what was checked
+    let t = mailing::template(&m).map_err(|e| render_failed(e, "", &Value::Null))?;
+    let inp = entry::inputs(host, &m, true)?;
+    let mut built: Vec<(&Value, Entry)> = Vec::new();
+    for v in package {
+        if !built.is_empty() && (host.now() - start).num_milliseconds() >= SEND_BUDGET_MS {
+            break;
+        }
+        let did = row_id(v);
+        let ra = row_attrs(v);
+        let line = ra.get("line").cloned().unwrap_or(Value::Null);
+        let e = entry::build(host, &m, &t, &inp, &delivery_values(&ra), &did)
+            .map_err(|e| render_failed(e, &did, &line))?;
+        if attr_str(&ra, "partsHash").as_deref() != Some(e.parts_hash.as_str()) {
+            return Err(changed(
+                &id,
+                "the mail of a row is not the one checked before the approval",
+                json!({ "delivery": did, "line": line, "seq": seq_of(v) }),
+            ));
+        }
+        built.push((v, e));
+    }
+
+    // the hand-over: one call in the caller's identity
+    let mut call = json!({
+        "mailbox": m.mailbox,
+        "campaign": id,
+        "items": built.iter().map(|(v, e)| item(&row_id(v), e)).collect::<Vec<_>>(),
+    });
+    if let Some(n) = attr_str(a, "fromName") {
+        call["fromName"] = json!(n);
+    }
+    let reply_to = attr_list(a, "replyTo");
+    if !reply_to.is_empty() {
+        call["replyTo"] = json!(reply_to);
+    }
+    if let Some(set) = attr_str(a, "sesConfigurationSet") {
+        call["headers"] = json!([[HEADER_SES_CONFIGURATION_SET, set]]);
+    }
+    let attachments: Vec<&str> = built[0]
+        .1
+        .attachments
+        .iter()
+        .map(|f| f.id.as_str())
+        .collect();
+    if !attachments.is_empty() {
+        call["attachments"] = json!(attachments);
+    }
+    let reply = host.call("mail:sendRendered", &call)?;
+    let results = reply
+        .get("results")
+        .and_then(Value::as_array)
+        .filter(|r| r.len() == built.len())
+        .ok_or_else(|| bad_answer(&id, "the answer of mail has not one result per entry"))?;
+
+    // the pointer behind the package, and the rows mail refused
+    let mut ops = Vec::new();
+    let mut out = Vec::new();
+    let (mut existing, mut failed) = (0u64, 0u64);
+    for ((v, _), r) in built.iter().zip(results) {
+        let did = row_id(v);
+        let mut res =
+            json!({ "delivery": did, "line": row_attrs(v).get("line"), "seq": seq_of(v) });
+        if let Some(e) = r.get("error").filter(|e| !e.is_null()) {
+            failed += 1;
+            ops.push(json!({ "op": "update", "id": did, "types": { DELIVERY: { "status": "failed", "error": entry_error(e) } } }));
+            res["error"] = e.clone();
+        } else if let Some(mail) = r.get("id").and_then(Value::as_str) {
+            res["mail"] = json!(mail);
+            res["messageId"] = r.get("messageId").cloned().unwrap_or(Value::Null);
+            if r.get("existing").and_then(Value::as_bool) == Some(true) {
+                existing += 1;
+                res["sendStatus"] = r.get("sendStatus").cloned().unwrap_or(Value::Null);
+            }
+        } else {
+            return Err(bad_answer(
+                &id,
+                "a result of mail is neither a mail nor an error",
+            ));
+        }
+        out.push(res);
+    }
+    let last = seq_of(built[built.len() - 1].0);
+    ops.push(json!({ "op": "update", "id": id, "types": { MAILING: {
+        "handedSeq": last, "handedAt": stamp(host.now()) } } }));
+    order_expecting(host, &id, &version_of(&m.view), ops)?;
+    Ok(answer(last, out, existing, failed))
+}

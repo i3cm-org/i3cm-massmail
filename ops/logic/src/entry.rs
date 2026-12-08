@@ -5,7 +5,7 @@
 //! builds the parts (HTML, text, images); it has no I/O, clock or randomness, so the same inputs
 //! give the same parts. The entry adds the recipients, the headers, the attachments of the call
 //! and two numbers: its size as `mail` counts it, and `partsHash`, the fingerprint of everything
-//! the mail is made of.
+//! the mail is made of. `sendBatch` hands the entry over as it is built here.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -222,8 +222,6 @@ pub(crate) struct Entry {
     pub text: String,
     pub images: Vec<InlineImage>,
     /// Headers of the entry (`items[].headers`).
-    // part of `parts_hash` now; handed to `mail` with the entry once the hand-over is built
-    #[allow(dead_code)]
     pub headers: Vec<(String, String)>,
     /// Attachments of the call: those of the mailing, then the file of the row.
     pub attachments: Vec<Attached>,
@@ -352,7 +350,15 @@ pub(crate) fn build(
     }
     let mut headers = Vec::new();
     // the order of the headers is part of `partsHash`: tags first, then the original recipients
-    if attr_str(a, "sesConfigurationSet").is_some() {
+    if let Some(set) = attr_str(a, "sesConfigurationSet") {
+        // the header of the call (`X-SES-CONFIGURATION-SET`) is not part of the entry, but `mail`
+        // refuses the whole call for it: a row fails here instead
+        if set.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(render_failed(
+                "sesConfigurationSet holds a control character",
+                "give the name of the configuration set on one line",
+            ));
+        }
         if let Some(v) = [m.id.as_str(), key].into_iter().find(|v| !tag_value_ok(v)) {
             return Err(render_failed(
                 &format!("`{v}` cannot be the value of an SES tag"),

@@ -45,9 +45,8 @@ export class Asset {
  * is left out. `attachmentColumn`: the name of an asset (role `file`) to attach. With
  * `redirectTo` every mail goes to that one address instead, its subject marked `[TEST to …]`.
  * `sesConfigurationSet` adds the header `X-SES-MESSAGE-TAGS` to every mail, with the tags
- * `massmail-mailing` and `massmail-delivery`, which name the mailing and the row of a mail; the
- * header `X-SES-CONFIGURATION-SET` with its value is to go with each package handed to `mail`
- * once the hand-over is built.
+ * `massmail-mailing` and `massmail-delivery`, which name the mailing and the row of a mail, and
+ * the header `X-SES-CONFIGURATION-SET` with its value to each package handed to `mail`.
  * `maxMailSizeKb` (1 to 2048, default 2048) limits one mail as the module `mail` counts it.
  *
  * `status`: `draft` (template and list may still change; mails are checked), `rendering` (a
@@ -59,13 +58,16 @@ export class Asset {
  * The list is loaded in portions: `loaded` counts the rows created so far (complete when it is
  * `rows`), `listOptions` keeps, as JSON, the reading options of the list and the column settings
  * (`toColumns`, `ccColumns`, `bccColumns`, `skipColumn`, `attachmentColumn`) of the first call;
- * while the list is being loaded these columns cannot change. Reserved for handing an approved
- * mailing over to the module `mail`, and not set yet: `dispatcher` (the account that hands it
- * over), `sender` (the sender address at the approval), `handedSeq` and `handedAt` (how far the
- * rows are handed over), `generator` (the time order that hands them over). The state attributes
+ * while the list is being loaded these columns cannot change. When it is
+ * approved, `dispatcher` is the account of the person who approved it, the only one that hands
+ * it over (`sendBatch`; `mail` checks it as well), and `sender` the sender address of the mailbox
+ * at that time; `handedSeq` says how far the rows are handed over (every row up to this `seq` is
+ * handed over or failed) and `handedAt` when; `status` stays `approved` while and after the rows
+ * are handed over, and all are when `handedSeq` is `rows`. Reserved, not set yet: `generator`
+ * (the time order that is to hand the rows over). The state attributes
  * (`status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`, `approvedAt`, `dispatcher`,
  * `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`, `listOptions`, `handedSeq`,
- * `handedAt`, `generator`) are written by the module only; an approved or cancelled mailing does not change.
+ * `handedAt`, `generator`) are written by the module only; otherwise an approved or cancelled mailing does not change.
  */
 @ns("massmail")
 @hasContent()
@@ -125,8 +127,9 @@ export class Mailing {
  *
  * `status`: `pending` → `rendered` (checked: `subject`, `bytes` as `mail` counts them,
  * `warnings`, `file` the normalized name of the file the row attaches, `partsHash` the fingerprint
- * of everything its mail is made of) or `renderFailed` (`renderError`). `failed` is a row `mail`
- * refused when it was handed over (`error`).
+ * of everything its mail is made of) or `renderFailed` (`renderError`). A row handed over stays
+ * `rendered` (its mail is the `mail:Mail` with `campaign` the mailing's id and `campaignKey` the
+ * row's id); `failed` is a row `mail` refused when it was handed over (`error`).
  */
 @ns("massmail")
 export class Delivery {
@@ -146,11 +149,15 @@ export class Delivery {
 }
 
 /**
- * The confirmation that a mailing may be sent: by whom (the creator), when, how many mails and
- * the fingerprint they were checked with. Created by `approve` in the approver's identity, so the
- * right to create it is the right to approve. `mailing` is a plain reference, not a part: the
- * rights on an approval come from its room only, and it stays as a record when its mailing is
- * deleted (`mailingId`).
+ * The confirmation that a mailing may be sent: by whom (the creator), when (`at`), how many mails
+ * (`count`) and the fingerprint they were checked with (`fingerprint`). `rowHashes` binds it to the
+ * rows: the rows in the order of `seq` form blocks of 20, and `rowHashes[j]` is the SHA-256 (hex)
+ * of the canonical JSON of `[seq, id, partsHash]` of each row of block j+1; `sendBatch` compares
+ * the blocks it hands over with them. Created by `approve` in the approver's identity, so the
+ * right to create it is the right to approve; it stands only together with the state `approve`
+ * writes at the mailing, and nobody but the module changes or deletes it (hook `checkApproval`).
+ * `mailing` is a plain reference, not a part: the rights on an approval come from its room only,
+ * and it stays as a record when its mailing is deleted (`mailingId`).
  */
 @ns("massmail")
 export class Approval {
@@ -158,5 +165,6 @@ export class Approval {
   count!: Int;
   fingerprint?: string;
   at!: DateTime;
+  rowHashes!: string[];
   mailing?: Ref<Mailing, "approvals">;
 }

@@ -17,27 +17,36 @@
 //!    the entry each row would hand to the module `mail` (`entry`, with the kernel's mail merge
 //!    `i3cm_text::merge`) and records at the row whether it can be sent, its size and the
 //!    fingerprint of its parts. It stores no message.
-//! 5. `approve` is the confirmation of a person: only when every row was checked and none
-//!    failed, with the number of mails the approver saw, by a person allowed to approve (profile
-//!    `approver`; with `fourEyes` not the author). The state of a mailing (`status`, `createdBy`,
-//!    `renderedHash`, `approvedBy`, …) is written by the module only: the hook `checkMailing`
-//!    refuses it to everyone else, and a mailing past `rendering` cannot be changed at all.
+//! 5. `approve` is the confirmation of a person: only when the list is loaded, every row was
+//!    checked and none failed, with the number of mails the approver saw, by a person allowed to
+//!    approve (profile `approver`; with `fourEyes` not the author) who may create mails in the
+//!    mailbox's room at `mail`. It records the fingerprints of the rows in blocks of 20
+//!    (`rowHashes`) at the approval and makes the approver the mailing's `dispatcher`. The state
+//!    of a mailing (`status`, `createdBy`, `renderedHash`, `approvedBy`, …) is written by the
+//!    module only: the hook `checkMailing` refuses it to everyone else, and a mailing past
+//!    `rendering` cannot be changed at all. The hook `checkApproval` lets an approval stand only
+//!    together with the state `approve` writes.
+//! 6. `sendBatch` (`dispatch`), called by the person who approved, hands the next rows over to
+//!    `mail:sendRendered` in one package and moves the pointer `handedSeq` behind them, in the
+//!    same order of the kernel; before that it checks the rows against the approval and builds
+//!    every mail again, and nothing goes out that differs from what was approved.
 //!
-//! Handing an approved mailing over to `mail:sendRendered` is not built yet; the module never
-//! sends itself. `cancel` stops a mailing; `progress` counts its rows by state.
+//! The module never sends itself. `cancel` stops a mailing; `progress` counts its rows by state.
 //!
-//! Errors are JSON strings made by `error`, with an HTTP `status`; errors of the kernel are passed
-//! on unchanged.
+//! Errors are JSON strings made by `error`, with an HTTP `status`; errors of the kernel and of
+//! `mail` are passed on unchanged.
 
+pub mod dispatch;
 pub mod entry;
 pub mod mailing;
 pub mod recipients;
 
 use serde_json::{Map, Value, json};
 
+pub use dispatch::send_batch;
 pub use mailing::{
-    approve, cancel, check_mailing, check_row, create_mailing, load_recipients, preview, progress,
-    render_batch,
+    approve, cancel, check_approval, check_mailing, check_row, create_mailing, load_recipients,
+    preview, progress, render_batch,
 };
 
 pub const MAILING: &str = "massmail:Mailing";
@@ -110,7 +119,8 @@ pub fn status(id: &str) -> u16 {
         | "massmail.mailing_fixed"
         | "massmail.not_approved"
         | "massmail.loading"
-        | "massmail.module_only" => 409,
+        | "massmail.module_only"
+        | "massmail.not_sender" => 409,
         "massmail.human_required" => 403,
         "massmail.not_a_mailing"
         | "massmail.not_dispatcher"
@@ -126,6 +136,7 @@ pub fn status(id: &str) -> u16 {
         | "massmail.no_sender"
         | "massmail.bad_address"
         | "massmail.no_recipient" => 422,
+        "massmail.bad_answer" => 502,
         _ => 400,
     }
 }

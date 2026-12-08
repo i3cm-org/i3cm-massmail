@@ -1601,6 +1601,17 @@ fn the_declaration_fits_kernel_0_12() {
         assert!(module.contains(&line), "no hook {line}");
     }
     assert!(module.contains("{ name: \"checkRow\", impersonates: [\"system\"], hookOnly: true }"));
+    // the approval: its row fingerprints, the hook checkApproval, and sendBatch
+    assert!(approval.contains("rowHashes!: string[]"), "{approval}");
+    for line in [
+        "{ type: \"massmail:Approval\", on: \"create\", phase: \"commit\", op: \"checkApproval\" }",
+        "{ type: \"massmail:Approval\", on: \"update\", phase: \"before\", op: \"checkApproval\" }",
+        "{ type: \"massmail:Approval\", on: \"delete\", phase: \"before\", op: \"checkApproval\" }",
+        "{ name: \"checkApproval\", impersonates: [\"system\"], hookOnly: true }",
+        "{ name: \"sendBatch\", impersonates: [\"system\"] }",
+    ] {
+        assert!(module.contains(line), "no {line}");
+    }
 }
 
 // The fake kernel itself: what later tests rely on.
@@ -1863,5 +1874,1097 @@ fn fake_generators_clock_and_cancel() {
     assert_eq!(
         err_id(&h.call("mail:nope", &json!({})).unwrap_err()),
         "module.unknown_operation"
+    );
+}
+
+// Approval and hand-over.
+
+/// A mailing with the list `csv` loaded, set up by `setup` (assets) before its mails are checked,
+/// checked completely and approved by the author.
+fn approved_with(h: &Fake, params: &Value, csv: &str, setup: impl Fn(&Fake, &str)) -> String {
+    let id = create_mailing(h, params).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    setup(h, &id);
+    let up = h.upload(csv.as_bytes());
+    let mut r = load_recipients(h, &json!({ "id": id, "upload": up })).unwrap();
+    while r["left"].as_u64().unwrap() > 0 {
+        r = load_recipients(h, &json!({ "id": id })).unwrap();
+    }
+    while render_batch(h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    let n = r["rows"].clone();
+    approve(h, &json!({ "id": id, "count": n })).unwrap();
+    id
+}
+
+/// A mailing of `n` recipients, checked and approved.
+fn approved_n(h: &Fake, n: usize) -> String {
+    approved_with(h, &mailing_params(), &list_of(n), |_, _| {})
+}
+
+/// The row of a mailing with this `seq`.
+fn row_at(h: &Fake, id: &str, seq: u64) -> String {
+    deliveries(h)
+        .into_iter()
+        .find(|d| {
+            let a = h.attrs(d, DELIVERY);
+            a["mailingId"] == json!(id) && a["seq"] == json!(seq)
+        })
+        .unwrap()
+}
+
+/// `sendBatch` as one order, with further parameters.
+fn batch(h: &Fake, id: &str, extra: Value) -> Result<Value, String> {
+    let mut p = json!({ "id": id });
+    for (k, v) in extra.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    h.job(|h| send_batch(h, &p))
+}
+
+/// The keys of the items of every `mail:sendRendered`, call by call.
+fn keys_sent(h: &Fake) -> Vec<Vec<String>> {
+    h.calls_of("mail:sendRendered")
+        .iter()
+        .map(|c| {
+            c["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["key"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+/// An asset with content and file name, linked to the mailing.
+fn file_asset(h: &Fake, id: &str, owner: &str, name: &str, role: &str, bytes: &[u8]) {
+    asset(
+        h,
+        id,
+        owner,
+        "mailing",
+        name,
+        role,
+        bytes,
+        "application/pdf",
+        Some(name),
+    );
+}
+
+#[test]
+fn approve_sets_dispatcher_and_sender_and_fingerprints_the_rows() {
+    let h = Fake::new();
+    let id = rendered(&h);
+    // without the right to create mails at the mailbox: no approval nobody could hand over
+    h.deny("mb1:create@mail:Mail");
+    let e = approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.not_sender");
+    assert_eq!(status("massmail.not_sender"), 409);
+    h.denied.borrow_mut().clear();
+    // the first value that is set decides, even if a later one is an address
+    set_attr(&h, "mb1", "mail:Mailbox", "sendFrom", json!("login"));
+    let e = approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.no_sender");
+    assert_eq!(status("massmail.no_sender"), 422);
+    h.k.borrow_mut()
+        .objects
+        .get_mut("mb1")
+        .unwrap()
+        .parts
+        .get_mut("mail:Mailbox")
+        .unwrap()
+        .remove("sendFrom");
+    assert!(h.of_type(APPROVAL).is_empty());
+    let r = h
+        .job(|h| approve(h, &json!({ "id": id, "count": 2 })))
+        .unwrap();
+    assert_eq!(
+        (r["approved"].as_u64(), r["dispatcher"].as_str()),
+        (Some(2), Some("acct-author")),
+        "{r}"
+    );
+    // the approval and the mailing: two objects (the link is the approval's)
+    assert_eq!(*h.last_writes.borrow(), 2);
+    let m = h.attrs(&id, MAILING);
+    assert_eq!(m["dispatcher"], "acct-author");
+    assert_eq!(m["sender"], "vorstand@example.org");
+    assert_eq!(m["handedSeq"], 0);
+    assert_eq!(m["approvedAt"], m["approvedAt"].clone());
+    let ap = h.attrs(&h.of_type(APPROVAL)[0], APPROVAL);
+    assert_eq!(ap["at"], m["approvedAt"]);
+    assert_eq!(ap["fingerprint"], m["renderedHash"]);
+    // the block of the two rows: [seq, id, partsHash] in the order of seq
+    let rows: Vec<Value> = (1..=2)
+        .map(|s| {
+            let d = row_at(&h, &id, s);
+            json!([s, d, h.attrs(&d, DELIVERY)["partsHash"]])
+        })
+        .collect();
+    assert_eq!(
+        ap["rowHashes"],
+        json!([sha256_hex(Value::Array(rows).to_string().as_bytes())])
+    );
+    // nothing queued, no generator, no row written
+    assert!(h.calls.borrow().is_empty());
+    assert!(h.generator_requests.borrow().is_empty());
+    assert_eq!(by_status(&h, "rendered").len(), 2);
+    assert_eq!(
+        err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
+        "massmail.not_approvable"
+    );
+}
+
+#[test]
+fn approve_refuses_missing_rows_and_a_list_being_loaded() {
+    // a row deleted past the hook
+    let h = Fake::new();
+    let id = with_list(&h, &mailing_params(), &list_of(30));
+    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    let gone = row_at(&h, &id, 12);
+    h.k.borrow_mut().objects.remove(&gone);
+    for count in [29, 30] {
+        let e = approve(&h, &json!({ "id": id, "count": count })).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.changed", "{count}");
+        assert!(e.contains("\"seq\":12"), "{e}");
+    }
+    // a second row under a number that is there
+    let h = Fake::new();
+    let id = with_list(&h, &mailing_params(), &list_of(3));
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    let d = row_at(&h, &id, 2);
+    let a = h.attrs(&d, DELIVERY);
+    h.put("twin", "r1", DELIVERY, Value::Object(a));
+    let e = approve(&h, &json!({ "id": id, "count": 4 })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.changed");
+    // a list being loaded
+    let h = Fake::new();
+    let id = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let up = h.upload(list_of(50).as_bytes());
+    load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
+    let e = approve(&h, &json!({ "id": id, "count": 50 })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.loading");
+    assert!(h.of_type(APPROVAL).is_empty());
+}
+
+#[test]
+fn the_approval_holds_one_fingerprint_per_block_of_20() {
+    for (n, blocks) in [(1, 1), (20, 1), (21, 2), (45, 3)] {
+        let h = Fake::new();
+        let id = approved_n(&h, n);
+        let ap = h.attrs(&h.of_type(APPROVAL)[0], APPROVAL);
+        let hashes = ap["rowHashes"].as_array().unwrap().clone();
+        assert_eq!(hashes.len(), blocks, "{n}");
+        // the last block holds the rows after the last full one
+        let last: Vec<Value> = ((blocks as u64 - 1) * 20 + 1..=n as u64)
+            .map(|s| {
+                let d = row_at(&h, &id, s);
+                json!([s, d, h.attrs(&d, DELIVERY)["partsHash"]])
+            })
+            .collect();
+        assert_eq!(
+            hashes[blocks - 1],
+            json!(sha256_hex(Value::Array(last).to_string().as_bytes())),
+            "{n}"
+        );
+    }
+}
+
+#[test]
+fn send_batch_is_for_the_dispatcher_of_an_approved_mailing() {
+    let h = Fake::new();
+    let id = rendered(&h);
+    // not approved: no dispatcher yet
+    assert_eq!(
+        err_id(&batch(&h, &id, json!({})).unwrap_err()),
+        "massmail.not_dispatcher"
+    );
+    assert_eq!(status("massmail.not_dispatcher"), 404);
+    set_attr(&h, &id, MAILING, "dispatcher", json!("acct-author"));
+    assert_eq!(
+        err_id(&batch(&h, &id, json!({})).unwrap_err()),
+        "massmail.not_approved"
+    );
+    // approved past the module (the hook refuses that in the kernel): no approval
+    for (k, v) in [("status", "approved"), ("approvedBy", "acct-author")] {
+        set_attr(&h, &id, MAILING, k, json!(v));
+    }
+    set_attr(&h, &id, MAILING, "sender", json!("vorstand@example.org"));
+    assert_eq!(
+        err_id(&batch(&h, &id, json!({})).unwrap_err()),
+        "massmail.not_approved"
+    );
+    // approved by the module
+    let h = Fake::new();
+    let id = rendered(&h);
+    approve(&h, &json!({ "id": id, "count": 2 })).unwrap();
+    *h.me.borrow_mut() = "acct-other".into();
+    assert_eq!(
+        err_id(&batch(&h, &id, json!({})).unwrap_err()),
+        "massmail.not_dispatcher"
+    );
+    *h.me.borrow_mut() = "acct-author".into();
+    let ap = h.of_type(APPROVAL)[0].clone();
+    let keep = h.attrs(&ap, APPROVAL);
+    // an approval of another fingerprint, or without the fingerprints of the rows
+    set_attr(&h, &ap, APPROVAL, "fingerprint", json!("x"));
+    assert_eq!(
+        err_id(&batch(&h, &id, json!({})).unwrap_err()),
+        "massmail.not_approved"
+    );
+    set_attr(
+        &h,
+        &ap,
+        APPROVAL,
+        "fingerprint",
+        keep["fingerprint"].clone(),
+    );
+    set_attr(&h, &ap, APPROVAL, "rowHashes", json!([]));
+    assert_eq!(
+        err_id(&batch(&h, &id, json!({})).unwrap_err()),
+        "massmail.not_approved"
+    );
+    set_attr(&h, &ap, APPROVAL, "rowHashes", keep["rowHashes"].clone());
+    // two approvals of the mailing (past the hook)
+    h.put("ap2", "r1", APPROVAL, Value::Object(keep.clone()));
+    assert_eq!(
+        err_id(&batch(&h, &id, json!({})).unwrap_err()),
+        "massmail.not_approved"
+    );
+    h.k.borrow_mut().objects.remove("ap2");
+    // the dispatcher written past the module is not the approver
+    set_attr(&h, &id, MAILING, "approvedBy", json!("acct-other"));
+    assert_eq!(
+        err_id(&batch(&h, &id, json!({})).unwrap_err()),
+        "massmail.not_approved"
+    );
+    set_attr(&h, &id, MAILING, "approvedBy", json!("acct-author"));
+    assert!(h.calls.borrow().is_empty());
+    batch(&h, &id, json!({})).unwrap();
+    assert_eq!(h.calls_of("mail:sendRendered").len(), 1);
+}
+
+#[test]
+fn one_package_moves_the_pointer_and_writes_no_row() {
+    let h = Fake::new();
+    let id = rendered(&h);
+    approve(&h, &json!({ "id": id, "count": 2 })).unwrap();
+    let rows_before: Vec<_> = deliveries(&h)
+        .iter()
+        .map(|d| h.attrs(d, DELIVERY))
+        .collect();
+    let r = batch(&h, &id, json!({})).unwrap();
+    // one object written: the mailing
+    assert_eq!(*h.last_writes.borrow(), 1);
+    assert_eq!(
+        (
+            r["handed"].as_u64(),
+            r["existing"].as_u64(),
+            r["failed"].as_u64(),
+            r["handedSeq"].as_u64(),
+            r["rows"].as_u64(),
+            r["more"].as_bool(),
+            r["status"].as_str()
+        ),
+        (
+            Some(2),
+            Some(0),
+            Some(0),
+            Some(2),
+            Some(2),
+            Some(false),
+            Some("approved")
+        ),
+        "{r}"
+    );
+    let m = h.attrs(&id, MAILING);
+    assert_eq!(
+        (m["handedSeq"].as_u64(), m["status"].as_str()),
+        (Some(2), Some("approved"))
+    );
+    assert!(m["handedAt"].is_string());
+    let rows_after: Vec<_> = deliveries(&h)
+        .iter()
+        .map(|d| h.attrs(d, DELIVERY))
+        .collect();
+    assert_eq!(rows_before, rows_after);
+    // the call
+    let calls = h.calls_of("mail:sendRendered");
+    assert_eq!(calls.len(), 1);
+    let p = &calls[0];
+    assert_eq!(
+        (
+            p["mailbox"].as_str(),
+            p["campaign"].as_str(),
+            p["fromName"].as_str()
+        ),
+        (Some("mb1"), Some(id.as_str()), Some("Example Club"))
+    );
+    assert_eq!(
+        p["headers"],
+        json!([["X-SES-CONFIGURATION-SET", "massmail"]])
+    );
+    assert!(p.get("attachments").is_none());
+    let items = p["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for (i, it) in items.iter().enumerate() {
+        let d = row_at(&h, &id, i as u64 + 1);
+        let a = h.attrs(&d, DELIVERY);
+        assert_eq!(it["key"], json!(d));
+        assert_eq!(it["subject"], a["subject"]);
+        assert!(it["parts"]["text"].is_string() && it["parts"]["html"].is_string());
+        // the image as base64 of its bytes
+        let img = &it["parts"]["images"][0];
+        assert_eq!(img["mediaType"], "image/png");
+        assert_eq!(
+            B64.decode(img["data"].as_str().unwrap()).unwrap(),
+            ex("letterhead/logo.png")
+        );
+        // the tags: exactly campaign and key of the call
+        assert_eq!(
+            it["headers"],
+            json!([[
+                "X-SES-MESSAGE-TAGS",
+                format!("massmail-mailing={id}, massmail-delivery={d}")
+            ]])
+        );
+        for v in [id.as_str(), d.as_str()] {
+            assert!(entry::tag_value_ok(v) && !v.contains('|'), "{v}");
+        }
+        // the result names the mail
+        assert_eq!(r["results"][i]["delivery"], json!(d));
+        assert_eq!(r["results"][i]["seq"], i as u64 + 1);
+        assert!(r["results"][i]["mail"].is_string() && r["results"][i]["messageId"].is_string());
+    }
+    let bob = &items[1];
+    assert_eq!(bob["to"], json!(["bob@example.org"]));
+    assert_eq!(bob["cc"], json!(["carla@example.org", "dora@example.org"]));
+    assert!(items[0].get("cc").is_none());
+    assert_eq!(h.k.borrow().mails.len(), 2);
+    // all handed over: nothing more, mail is not called
+    let r = batch(&h, &id, json!({})).unwrap();
+    assert_eq!(
+        (r["more"].as_bool(), r["handed"].as_u64()),
+        (Some(false), Some(0))
+    );
+    assert_eq!(h.calls_of("mail:sendRendered").len(), 1);
+    assert_eq!(*h.last_writes.borrow(), 0);
+    // the rows count as handed over
+    let p = progress(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(
+        (
+            p["handedSeq"].as_u64(),
+            p["handed"].as_u64(),
+            p["dispatcher"].as_str()
+        ),
+        (Some(2), Some(2), Some("acct-author")),
+        "{p}"
+    );
+}
+
+#[test]
+fn send_batch_limits_its_package() {
+    let h = Fake::new();
+    let id = approved_n(&h, 45);
+    for bad in [json!(21), json!(0), json!("5")] {
+        assert_eq!(
+            err_id(&batch(&h, &id, json!({ "limit": bad })).unwrap_err()),
+            "massmail.bad_params",
+            "{bad}"
+        );
+    }
+    for k in ["giveUp", "resume"] {
+        assert_eq!(
+            err_id(&batch(&h, &id, json!({ k: true })).unwrap_err()),
+            "massmail.bad_params"
+        );
+    }
+    assert!(h.calls.borrow().is_empty());
+    // 20 by default, fewer if asked
+    assert_eq!(batch(&h, &id, json!({})).unwrap()["handedSeq"], 20);
+    assert_eq!(
+        batch(&h, &id, json!({ "limit": 7 })).unwrap()["handedSeq"],
+        27
+    );
+    let r = batch(&h, &id, json!({})).unwrap();
+    assert_eq!(
+        (r["handedSeq"].as_u64(), r["more"].as_bool()),
+        (Some(45), Some(false))
+    );
+    let sizes: Vec<usize> = keys_sent(&h).iter().map(Vec::len).collect();
+    assert_eq!(sizes, vec![20, 7, 18]);
+    // every row once, in the order of seq
+    let all: Vec<String> = keys_sent(&h).concat();
+    let want: Vec<String> = (1..=45).map(|s| row_at(&h, &id, s)).collect();
+    assert_eq!(all, want);
+
+    // an attachment of 400 KB goes with every mail: at most 3 per package (2 097 152 bytes)
+    let h = Fake::new();
+    let id = approved_with(&h, &mailing_params(), &list_of(7), |h, id| {
+        file_asset(
+            h,
+            "att1",
+            id,
+            "agenda.pdf",
+            "attachment",
+            &vec![7u8; 400_000],
+        );
+    });
+    while batch(&h, &id, json!({})).unwrap()["more"] == true {}
+    let sizes: Vec<usize> = keys_sent(&h).iter().map(Vec::len).collect();
+    assert_eq!(sizes, vec![3, 3, 1]);
+    for c in h.calls_of("mail:sendRendered") {
+        assert_eq!(c["attachments"], json!(["att1"]));
+    }
+    let bytes = h.attrs(&row_at(&h, &id, 1), DELIVERY)["bytes"]
+        .as_u64()
+        .unwrap() as usize;
+    assert!(
+        3 * bytes <= MAIL_MAX_BYTES && 4 * bytes > MAIL_MAX_BYTES,
+        "{bytes}"
+    );
+
+    // the time budget ends a package early, with at least one mail
+    let h = Fake::new();
+    let id = approved_n(&h, 10);
+    h.set_tick(chrono::Duration::seconds(1));
+    let r = batch(&h, &id, json!({})).unwrap();
+    assert_eq!(r["handedSeq"], 2, "{r}");
+    h.set_tick(chrono::Duration::seconds(5));
+    let r = batch(&h, &id, json!({})).unwrap();
+    assert_eq!(r["handedSeq"], 3, "{r}");
+}
+
+#[test]
+fn a_package_holds_rows_of_one_file() {
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["attachmentColumn"] = json!("datei");
+    let csv = format!(
+        "{HEADER};datei\na@example.org;;A;N;;1;a.pdf\nb@example.org;;B;N;;1;b.pdf\nc@example.org;;C;N;;1;\nd@example.org;;D;N;;1;a.pdf\ne@example.org;;E;N;;1;b.pdf\n"
+    );
+    let id = approved_with(&h, &p, &csv, |h, id| {
+        file_asset(h, "fa", id, "a.pdf", "file", b"%PDF a");
+        file_asset(h, "fb", id, "b.pdf", "file", b"%PDF b");
+        file_asset(h, "att", id, "agenda.pdf", "attachment", b"%PDF agenda");
+    });
+    while batch(&h, &id, json!({})).unwrap()["more"] == true {}
+    let calls = h.calls_of("mail:sendRendered");
+    let shape: Vec<(usize, Value)> = calls
+        .iter()
+        .map(|c| {
+            (
+                c["items"].as_array().unwrap().len(),
+                c["attachments"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            (1, json!(["att"])),
+            (2, json!(["att", "fa"])),
+            (2, json!(["att", "fb"])),
+        ]
+    );
+    // the rows of one package name the same file
+    for c in &calls {
+        let files: Vec<Value> = c["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                h.attrs(i["key"].as_str().unwrap(), DELIVERY)
+                    .get("file")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            })
+            .collect();
+        assert!(files.windows(2).all(|w| w[0] == w[1]), "{files:?}");
+    }
+}
+
+#[test]
+fn a_test_mailing_keeps_its_tags() {
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["redirectTo"] = json!("test@example.org");
+    let id = approved_with(
+        &h,
+        &p,
+        &String::from_utf8(ex("recipients.csv")).unwrap(),
+        |_, _| {},
+    );
+    batch(&h, &id, json!({})).unwrap();
+    let it = &h.calls_of("mail:sendRendered")[0]["items"][1];
+    let d = row_at(&h, &id, 2);
+    assert_eq!(it["to"], json!(["test@example.org"]));
+    assert!(it.get("cc").is_none());
+    assert!(
+        it["subject"]
+            .as_str()
+            .unwrap()
+            .starts_with("[TEST to bob@example.org, carla@example.org, dora@example.org] ")
+    );
+    assert_eq!(
+        it["headers"],
+        json!([
+            [
+                "X-SES-MESSAGE-TAGS",
+                format!("massmail-mailing={id}, massmail-delivery={d}")
+            ],
+            [
+                "X-Massmail-Original-Recipients",
+                "bob@example.org, carla@example.org, dora@example.org"
+            ]
+        ])
+    );
+    // without sesConfigurationSet neither the header of the call nor the tags
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["sesConfigurationSet"] = Value::Null;
+    let id = approved_with(
+        &h,
+        &p,
+        &String::from_utf8(ex("recipients.csv")).unwrap(),
+        |_, _| {},
+    );
+    batch(&h, &id, json!({})).unwrap();
+    let c = &h.calls_of("mail:sendRendered")[0];
+    assert!(c.get("headers").is_none());
+    assert!(
+        c["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i.get("headers").is_none())
+    );
+}
+
+#[test]
+fn results_of_mail_fail_rows_and_count_existing_mails() {
+    // an entry mail refused: that row fails, the pointer moves over the whole package
+    let h = Fake::new();
+    let id = approved_n(&h, 3);
+    h.answer(
+        "mail:sendRendered",
+        Ok(json!({ "results": [
+            { "id": "mailA", "messageId": "a@x" },
+            { "error": { "error_id": "mail.item_too_large", "description": "the item is larger than 2 097 152 bytes", "status": 400 } },
+            { "id": "mailC", "messageId": "c@x" },
+        ] })),
+    );
+    let r = batch(&h, &id, json!({})).unwrap();
+    assert_eq!(
+        (
+            r["handed"].as_u64(),
+            r["failed"].as_u64(),
+            r["handedSeq"].as_u64()
+        ),
+        (Some(2), Some(1), Some(3)),
+        "{r}"
+    );
+    assert_eq!(*h.last_writes.borrow(), 2);
+    let a = h.attrs(&row_at(&h, &id, 2), DELIVERY);
+    assert_eq!(a["status"], "failed");
+    assert_eq!(
+        a["error"],
+        "mail.item_too_large: the item is larger than 2 097 152 bytes"
+    );
+    assert_eq!(r["results"][1]["error"]["error_id"], "mail.item_too_large");
+    assert_eq!(r["results"][0]["mail"], "mailA");
+    assert_eq!(by_status(&h, "failed").len(), 1);
+    let p = progress(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(
+        (
+            p["handedSeq"].as_u64(),
+            p["handed"].as_u64(),
+            p["deliveries"]["failed"].as_u64(),
+            p["deliveries"]["rendered"].as_u64()
+        ),
+        (Some(3), Some(2), Some(1), Some(2)),
+        "{p}"
+    );
+
+    // a key queued before (the dispatcher called mail directly): existing, no row written
+    let h = Fake::new();
+    let id = approved_n(&h, 2);
+    let first = row_at(&h, &id, 1);
+    let own = h
+        .call(
+            "mail:sendRendered",
+            &json!({ "mailbox": "mb1", "campaign": id, "items": [{ "key": first, "to": ["x@example.org"], "subject": "own", "parts": { "text": "own" } }] }),
+        )
+        .unwrap();
+    let r = batch(&h, &id, json!({})).unwrap();
+    assert_eq!(
+        (
+            r["handed"].as_u64(),
+            r["existing"].as_u64(),
+            r["handedSeq"].as_u64()
+        ),
+        (Some(2), Some(1), Some(2)),
+        "{r}"
+    );
+    assert_eq!(r["results"][0]["mail"], own["results"][0]["id"]);
+    assert_eq!(r["results"][0]["sendStatus"], "queued");
+    assert_eq!(*h.last_writes.borrow(), 1);
+    assert_eq!(by_status(&h, "rendered").len(), 2);
+
+    // an answer without one result per entry
+    let h = Fake::new();
+    let id = approved_n(&h, 2);
+    for wrong in [
+        json!({ "results": [{ "id": "m" }] }),
+        json!({}),
+        json!({ "results": [{ "id": "m" }, {}] }),
+    ] {
+        h.answer("mail:sendRendered", Ok(wrong.clone()));
+        let e = batch(&h, &id, json!({})).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.bad_answer", "{wrong}");
+    }
+    assert_eq!(status("massmail.bad_answer"), 502);
+    assert_eq!(h.attrs(&id, MAILING)["handedSeq"], 0);
+}
+
+#[test]
+fn a_failed_call_changes_nothing_and_is_repeated_with_the_same_keys() {
+    let h = Fake::new();
+    let id = approved_n(&h, 5);
+    let before = h.attrs(&id, MAILING);
+    h.answer(
+        "mail:sendRendered",
+        Err(error("module.timeout", "too slow", json!({}))),
+    );
+    let e = batch(&h, &id, json!({})).unwrap_err();
+    assert_eq!(err_id(&e), "module.timeout");
+    assert_eq!(h.attrs(&id, MAILING), before);
+    assert_eq!(by_status(&h, "rendered").len(), 5);
+    assert!(h.k.borrow().mails.is_empty());
+    batch(&h, &id, json!({})).unwrap();
+    let keys = keys_sent(&h);
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1]);
+    assert_eq!(h.k.borrow().mails.len(), 5);
+}
+
+#[test]
+fn a_mailing_changed_meanwhile_fails_the_order() {
+    let h = Fake::new();
+    let id = approved_n(&h, 3);
+    let m = id.clone();
+    // a second order writes the mailing while the call runs
+    h.during_call("mail:sendRendered", move |h| {
+        h.k.borrow_mut().objects.get_mut(&m).unwrap().version += 1;
+    });
+    let e = batch(&h, &id, json!({})).unwrap_err();
+    assert_eq!(err_id(&e), "version.changed");
+    // undone, the mails as well
+    assert!(h.k.borrow().mails.is_empty());
+    assert_eq!(h.attrs(&id, MAILING)["handedSeq"], 0);
+}
+
+#[test]
+fn a_change_after_the_approval_hands_nothing_over() {
+    let attachment = |h: &Fake, id: &str| {
+        file_asset(h, "att1", id, "agenda.pdf", "attachment", b"%PDF agenda");
+    };
+    let fresh = || {
+        let h = Fake::new();
+        let id = approved_with(
+            &h,
+            &mailing_params(),
+            &String::from_utf8(ex("recipients.csv")).unwrap(),
+            attachment,
+        );
+        (h, id)
+    };
+    type Change<'a> = (&'a str, Box<dyn Fn(&Fake)>);
+    let changes: Vec<Change> = vec![
+        (
+            "letterhead",
+            Box::new(|h| {
+                set_attr(
+                    h,
+                    "lh1",
+                    LETTERHEAD,
+                    "html",
+                    json!("<html><body><p>neu</p>{{ content }}</body></html>"),
+                )
+            }),
+        ),
+        (
+            "image",
+            Box::new(|h| {
+                let mut png = ex("letterhead/logo.png");
+                png.push(0);
+                h.k.borrow_mut().objects.get_mut("as0").unwrap().content =
+                    Some((png, "image/png".into()));
+            }),
+        ),
+        (
+            "attachment",
+            Box::new(|h| {
+                h.k.borrow_mut().objects.get_mut("att1").unwrap().content =
+                    Some((b"%PDF other".to_vec(), "application/pdf".into()));
+            }),
+        ),
+        (
+            "sender",
+            Box::new(|h| {
+                set_attr(
+                    h,
+                    "mb1",
+                    "mail:Mailbox",
+                    "sendFrom",
+                    json!("news@example.org"),
+                )
+            }),
+        ),
+        (
+            "no sender",
+            Box::new(|h| set_attr(h, "mb1", "mail:Mailbox", "account", json!("login"))),
+        ),
+    ];
+    for (what, change) in changes {
+        let (h, id) = fresh();
+        change(&h);
+        let e = batch(&h, &id, json!({})).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.changed", "{what}: {e}");
+        assert!(h.calls.borrow().is_empty(), "{what}");
+        assert_eq!(h.attrs(&id, MAILING)["handedSeq"], 0, "{what}");
+    }
+    // set back, it goes on
+    let (h, id) = fresh();
+    let keep = h.attrs("lh1", LETTERHEAD)["html"].clone();
+    set_attr(
+        &h,
+        "lh1",
+        LETTERHEAD,
+        "html",
+        json!("<html><body>{{ content }}</body></html>"),
+    );
+    assert_eq!(
+        err_id(&batch(&h, &id, json!({})).unwrap_err()),
+        "massmail.changed"
+    );
+    set_attr(&h, "lh1", LETTERHEAD, "html", keep);
+    batch(&h, &id, json!({})).unwrap();
+}
+
+#[test]
+fn rows_changed_past_the_hook_hand_nothing_over() {
+    let link = |h: &Fake, d: &str, id: &str| {
+        h.k.borrow_mut()
+            .objects
+            .get_mut(d)
+            .unwrap()
+            .refs
+            .insert("mailing".into(), vec![id.into()]);
+    };
+    type Tamper<'a> = (&'a str, Box<dyn Fn(&Fake, &str)>);
+    let tampers: Vec<Tamper> = vec![
+        (
+            "deleted",
+            Box::new(|h, id| {
+                let d = row_at(h, id, 5);
+                h.k.borrow_mut().objects.remove(&d);
+            }),
+        ),
+        (
+            "second row under a number",
+            Box::new(move |h, id| {
+                let a = h.attrs(&row_at(h, id, 7), DELIVERY);
+                h.put("twin", "r1", DELIVERY, Value::Object(a));
+                link(h, "twin", id);
+            }),
+        ),
+        (
+            "replaced under the same number with a matching partsHash",
+            Box::new(move |h, id| {
+                let gone = row_at(h, id, 3);
+                let mut a = h.attrs(&gone, DELIVERY);
+                h.k.borrow_mut().objects.remove(&gone);
+                let mut values: Value =
+                    serde_json::from_str(a["values"].as_str().unwrap()).unwrap();
+                values["to"] = json!("someone.else@example.org");
+                let row: recipients::Row = values
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+                    .collect();
+                let m = mailing::load(h, id, true).unwrap();
+                let t = mailing::template(&m).unwrap();
+                let inp = entry::inputs(h, &m, true).unwrap();
+                let e = entry::build(h, &m, &t, &inp, &row, "swapped").unwrap();
+                a.insert("values".into(), json!(values.to_string()));
+                a.insert("partsHash".into(), json!(e.parts_hash));
+                a.insert("bytes".into(), json!(e.size));
+                a.insert("subject".into(), json!(e.subject));
+                h.put("swapped", "r1", DELIVERY, Value::Object(a));
+                link(h, "swapped", id);
+            }),
+        ),
+        (
+            "partsHash replaced",
+            Box::new(|h, id| {
+                set_attr(
+                    h,
+                    &row_at(h, id, 4),
+                    DELIVERY,
+                    "partsHash",
+                    json!("0".repeat(64)),
+                )
+            }),
+        ),
+        (
+            "two rows swapped",
+            Box::new(|h, id| {
+                let (a, b) = (row_at(h, id, 2), row_at(h, id, 3));
+                set_attr(h, &a, DELIVERY, "seq", json!(3));
+                set_attr(h, &b, DELIVERY, "seq", json!(2));
+            }),
+        ),
+    ];
+    for (what, tamper) in &tampers {
+        let h = Fake::new();
+        let id = approved_n(&h, 30);
+        tamper(&h, &id);
+        let e = batch(&h, &id, json!({})).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.changed", "{what}: {e}");
+        assert!(h.calls.borrow().is_empty(), "{what}");
+    }
+    // the same for a row of the block already handed over
+    for (what, tamper) in &tampers {
+        let h = Fake::new();
+        let id = approved_n(&h, 30);
+        batch(&h, &id, json!({ "limit": 10 })).unwrap();
+        tamper(&h, &id);
+        let e = batch(&h, &id, json!({ "limit": 5 })).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.changed", "handed, {what}: {e}");
+        assert_eq!(h.calls_of("mail:sendRendered").len(), 1, "{what}");
+    }
+    // an extra row with a new number is found in its block
+    let h = Fake::new();
+    let id = approved_n(&h, 30);
+    let mut a = h.attrs(&row_at(&h, &id, 30), DELIVERY);
+    a.insert("seq".into(), json!(31));
+    h.put("extra", "r1", DELIVERY, Value::Object(a));
+    link(&h, "extra", &id);
+    batch(&h, &id, json!({})).unwrap();
+    let e = batch(&h, &id, json!({})).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.changed");
+    assert!(e.contains("\"seq\":31"), "{e}");
+    assert_eq!(h.calls_of("mail:sendRendered").len(), 1);
+    // a row no longer rendered
+    let h = Fake::new();
+    let id = approved_n(&h, 3);
+    set_attr(
+        &h,
+        &row_at(&h, &id, 1),
+        DELIVERY,
+        "status",
+        json!("pending"),
+    );
+    assert_eq!(
+        err_id(&batch(&h, &id, json!({})).unwrap_err()),
+        "massmail.changed"
+    );
+}
+
+#[test]
+fn a_package_is_checked_against_every_block_it_comes_from() {
+    let h = Fake::new();
+    let id = approved_n(&h, 45);
+    // the first row fails at mail: before the pointer it does not change the block
+    let mut results =
+        vec![json!({ "error": { "error_id": "mail.bad_params", "description": "x" } })];
+    results
+        .extend((1..15).map(|i| json!({ "id": format!("m{i}"), "messageId": format!("m{i}@x") })));
+    h.answer("mail:sendRendered", Ok(json!({ "results": results })));
+    batch(&h, &id, json!({ "limit": 15 })).unwrap();
+    assert_eq!(h.attrs(&row_at(&h, &id, 1), DELIVERY)["status"], "failed");
+    // seq 16 to 30 cross from block 1 into block 2: a change in either stops the package
+    for (seq, block) in [(3u64, 1u64), (25, 2)] {
+        let d = row_at(&h, &id, seq);
+        let keep = h.attrs(&d, DELIVERY)["partsHash"].clone();
+        set_attr(&h, &d, DELIVERY, "partsHash", json!("f".repeat(64)));
+        let e = batch(&h, &id, json!({ "limit": 15 })).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.changed");
+        assert!(e.contains(&format!("\"block\":{block}")), "{e}");
+        set_attr(&h, &d, DELIVERY, "partsHash", keep);
+    }
+    // read: the two blocks, 40 rows
+    let before = h.reads_of(DELIVERY);
+    let r = batch(&h, &id, json!({ "limit": 15 })).unwrap();
+    assert_eq!(r["handedSeq"], 30);
+    assert_eq!(h.reads_of(DELIVERY) - before, 40);
+    // the last block ends at the last row
+    let before = h.reads_of(DELIVERY);
+    let r = batch(&h, &id, json!({})).unwrap();
+    assert_eq!(
+        (r["handedSeq"].as_u64(), r["more"].as_bool()),
+        (Some(45), Some(false))
+    );
+    assert_eq!(h.reads_of(DELIVERY) - before, 25);
+}
+
+#[test]
+fn parts_hash_is_the_same_when_checked_and_when_handed_over() {
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["attachmentColumn"] = json!("datei");
+    let csv = format!("{HEADER};datei\na@example.org;b@example.org;Ä;N;;1;plan.pdf\n");
+    let id = approved_with(&h, &p, &csv, |h, id| {
+        file_asset(h, "f1", id, "plan.pdf", "file", b"%PDF plan");
+    });
+    let d = row_at(&h, &id, 1);
+    let checked = h.attrs(&d, DELIVERY)["partsHash"].clone();
+    // built again as the carrier, as sendBatch does
+    let m = mailing::load(&h, &id, true).unwrap();
+    let t = mailing::template(&m).unwrap();
+    let inp = entry::inputs(&h, &m, true).unwrap();
+    let row = mailing::delivery_values(&h.attrs(&d, DELIVERY));
+    assert_eq!(
+        json!(entry::build(&h, &m, &t, &inp, &row, &d).unwrap().parts_hash),
+        checked
+    );
+    batch(&h, &id, json!({})).unwrap();
+    assert_eq!(h.attrs(&id, MAILING)["handedSeq"], 1);
+}
+
+#[test]
+fn after_cancel_nothing_is_handed_over() {
+    let h = Fake::new();
+    let id = approved_n(&h, 30);
+    batch(&h, &id, json!({})).unwrap();
+    let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(
+        (
+            r["status"].as_str(),
+            r["handedSeq"].as_u64(),
+            r["more"].as_bool()
+        ),
+        (Some("cancelled"), Some(20), Some(true)),
+        "{r}"
+    );
+    assert_eq!(*h.last_writes.borrow(), 1);
+    let calls = h.calls.borrow().len();
+    let e = batch(&h, &id, json!({})).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.not_approved");
+    assert_eq!(h.calls.borrow().len(), calls);
+    assert_eq!(h.attrs(&id, MAILING)["handedSeq"], 20);
+    // before any hand-over: nothing more to cancel at mail
+    let h = Fake::new();
+    let id = approved_n(&h, 2);
+    let r = cancel(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(r["more"], false);
+}
+
+fn approval_hook(h: &Fake, on: &str, id: &str) -> Result<Value, String> {
+    check_approval(
+        h,
+        &json!({ "phase": "before", "on": on, "type": APPROVAL, "id": id, "op": { "op": on, "id": id } }),
+    )
+}
+
+// checkApproval: an approval stands only with the state approve writes; nobody but the carrier
+// changes or deletes one.
+#[test]
+fn only_the_module_gives_an_approval() {
+    let h = Fake::new();
+    h.commit_hook(APPROVAL, "create", check_approval);
+    h.hook(APPROVAL, "update", check_approval);
+    h.hook(APPROVAL, "delete", check_approval);
+    let id = rendered(&h);
+    let create = |id: &str, fingerprint: &Value, at: &Value| {
+        json!([
+            { "op": "create", "ref": "a", "room": "r1", "types": { APPROVAL: { "mailingId": id, "count": 2, "fingerprint": fingerprint, "at": at, "rowHashes": [] } } },
+            { "op": "link", "reference": LINK_APPROVAL, "from": "a", "to": id },
+        ])
+    };
+    let fp = h.attrs(&id, MAILING)["renderedHash"].clone();
+    let at = json!("2026-12-04T12:00:00Z");
+    // at a draft
+    let e = h.job(|h| h.order(&create(&id, &fp, &at))).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+    assert!(h.of_type(APPROVAL).is_empty());
+    // the approval of approve passes
+    h.job(|h| approve(h, &json!({ "id": id, "count": 2 })))
+        .unwrap();
+    assert_eq!(h.of_type(APPROVAL).len(), 1);
+    let m = h.attrs(&id, MAILING);
+    // a second one, even matching the mailing
+    let e = h
+        .job(|h| h.order(&create(&id, &m["renderedHash"], &m["approvedAt"])))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+    assert_eq!(h.of_type(APPROVAL).len(), 1);
+    // changing or deleting it: only the carrier
+    let ap = h.of_type(APPROVAL)[0].clone();
+    for ops in [
+        json!([{ "op": "update", "id": ap, "types": { APPROVAL: { "count": 3 } } }]),
+        json!([{ "op": "delete", "id": ap }]),
+    ] {
+        let e = h.job(|h| h.order(&ops)).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.module_only", "{ops}");
+    }
+    assert_eq!(h.attrs(&ap, APPROVAL)["count"], 2);
+    for on in ["update", "delete"] {
+        *h.me.borrow_mut() = CARRIER.into();
+        approval_hook(&h, on, &ap).unwrap();
+        *h.me.borrow_mut() = "acct-other".into();
+        assert_eq!(
+            err_id(&approval_hook(&h, on, &ap).unwrap_err()),
+            "massmail.module_only"
+        );
+    }
+    *h.me.borrow_mut() = "acct-author".into();
+
+    // a mailing in the approved state without an approval (forced past the hooks): an approval
+    // must match it in fingerprint, time and approver
+    let h2 = Fake::new();
+    h2.commit_hook(APPROVAL, "create", check_approval);
+    let id = rendered(&h2);
+    let fp = h2.attrs(&id, MAILING)["renderedHash"].clone();
+    for (k, v) in [
+        ("status", json!("approved")),
+        ("approvedBy", json!("acct-author")),
+        ("approvedAt", at.clone()),
+    ] {
+        set_attr(&h2, &id, MAILING, k, v);
+    }
+    for (fp2, at2, who) in [
+        (json!("other"), at.clone(), "acct-author"),
+        (fp.clone(), json!("2026-12-04T12:00:01Z"), "acct-author"),
+        (fp.clone(), at.clone(), "acct-other"),
+    ] {
+        *h2.me.borrow_mut() = who.into();
+        let e = h2.job(|h| h.order(&create(&id, &fp2, &at2))).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.module_only", "{fp2} {at2} {who}");
+    }
+    *h2.me.borrow_mut() = "acct-author".into();
+    h2.job(|h| h.order(&create(&id, &fp, &at))).unwrap();
+    // without the link to its mailing
+    let h3 = Fake::new();
+    h3.commit_hook(APPROVAL, "create", check_approval);
+    let id = rendered(&h3);
+    for (k, v) in [
+        ("status", json!("approved")),
+        ("approvedBy", json!("acct-author")),
+        ("approvedAt", at.clone()),
+    ] {
+        set_attr(&h3, &id, MAILING, k, v);
+    }
+    let fp = h3.attrs(&id, MAILING)["renderedHash"].clone();
+    let only = json!([create(&id, &fp, &at)[0]]);
+    assert_eq!(
+        err_id(&h3.job(|h| h.order(&only)).unwrap_err()),
+        "massmail.module_only"
     );
 }

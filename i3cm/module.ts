@@ -3,9 +3,9 @@ import type { CarrierDef, FilterDef, HookDef, OperationDef, ProfileDef } from "@
 /**
  * The massmail module: one template sent to every row of a recipient list. The module keeps the
  * mailing, the list, the check of every mail before the approval and the approval by a person;
- * the mails are built with the kernel's mail merge (`i3cm_text::merge`) and are to be handed to
- * the module `mail` (`mail:sendRendered`), which queues, sends and keeps them. It sends nothing
- * itself. Requires `mail` for the mailbox a mailing is sent from.
+ * the mails are built with the kernel's mail merge (`i3cm_text::merge`) and handed over to the
+ * module `mail` (`mail:sendRendered`) by the person who approved, which queues, sends and keeps
+ * them. It sends nothing itself. Requires `mail` for the mailbox a mailing is sent from.
  */
 export const module = { name: "massmail", requires: ["base", "mail"], version: "0.2.0" };
 export const rooms: string[] = ["massmail"];
@@ -33,7 +33,9 @@ export const profiles: Profile[] = [
   /**
    * Approves mailings (`approve` creates a `massmail:Approval` in the approver's identity). Only
    * accounts of persons approve (`massmail.human_required` for agents and drones). With
-   * `fourEyes` on a mailing its author may not approve it, even with this profile.
+   * `fourEyes` on a mailing its author may not approve it, even with this profile. The person
+   * who approves also hands the mails over (`sendBatch`) and needs, at `mail`, read on the
+   * mailbox and the right to create mails in its room (`mail:importer` or `mail:clerk`).
    */
   { name: "approver", assign: "person", includes: ["massmail:reader"], rights: [
     { sign: "+", art: ["create"], types: ["massmail:Approval"], room: "massmail" } ] },
@@ -77,11 +79,18 @@ export const filters: Record<string, FilterDef> = {
  *   the most), and records the result at each, no message (system); call until `left` is 0;
  *   after a change of the mailing a call first only sets up to 50 checked rows back to `pending`
  *   (`restarted`, `left` the rows still to check);
- * - `progress {id}`: rows by status, `loaded` and `checked`;
- * - `approve {id, count}`: only when all rows are checked, none failed, nothing changed and
- *   `count` is their number; creates the approval (caller) and sets the mailing to `approved`
- *   (system); queues nothing;
- * - `cancel {id}`: sets the mailing to `cancelled` (system); rows are not written;
+ * - `progress {id}`: rows by status, `loaded`, `checked`, `handedSeq`, `handed`, `dispatcher`;
+ * - `approve {id, count}`: only when the list is loaded, all rows are checked, none failed,
+ *   nothing changed, `count` is their number, the mailbox has a sender address and the caller
+ *   may create mails in its room at `mail`; creates the approval with the fingerprints of the
+ *   rows (caller) and sets the mailing to `approved` with the caller as `dispatcher` (system);
+ *   queues nothing;
+ * - `sendBatch {id, limit?}`: by the `dispatcher` only; checks the next rows (at most `limit`,
+ *   20, also the most) against the approval, builds their mails again and hands them to
+ *   `mail:sendRendered` in one package (caller), then moves `handedSeq` behind them and marks
+ *   the rows `mail` refused `failed` (system); call until `more` is false;
+ * - `cancel {id}`: sets the mailing to `cancelled` (system); rows are not written, `mail` is not
+ *   called;
  * - `checkMailing` (hook only): for everyone but the carrier, a new mailing is a `draft` created
  *   by the caller; `status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`, `approvedAt`,
  *   `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`, `listOptions`,
@@ -90,7 +99,11 @@ export const filters: Record<string, FilterDef> = {
  *   (`massmail.mailing_fixed`); while the list is being loaded the address columns, `skipColumn`
  *   and `attachmentColumn` cannot change (`massmail.loading`);
  * - `checkRow` (hook only): rows are created, changed and deleted by the module only, in every
- *   state of the mailing (`massmail.module_only`); rows deleted with their mailing run no hook.
+ *   state of the mailing (`massmail.module_only`); rows deleted with their mailing run no hook;
+ * - `checkApproval` (hook only): only the carrier changes or deletes an approval; a new approval
+ *   stands only if, at the end of its order, its mailing is `approved` by the account of the order
+ *   at its `at` with its `fingerprint`, and it is the mailing's only approval
+ *   (`massmail.module_only`).
  *
  * `approve` is for persons only (`base:PersonAccount`, else `massmail.human_required`) who may
  * create a `massmail:Approval` (profile `approver`).
@@ -102,14 +115,18 @@ export const operations: OperationDef[] = [
   { name: "renderBatch", impersonates: ["system"] },
   { name: "progress", impersonates: ["system"] },
   { name: "approve", impersonates: ["system"] },
+  { name: "sendBatch", impersonates: ["system"] },
   { name: "cancel", impersonates: ["system"] },
   { name: "checkMailing", impersonates: ["system"], hookOnly: true },
   { name: "checkRow", impersonates: ["system"], hookOnly: true },
+  { name: "checkApproval", impersonates: ["system"], hookOnly: true },
 ];
 
 /**
  * The state of a mailing is the module's; an approved mailing is fixed (see `checkMailing`). Rows
- * are the module's (see `checkRow`); attaching and detaching the type run the same hooks.
+ * are the module's (see `checkRow`); attaching and detaching the type run the same hooks. An
+ * approval is checked at the end of the order that creates it, against the state of its mailing
+ * (see `checkApproval`).
  */
 export const hooks: HookDef[] = [
   { type: "massmail:Mailing", on: "create", phase: "before", op: "checkMailing" },
@@ -121,4 +138,7 @@ export const hooks: HookDef[] = [
   { type: "massmail:Delivery", on: "create", phase: "before", op: "checkRow" },
   { type: "massmail:Delivery", on: "update", phase: "before", op: "checkRow" },
   { type: "massmail:Delivery", on: "delete", phase: "before", op: "checkRow" },
+  { type: "massmail:Approval", on: "create", phase: "commit", op: "checkApproval" },
+  { type: "massmail:Approval", on: "update", phase: "before", op: "checkApproval" },
+  { type: "massmail:Approval", on: "delete", phase: "before", op: "checkApproval" },
 ];

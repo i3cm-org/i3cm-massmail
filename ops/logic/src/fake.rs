@@ -12,8 +12,12 @@
 //!   fixed step on every reading ([`Fake::set_tick`]).
 //! - **Hooks:** a test may register `before` hooks on a type ([`Fake::hook`]); they run for every
 //!   `create`, `update` and `delete` of an object of that type in an order, in the identity of the
-//!   order (the carrier for `order_as_system`), and a refusal aborts the order. Without a
-//!   registered hook none runs.
+//!   order (the carrier for `order_as_system`), and a refusal aborts the order. Hooks of the phase
+//!   `commit` ([`Fake::commit_hook`]) run once per hook and object at the end of a job, in the
+//!   identity of the job, with the events of the object as `triggers`; a refusal undoes the job.
+//!   Without a registered hook none runs.
+//! - **Side effects:** [`Fake::during_call`] lets the next `call` of an operation change the
+//!   kernel first, as a second order running at the same time would.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -126,7 +130,16 @@ pub(crate) struct Fake {
     pub reads: RefCell<BTreeMap<String, usize>>,
     /// Objects the caller cannot read (the carrier can).
     pub hidden: RefCell<BTreeSet<String>>,
+    /// `commit` hooks: type, event, handler.
+    commit_hooks: RefCell<Vec<(String, String, HookFn)>>,
+    /// Events of the running job: event, types, id.
+    events: RefCell<Vec<(String, Vec<String>, String)>>,
+    /// Changes to make before the next `call` of an operation.
+    during: RefCell<BTreeMap<String, VecDeque<SideEffect>>>,
 }
+
+/// A change of the kernel made while a call runs.
+pub(crate) type SideEffect = Box<dyn Fn(&Fake)>;
 
 fn end_of(reference: &str) -> (&str, String) {
     // "massmail:Delivery.mailing": the end `mailing` at the object `from`; the other side gets
@@ -167,6 +180,9 @@ impl Fake {
             hooks: RefCell::new(vec![]),
             reads: RefCell::new(BTreeMap::new()),
             hidden: RefCell::new(BTreeSet::new()),
+            commit_hooks: RefCell::new(vec![]),
+            events: RefCell::new(vec![]),
+            during: RefCell::new(BTreeMap::new()),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -291,6 +307,15 @@ impl Fake {
             .push_back(answer);
     }
 
+    /// Before the next `call` of `op`, change the kernel with `f`.
+    pub fn during_call(&self, op: &str, f: impl Fn(&Fake) + 'static) {
+        self.during
+            .borrow_mut()
+            .entry(op.into())
+            .or_default()
+            .push_back(Box::new(f));
+    }
+
     /// The calls of one operation, their parameters in order.
     pub fn calls_of(&self, op: &str) -> Vec<Value> {
         self.calls
@@ -310,8 +335,15 @@ impl Fake {
     {
         let before = self.k.borrow().clone();
         self.written.borrow_mut().clear();
+        self.events.borrow_mut().clear();
         *self.failure.borrow_mut() = None;
-        let out = f(self);
+        let mut out = f(self);
+        if out.is_ok()
+            && self.failure.borrow().is_none()
+            && let Err(e) = self.run_commit_hooks()
+        {
+            out = Err(e);
+        }
         let failed = self.failure.borrow_mut().take();
         *self.last_writes.borrow_mut() = self.written.borrow().len();
         let out = match (out, failed) {
@@ -343,6 +375,38 @@ impl Fake {
     /// Register a `before` hook on `create`, `update` or `delete` of type `t`.
     pub fn hook(&self, t: &str, on: &str, f: HookFn) {
         self.hooks.borrow_mut().push((t.into(), on.into(), f));
+    }
+
+    /// Register a `commit` hook on `create`, `update` or `delete` of type `t`.
+    pub fn commit_hook(&self, t: &str, on: &str, f: HookFn) {
+        self.commit_hooks
+            .borrow_mut()
+            .push((t.into(), on.into(), f));
+    }
+
+    /// The `commit` hooks at the end of a job: once per hook and object, in the identity of the
+    /// job, with `{phase, on, type, id, triggers}`.
+    fn run_commit_hooks(&self) -> Result<(), String> {
+        let hooks = self.commit_hooks.borrow().clone();
+        let events = std::mem::take(&mut *self.events.borrow_mut());
+        let mut done = BTreeSet::new();
+        for (on, types, id) in &events {
+            for (i, (t, hon, f)) in hooks.iter().enumerate() {
+                if hon != on || !types.contains(t) || !done.insert((i, id.clone())) {
+                    continue;
+                }
+                let triggers: Vec<&str> = events
+                    .iter()
+                    .filter(|(_, ts, x)| x == id && ts.contains(t))
+                    .map(|(o, _, _)| o.as_str())
+                    .collect();
+                f(
+                    self,
+                    &json!({ "phase": "commit", "on": on, "type": t, "id": id, "triggers": triggers }),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// The registered hooks for every operation of an order, before anything is written, as the
@@ -435,6 +499,11 @@ impl Fake {
                     for (t, a) in op["types"].as_object().unwrap() {
                         o.parts.insert(t.clone(), a.as_object().unwrap().clone());
                     }
+                    self.events.borrow_mut().push((
+                        "create".into(),
+                        o.parts.keys().cloned().collect(),
+                        id.clone(),
+                    ));
                     written.insert(id.clone());
                     k.objects.insert(id, o);
                 }
@@ -442,6 +511,11 @@ impl Fake {
                     let id = resolve(&names, op["id"].as_str().unwrap());
                     let o = k.objects.get_mut(&id).ok_or("no object")?;
                     o.version += 1;
+                    self.events.borrow_mut().push((
+                        "update".into(),
+                        op["types"].as_object().unwrap().keys().cloned().collect(),
+                        id.clone(),
+                    ));
                     for (t, a) in op["types"].as_object().unwrap() {
                         let p = o.parts.entry(t.clone()).or_default();
                         for (n, v) in a.as_object().unwrap() {
@@ -488,7 +562,12 @@ impl Fake {
                 }
                 "delete" => {
                     let id = resolve(&names, op["id"].as_str().unwrap());
-                    k.objects.remove(&id).ok_or("no object")?;
+                    let o = k.objects.remove(&id).ok_or("no object")?;
+                    self.events.borrow_mut().push((
+                        "delete".into(),
+                        o.parts.keys().cloned().collect(),
+                        id.clone(),
+                    ));
                     written.insert(id);
                 }
                 other => panic!("op {other}"),
@@ -961,6 +1040,14 @@ impl Host for Fake {
         self.calls
             .borrow_mut()
             .push((op.to_string(), params.clone()));
+        let effect = self
+            .during
+            .borrow_mut()
+            .get_mut(op)
+            .and_then(VecDeque::pop_front);
+        if let Some(f) = effect {
+            f(self);
+        }
         let given = self
             .answers
             .borrow_mut()

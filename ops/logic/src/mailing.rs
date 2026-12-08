@@ -129,17 +129,17 @@ pub(crate) fn load(host: &dyn Host, id: &str, system: bool) -> Result<Loaded, St
     })
 }
 
-fn status_of(attrs: &Map<String, Value>) -> String {
+pub(crate) fn status_of(attrs: &Map<String, Value>) -> String {
     attr_str(attrs, "status").unwrap_or_else(|| "draft".into())
 }
 
 /// The version of an object as read, for `expectVersions`.
-fn version_of(view: &Value) -> Value {
+pub(crate) fn version_of(view: &Value) -> Value {
     view.get("_version").cloned().unwrap_or(Value::Null)
 }
 
 /// An order of the carrier that applies only if the mailing is still at the version read.
-fn order_expecting(
+pub(crate) fn order_expecting(
     host: &dyn Host,
     id: &str,
     version: &Value,
@@ -787,7 +787,7 @@ fn load_next(host: &dyn Host, m: &Loaded) -> Result<Value, String> {
     ))
 }
 
-fn delivery_values(attrs: &Map<String, Value>) -> Row {
+pub(crate) fn delivery_values(attrs: &Map<String, Value>) -> Row {
     attr_str(attrs, "values")
         .and_then(|s| serde_json::from_str::<Map<String, Value>>(&s).ok())
         .map(|m| {
@@ -853,7 +853,7 @@ pub fn preview(host: &dyn Host, params: &Value) -> Result<Value, String> {
 
 /// `limit`: a whole number from 1 to `max`, `default` when not given; anything else is
 /// `massmail.bad_params`.
-fn limit_param(params: &Value, default: usize, max: usize) -> Result<usize, String> {
+pub(crate) fn limit_param(params: &Value, default: usize, max: usize) -> Result<usize, String> {
     match params.get("limit") {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v
@@ -888,7 +888,7 @@ fn checked(status: &str) -> Map<String, Value> {
 }
 
 /// Every row of a mailing matching a filter expression, read as the carrier over all pages.
-fn rows_where(host: &dyn Host, w: &str) -> Result<Vec<Value>, String> {
+pub(crate) fn rows_where(host: &dyn Host, w: &str) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     let mut after: Option<String> = None;
     loop {
@@ -907,7 +907,7 @@ fn rows_where(host: &dyn Host, w: &str) -> Result<Vec<Value>, String> {
     }
 }
 
-fn seq_of(v: &Value) -> u64 {
+pub(crate) fn seq_of(v: &Value) -> u64 {
     part(v, DELIVERY)
         .and_then(|a| a.get("seq"))
         .and_then(Value::as_u64)
@@ -1069,8 +1069,10 @@ fn count(host: &dyn Host, id: &str, state: &str) -> Result<u64, String> {
     Ok(rows_where(host, &format!("mailingId = '{id}' and status = '{state}'"))?.len() as u64)
 }
 
-/// `progress {id}`: the rows of a mailing by state, and its own state. Reads only the rows that
-/// failed: rows after `checkedSeq` are `pending`, the rows up to it are checked.
+/// `progress {id}`: the rows of a mailing by state, and its own state: `loaded`, `checked`,
+/// `handedSeq` (every row up to it is handed over or failed), `handed` (`handedSeq` less the rows
+/// that failed at the hand-over), `dispatcher` and `generator`. Reads only the rows that failed:
+/// rows after `checkedSeq` are `pending`, the rows up to it are checked.
 pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
@@ -1080,16 +1082,71 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let checked = checked_of(a).min(loaded);
     let render_failed = count(host, &id, "renderFailed")?;
     let failed = count(host, &id, "failed")?;
+    let handed_seq = handed_of(a);
     let by = json!({
         "pending": loaded - checked,
         "rendered": checked.saturating_sub(render_failed + failed),
         "renderFailed": render_failed,
         "failed": failed,
     });
-    Ok(json!({
+    let mut out = json!({
         "mailing": id, "status": status_of(a), "rows": a.get("rows"), "loaded": loaded,
-        "checked": checked, "deliveries": by,
-    }))
+        "checked": checked, "handedSeq": handed_seq, "handed": handed_seq.saturating_sub(failed),
+        "dispatcher": a.get("dispatcher"), "deliveries": by,
+    });
+    if let Some(g) = attr_str(a, "generator") {
+        out["generator"] = json!(g);
+    }
+    Ok(out)
+}
+
+/// How far the rows of an approved mailing are handed over: `handedSeq`, 0 before the first
+/// hand-over.
+pub(crate) fn handed_of(a: &Map<String, Value>) -> u64 {
+    a.get("handedSeq").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// The first `seq` from `from` to `to` at which `rows` (ordered by `seq`) are not exactly the rows
+/// numbered `from` to `to`, each once: a number missing, twice, or a row beyond `to`.
+pub(crate) fn first_misfit(rows: &[Value], from: u64, to: u64) -> Option<u64> {
+    let mut want = from;
+    for s in rows.iter().map(seq_of) {
+        if s != want || want > to {
+            return Some(want.min(s));
+        }
+        want += 1;
+    }
+    (want <= to).then_some(want)
+}
+
+/// Rows per block of the approval's row fingerprints (`rowHashes`).
+pub const BLOCK: u64 = 20;
+
+/// The fingerprint of a block of rows: SHA-256 over the canonical JSON of `[seq, id, partsHash]`
+/// of each row in the order of `seq`. The state of a row is not part of it.
+pub(crate) fn block_hash(rows: &[&Value]) -> String {
+    let list: Vec<Value> = rows
+        .iter()
+        .map(|v| {
+            let a = part(v, DELIVERY);
+            json!([
+                seq_of(v),
+                v.get("id").cloned().unwrap_or(Value::Null),
+                a.and_then(|a| a.get("partsHash"))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            ])
+        })
+        .collect();
+    sha256_hex(Value::Array(list).to_string().as_bytes())
+}
+
+/// The fingerprints of the rows of a mailing in blocks of 20 by `seq` (block j holds `seq`
+/// 20·(j−1)+1 to 20·j). `rows` holds every row, ordered by `seq`, numbered 1 to its length.
+pub(crate) fn row_hashes(rows: &[Value]) -> Vec<String> {
+    rows.chunks(BLOCK as usize)
+        .map(|c| block_hash(&c.iter().collect::<Vec<_>>()))
+        .collect()
 }
 
 /// The caller's account if it is the account of a person (`base:PersonAccount`), read as the
@@ -1128,11 +1185,16 @@ fn approver(host: &dyn Host, id: &str) -> Result<String, String> {
     Ok(me)
 }
 
-/// `approve {id, count}`: the confirmation of a person. Only when every row was checked and none
-/// failed, nothing changed since (template, letterhead, assets, list, mailbox and its sender
-/// address), `count` is the number of mails, and the caller is a person who may approve (profile
-/// `approver`; with `fourEyes` not the author). Creates the approval in the caller's identity and
-/// sets the mailing to `approved`; it queues nothing.
+/// `approve {id, count}`: the confirmation of a person. Only when the list is loaded completely,
+/// every row was checked and none failed, the rows are the ones loaded (`seq` 1 to `rows`, each
+/// once), nothing changed since (template, letterhead, assets, list, mailbox and its sender
+/// address), `count` is the number of mails, the mailbox has a sender address, and the caller is a
+/// person who may approve (profile `approver`; with `fourEyes` not the author) and may create
+/// mails in the room of the mailbox at `mail`. In one order: creates the approval in the caller's
+/// identity (`count`, `fingerprint`, `at`, `rowHashes`) and, as the carrier at the version read,
+/// sets the mailing to `approved` with `approvedBy`, `approvedAt`, `dispatcher` (the caller),
+/// `sender` and `handedSeq` 0. It queues nothing; the caller hands the rows over with
+/// `sendBatch`.
 pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
@@ -1152,8 +1214,40 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "give the number of mails you checked (progress: rendered)",
         )
     })?;
-    let pending = count(host, &id, "pending")?;
-    let failed = count(host, &id, "renderFailed")?;
+    let total = m.attrs.get("rows").and_then(Value::as_u64).unwrap_or(0);
+    if m.attrs
+        .get("loaded")
+        .and_then(Value::as_u64)
+        .unwrap_or(total)
+        < total
+    {
+        return Err(error(
+            "massmail.loading",
+            "the list is not loaded completely",
+            json!({ "id": id, "hint": "call loadRecipients until left is 0, then check the mails" }),
+        ));
+    }
+    // every row, read once as the carrier: counted, numbers checked, fingerprints of the blocks
+    let mut all = rows_where(host, &format!("mailingId = '{id}'"))?;
+    all.sort_by_key(seq_of);
+    if let Some(first) = first_misfit(&all, 1, total) {
+        return Err(error(
+            "massmail.changed",
+            "the rows of the mailing are not the ones loaded",
+            json!({ "id": id, "seq": first, "rows": total, "found": all.len(), "hint": "create a new mailing and load the list again" }),
+        ));
+    }
+    let by = |state: &str| {
+        all.iter()
+            .filter(|v| {
+                part(v, DELIVERY)
+                    .and_then(|a| a.get("status"))
+                    .and_then(Value::as_str)
+                    == Some(state)
+            })
+            .count() as u64
+    };
+    let (pending, failed, rendered) = (by("pending"), by("renderFailed"), by("rendered"));
     if pending > 0 || failed > 0 {
         return Err(error(
             "massmail.render_failed_rows",
@@ -1161,12 +1255,18 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "pending": pending, "renderFailed": failed, "hint": "fix the failed rows (renderError) and check again; nothing is sent while one row fails" }),
         ));
     }
-    let rendered = count(host, &id, "rendered")?;
     if rendered == 0 {
         return Err(error(
             "massmail.no_rows",
             "there is nothing to send",
             json!({ "id": id, "hint": "load recipients and check the mails" }),
+        ));
+    }
+    if rendered != total {
+        return Err(error(
+            "massmail.changed",
+            "not every row is a checked mail",
+            json!({ "id": id, "rendered": rendered, "rows": total, "hint": "create a new mailing and load the list again" }),
         ));
     }
     if given != rendered {
@@ -1176,9 +1276,10 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "given": given, "rendered": rendered, "hint": "check the mailing again and give the current number" }),
         ));
     }
+    let sender = sender(host, &m, false)?;
     let inp = entry::inputs(host, &m, false)?;
     if attr_str(&m.attrs, "renderedHash").as_deref()
-        != Some(fingerprint(&m, &inp, &sender(host, &m, false)?).as_str())
+        != Some(fingerprint(&m, &inp, &sender).as_str())
     {
         return Err(error(
             "massmail.changed",
@@ -1195,19 +1296,29 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id, "hint": "ask another person with the right to approve" }),
         ));
     }
+    // no approved mailing that its approver cannot hand over
+    if !host.may(&m.mailbox, "create@mail:Mail")? {
+        return Err(error(
+            "massmail.not_sender",
+            "you may not create mails in the room of the mailbox",
+            json!({ "id": id, "mailbox": m.mailbox, "hint": "ask for the profile mail:importer or mail:clerk at the mailbox, then approve" }),
+        ));
+    }
     // the approval is the caller's own object: the kernel checks the right to approve
     let room = room_of(&m.view).unwrap_or_default();
     let now = stamp(host.now());
     host.order(&json!([
-        { "op": "create", "ref": "a", "room": room, "types": { APPROVAL: { "mailingId": id, "count": rendered, "fingerprint": attr_str(&m.attrs, "renderedHash"), "at": now } } },
+        { "op": "create", "ref": "a", "room": room, "types": { APPROVAL: {
+            "mailingId": id, "count": rendered, "fingerprint": attr_str(&m.attrs, "renderedHash"),
+            "at": now, "rowHashes": row_hashes(&all) } } },
         { "op": "link", "reference": LINK_APPROVAL, "from": "a", "to": id },
     ]))?;
     // the state changes only if the mailing is still the one checked above
-    let update = vec![
-        json!({ "op": "update", "id": id, "types": { MAILING: { "status": "approved", "approvedBy": me, "approvedAt": now } } }),
-    ];
+    let update = vec![json!({ "op": "update", "id": id, "types": { MAILING: {
+        "status": "approved", "approvedBy": me, "approvedAt": now, "dispatcher": me,
+        "sender": sender, "handedSeq": 0 } } })];
     order_expecting(host, &id, &version_of(&m.view), update)?;
-    Ok(json!({ "mailing": id, "approved": rendered }))
+    Ok(json!({ "mailing": id, "approved": rendered, "dispatcher": me }))
 }
 
 /// Attributes of a mailing that only the module writes.
@@ -1372,8 +1483,85 @@ pub fn check_row(host: &dyn Host, params: &Value) -> Result<Value, String> {
     ))
 }
 
-/// `cancel {id}`: stops a mailing. Only the mailing is written (`status = cancelled`); its rows
-/// stay as they are, and the module `mail` is not called.
+/// Two times that are set and the same, also when the kernel writes them in another form.
+fn same_time(a: Option<String>, b: Option<String>) -> bool {
+    let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    match (a, b) {
+        (Some(a), Some(b)) => a == b || parse(&a).is_some_and(|x| parse(&b) == Some(x)),
+        _ => false,
+    }
+}
+
+/// `checkApproval` (hook, `hookOnly`) on `massmail:Approval`: approvals are the module's.
+/// - Phase `before` of `update` and `delete`: only the carrier `system` changes or deletes an
+///   approval (`massmail.module_only` for everyone else).
+/// - Phase `commit` of `create` (attaching the type runs it too): `approve` creates the approval
+///   in the approver's identity, so the creator tells nothing. Instead, at the end of the order
+///   and read as the carrier, the mailing it names (`mailingId`) must be `approved` with
+///   `approvedBy` the account of the order, `approvedAt` equal to `at` and `renderedHash` equal to
+///   `fingerprint`, the approval must refer to that mailing, and it must be the mailing's only
+///   approval; else `massmail.module_only`. Only the module writes that state of a mailing, so an
+///   approval created any other way fails: before `approve` the mailing is not approved, after it
+///   there is one already.
+pub fn check_approval(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = str_param(params, "id").unwrap_or_default();
+    let on = str_param(params, "on").unwrap_or_default();
+    let refuse = |what: &str| {
+        error(
+            "massmail.module_only",
+            what,
+            json!({ "id": id, "on": on, "hint": "an approval is given with approve and is not changed afterwards" }),
+        )
+    };
+    if params.get("phase").and_then(Value::as_str) != Some("commit") {
+        return match on.as_str() {
+            "update" | "delete" if !host.is_system()? => Err(refuse(
+                "the approvals of mailings are written by the module only",
+            )),
+            _ => Ok(json!({})),
+        };
+    }
+    let view = host
+        .get_as_system(&id)
+        .map_err(|_| refuse("the approval cannot be read"))?;
+    let a = part(&view, APPROVAL)
+        .cloned()
+        .ok_or_else(|| refuse("not a massmail:Approval"))?;
+    let mailing =
+        attr_str(&a, "mailingId").ok_or_else(|| refuse("the approval names no mailing"))?;
+    if refs(&view, "mailing") != vec![mailing.clone()] {
+        return Err(refuse("the approval does not refer to its mailing"));
+    }
+    let m = host
+        .get_as_system(&mailing)
+        .ok()
+        .and_then(|v| part(&v, MAILING).cloned())
+        .ok_or_else(|| refuse("the approval names no mailing"))?;
+    let me = host.me();
+    let fits = status_of(&m) == "approved"
+        && attr_str(&m, "approvedBy").as_deref() == Some(me.as_str())
+        && same_time(attr_str(&m, "approvedAt"), attr_str(&a, "at"))
+        && attr_str(&m, "renderedHash").is_some()
+        && attr_str(&m, "renderedHash") == attr_str(&a, "fingerprint");
+    if !fits {
+        return Err(refuse("the approval does not match its mailing"));
+    }
+    let found = host.query_as_system(
+        APPROVAL,
+        &json!({ "where": format!("mailingId = '{mailing}'"), "limit": 2 }),
+    )?;
+    if items(&found).0.len() != 1 {
+        return Err(refuse("a mailing has one approval only"));
+    }
+    Ok(json!({}))
+}
+
+/// `cancel {id}`: stops a mailing. Only the mailing is written (`status = cancelled`), as the
+/// carrier at the version read; its rows stay as they are, and the module `mail` is not called:
+/// the stop must always succeed, and a failed call would take it back. From then on `sendBatch`
+/// hands nothing over, `mail` takes no further mail of the mailing, and its queued mails no
+/// longer move into the send window. `more` is true when rows were handed over already; their
+/// mails are queued at `mail`. The caller needs write on the mailing.
 pub fn cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
@@ -1386,5 +1574,6 @@ pub fn cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ];
         order_expecting(host, &id, &version_of(&m.view), update)?;
     }
-    Ok(json!({ "mailing": id, "status": "cancelled" }))
+    let handed = handed_of(&m.attrs);
+    Ok(json!({ "mailing": id, "status": "cancelled", "handedSeq": handed, "more": handed > 0 }))
 }

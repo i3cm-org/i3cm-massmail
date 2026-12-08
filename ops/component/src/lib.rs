@@ -95,14 +95,16 @@ impl Guest for Massmail {
             "renderBatch" => m::render_batch,
             "progress" => m::progress,
             "approve" => m::approve,
+            "sendBatch" => m::send_batch,
             "cancel" => m::cancel,
             "checkMailing" => m::check_mailing,
             "checkRow" => m::check_row,
+            "checkApproval" => m::check_approval,
             other => {
                 return Err(m::error(
                     "massmail.unknown_operation",
                     "no such operation",
-                    json!({ "op": other, "hint": "the operations are createMailing, loadRecipients, preview, renderBatch, progress, approve and cancel" }),
+                    json!({ "op": other, "hint": "the operations are createMailing, loadRecipients, preview, renderBatch, progress, approve, sendBatch and cancel" }),
                 ));
             }
         };
