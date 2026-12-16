@@ -3532,3 +3532,16 @@ fn only_an_unreadable_mailbox_is_not_readable() {
         batch(&h, &id, json!({})).unwrap();
     }
 }
+
+// The kernel hides the reference to a mailbox the caller may not read; that is a matter of rights,
+// not a mailing without a mailbox.
+#[test]
+fn a_hidden_mailbox_reference_is_not_readable() {
+    let h = Fake::new();
+    let id = rendered(&h);
+    h.hidden.borrow_mut().insert("mb1".into());
+    let e = approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.not_readable", "{e}");
+    h.hidden.borrow_mut().clear();
+    approve(&h, &json!({ "id": id, "count": 2 })).unwrap();
+}

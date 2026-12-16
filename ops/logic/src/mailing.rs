@@ -90,13 +90,29 @@ pub(crate) fn load(host: &dyn Host, id: &str, system: bool) -> Result<Loaded, St
     let attrs = part(&view, MAILING)
         .cloned()
         .ok_or_else(|| not_a_mailing(id))?;
-    let mailbox = refs(&view, "mailbox").into_iter().next().ok_or_else(|| {
-        error(
-            "massmail.no_sender",
-            "the mailing has no mailbox to send from",
-            json!({ "id": id, "hint": "link the mailing to a mail:Mailbox (mailbox)" }),
-        )
-    })?;
+    let mailbox = match refs(&view, "mailbox").into_iter().next() {
+        Some(mb) => mb,
+        // the kernel hides a reference whose other end the reader may not read: the carrier
+        // reads every mailbox, so a mailbox it sees is one the caller may not read
+        None if !system
+            && host
+                .get_as_system(id)
+                .is_ok_and(|v| !refs(&v, "mailbox").is_empty()) =>
+        {
+            return Err(error(
+                "massmail.not_readable",
+                "you cannot read the mailbox of the mailing",
+                json!({ "id": id, "hint": "ask for read on the mailbox (mail:mailboxUser)" }),
+            ));
+        }
+        None => {
+            return Err(error(
+                "massmail.no_sender",
+                "the mailing has no mailbox to send from",
+                json!({ "id": id, "hint": "link the mailing to a mail:Mailbox (mailbox)" }),
+            ));
+        }
+    };
     let letterhead = match refs(&view, "letterhead").into_iter().next() {
         None => None,
         Some(l) => {

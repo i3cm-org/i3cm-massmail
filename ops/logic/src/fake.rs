@@ -1065,8 +1065,16 @@ pub(crate) fn matches(w: &str, a: &Map<String, Value>) -> bool {
 impl Host for Fake {
     fn get(&self, id: &str) -> Result<Value, String> {
         self.readable(id)?;
-        let v = self.view(id)?;
+        let mut v = self.view(id)?;
         self.count_reads(&v);
+        // the kernel shows a reference only when the reader may read the object at its other end
+        if let Some(refs) = v.get_mut("references").and_then(Value::as_object_mut) {
+            for ends in refs.values_mut() {
+                if let Some(a) = ends.as_array_mut() {
+                    a.retain(|t| t.as_str().is_none_or(|t| !self.hidden.borrow().contains(t)));
+                }
+            }
+        }
         Ok(without_rooms(v))
     }
     fn query(&self, t: &str, f: &Value) -> Result<Value, String> {
