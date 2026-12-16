@@ -627,14 +627,25 @@ fn row_ops(id: &str, room: &str, rows: &[ListRow], from: usize, to: usize) -> Ve
     ops
 }
 
-fn room_of_mailing(m: &Loaded) -> Result<String, String> {
-    room_of(&m.view).ok_or_else(|| {
-        error(
-            "massmail.bad_params",
-            "the room of the mailing is unknown",
-            json!({ "id": m.id, "hint": "read the mailing through the kernel" }),
-        )
-    })
+/// The room the module creates the rows and the approval of a mailing in: the room of the mailing
+/// when the view names one, else the module room. The kernel names only rooms the reader may read
+/// (read on `base:Room` there, or an assignment lying in the room), which the profiles of the
+/// module do not give; rows and approvals are parts of the mailing and take its rights anyway.
+fn room_of_mailing(host: &dyn Host, m: &Loaded) -> Result<String, String> {
+    if let Some(r) = room_of(&m.view) {
+        return Ok(r);
+    }
+    host.rooms()?
+        .get(ROOM)
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or_else(|| {
+            error(
+                "massmail.bad_params",
+                "the room of the mailing is unknown",
+                json!({ "id": m.id, "hint": "activate the module in the tenant: its room massmail is missing" }),
+            )
+        })
 }
 
 /// The first call of `loadRecipients`: the whole list is read and checked, stored, and its first
@@ -700,7 +711,7 @@ fn load_first(host: &dyn Host, params: &Value, m: &Loaded, handle: &str) -> Resu
             json!({ "limit": MAX_ROWS, "hint": "split the list into several mailings" }),
         ));
     }
-    let room = room_of_mailing(m)?;
+    let room = room_of_mailing(host, m)?;
     let count = rows.len() as u64;
     let media_type = media.unwrap_or_else(|| {
         match opts.format.as_str() {
@@ -785,7 +796,7 @@ fn load_next(host: &dyn Host, m: &Loaded) -> Result<Value, String> {
     }
     let from = done as usize;
     let to = (from + LOAD_BATCH).min(rows.len());
-    let mut ops = row_ops(id, &room_of_mailing(m)?, &rows, from, to);
+    let mut ops = row_ops(id, &room_of_mailing(host, m)?, &rows, from, to);
     ops.push(json!({ "op": "update", "id": id, "types": { MAILING: { "loaded": to } } }));
     order_expecting(host, id, &version_of(&m.view), ops)?;
     Ok(loaded_answer(
@@ -1187,13 +1198,17 @@ fn person(host: &dyn Host) -> Result<Option<String>, String> {
 
 /// Who may approve: a person (`massmail.human_required` for agents and drones) who may create a
 /// `massmail:Approval` beside the mailing (profile `approver`).
+fn human_required(id: &str) -> String {
+    error(
+        "massmail.human_required",
+        "only a person can approve a mailing",
+        json!({ "id": id, "hint": "let a person with the profile massmail:approver approve it" }),
+    )
+}
+
 fn approver(host: &dyn Host, id: &str) -> Result<String, String> {
     let Some(me) = person(host)? else {
-        return Err(error(
-            "massmail.human_required",
-            "only a person can approve a mailing",
-            json!({ "id": id, "hint": "let a person with the profile massmail:approver approve it" }),
-        ));
+        return Err(human_required(id));
     };
     if !host.may(id, &format!("create@{APPROVAL}"))? {
         return Err(error(
@@ -1219,6 +1234,11 @@ fn approver(host: &dyn Host, id: &str) -> Result<String, String> {
 /// `handedSeq` 0. It queues nothing; the caller hands the rows over with `sendBatch`.
 pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
+    // an agent or drone is told so first: it may not read the mailbox, and the kernel hides the
+    // reference to it, which would otherwise answer `massmail.no_sender`
+    if person(host)?.is_none() {
+        return Err(human_required(&id));
+    }
     let m = load(host, &id, false)?;
     let id = m.id.clone();
     let me = approver(host, &id)?;
@@ -1362,7 +1382,7 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     // the approval is the caller's own object: the kernel checks the right to approve
-    let room = room_of(&m.view).unwrap_or_default();
+    let room = room_of_mailing(host, &m)?;
     let now = stamp(host.now());
     host.order(&json!([
         { "op": "create", "ref": "a", "room": room, "types": { APPROVAL: {

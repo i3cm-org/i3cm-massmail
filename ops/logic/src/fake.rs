@@ -997,6 +997,15 @@ fn check_item(it: &Value, attachments: &[usize]) -> Result<usize, String> {
     Ok(size)
 }
 
+/// An object as the kernel shows it to the module: the kernel names only the rooms the reader may
+/// read (read on `base:Room` there, or an assignment lying in the room), and no profile of the
+/// module nor an assignment without a room gives that, so `room` is null and `rooms` empty.
+fn without_rooms(mut v: Value) -> Value {
+    v["room"] = Value::Null;
+    v["rooms"] = json!([]);
+    v
+}
+
 /// An object as the kernel shows it: parts, references, rooms, version and content.
 fn object_view(id: &str, o: &Obj) -> Value {
     let parts: Vec<Value> = o
@@ -1058,7 +1067,7 @@ impl Host for Fake {
         self.readable(id)?;
         let v = self.view(id)?;
         self.count_reads(&v);
-        Ok(v)
+        Ok(without_rooms(v))
     }
     fn query(&self, t: &str, f: &Value) -> Result<Value, String> {
         let found = self.find_as(t, f, false);
@@ -1088,7 +1097,7 @@ impl Host for Fake {
     fn get_as_system(&self, id: &str) -> Result<Value, String> {
         let v = self.view(id)?;
         self.count_reads(&v);
-        Ok(v)
+        Ok(without_rooms(v))
     }
     fn query_as_system(&self, t: &str, f: &Value) -> Result<Value, String> {
         let found = self.find_as(t, f, true);

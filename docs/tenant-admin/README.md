@@ -49,7 +49,9 @@ Nothing is handed over for sending until a person approves the mailing:
   `dispatcher`, and only that person can hand its mails to `mail` (`sendBatch`), in their own
   identity. An approver therefore needs, besides `massmail:approver`, read on the mailbox
   (`mail:mailboxUser`) and the right to create mails in its room (`mail:importer` or
-  `mail:clerk`); without it `approve` refuses with `massmail.not_sender`. If that person loses
+  `mail:clerk`), assigned at the room of the mailbox: `mail` reads that room in the approver's
+  identity and refuses the hand-over with `mail.not_a_mailbox` when the approver cannot see it.
+  Without the right `approve` refuses with `massmail.not_sender`. If that person loses
   these rights or the account is deactivated while a mailing is going out, the hand-over stops;
   what should happen then (another approver takes over, or cancel and start again) is not decided
   yet. For now: cancel (with `author`) and create a new mailing.

@@ -1222,6 +1222,12 @@ fn only_persons_approve() {
         err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
         "massmail.human_required"
     );
+    // before the mailing is read: an agent may not read the mailbox, and the kernel hides the
+    // reference to it then
+    assert_eq!(
+        err_id(&approve(&h, &json!({ "id": "unknown", "count": 2 })).unwrap_err()),
+        "massmail.human_required"
+    );
     // an account the carrier cannot read (it reads accounts of persons only) is no person
     *h.me.borrow_mut() = "acct-agent".into();
     assert_eq!(

@@ -3,8 +3,9 @@
 The operations run in the caller's identity (`POST /v1/modules/massmail/ops/<op>` with a JSON
 body and a bearer token). Steps marked *(system)* write as the module's carrier `system` after the
 operation checked the caller. The declaration is [`i3cm/module.ts`](../../i3cm/module.ts), the code
-[`ops/logic/src`](../../ops/logic/src). Files travel only through upload ids of the kernel: upload
-first (`POST /v1/uploads`), then pass the handle. [walkthrough.md](walkthrough.md) shows every
+[`ops/logic/src`](../../ops/logic/src). Files travel only through pickup tickets of the kernel: send
+the file with an upload token (`POST /v1/upload-tokens`), then pass the ticket (`tk_…`), as
+`upload` to `loadRecipients` and as `ticket` to the kernel's `content` operation. [walkthrough.md](walkthrough.md) shows every
 call with `curl`.
 
 The first part of this page is what is built. The module builds and sends no message itself: the
@@ -209,9 +210,14 @@ file per recipient every package is one mail, and a loop by hand hands over one 
 |---|---|---|
 | `massmail` | `massmail:approver` | to approve; the hand-over reads the mailing as `reader`, which `approver` includes |
 | `mail` | read on the mailbox (`mail:mailboxUser`) | the sender address |
-| `mail` | `mail:importer` or `mail:clerk` | to create mails in the room of the mailbox; `approve` checks it first (`massmail.not_sender`) |
+| `mail` | `mail:importer` or `mail:clerk`, **assigned at the room of the mailbox** | to create mails in the room of the mailbox; `approve` checks the right first (`massmail.not_sender`) |
 
-`mail` reads the mailing and the attachments in the approver's identity.
+`mail` reads the mailing and the attachments in the approver's identity. It also reads the room of
+the mailbox in that identity, and the kernel names a room only to an account that holds an
+assignment lying in it (or may read the room itself). Assigned without a room, `mail:importer`
+lets `approve` pass, but every `sendBatch` then fails with `mail.not_a_mailbox` ("the mailbox has
+no room"); assign it at the mailbox's room (`POST /v1/assignments` with `room`, the room
+`createMailbox` answered).
 
 ### What the approval guarantees, and to whom
 

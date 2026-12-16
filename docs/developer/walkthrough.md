@@ -12,8 +12,9 @@ You need:
 - `SERVER`, the base URL of the kernel, and `TOKEN`, a token of an account with the profiles
   `massmail:author` and `mail:mailboxUser`;
 - `TOKEN_PERSON`, a token of a person with `massmail:approver` (an agent cannot approve), and at
-  the mailbox `mail:mailboxUser` and `mail:importer` or `mail:clerk`: that person also hands the
-  mails over;
+  the mailbox `mail:mailboxUser` and `mail:importer` or `mail:clerk`, the latter assigned at the
+  room of the mailbox ([rights](operations.md#rights-the-approver-needs)): that person also hands
+  the mails over;
 - `MAILBOX`, the id of a `mail:Mailbox` whose `sendFrom`, `smtpAccount` or `account` (the first
   that is set) is the sender address.
 
@@ -22,11 +23,16 @@ cd examples/club-invitation
 AUTH="Authorization: Bearer $TOKEN"
 JSON="Content-Type: application/json"
 op()     { curl -sS -X POST -H "$AUTH" -H "$JSON" -d "$2" "$SERVER/v1/modules/massmail/ops/$1"; }
-upload() { curl -sS -X POST -H "$AUTH" --data-binary @"$1" "$SERVER/v1/uploads?single=1&mediaType=$2&filename=$(basename "$1")" | jq -r .id; }
+# a file through an upload token of the kernel; prints the pickup ticket (tk_…)
+upload() {
+  t=$(curl -sS -X POST -H "$AUTH" "$SERVER/v1/upload-tokens")
+  curl -sS -X POST -H "Authorization: Upload $(echo "$t" | jq -r .token)" -H "X-Filename: $(basename "$1")" \
+    --data-binary @"$1" "$(echo "$t" | jq -r .url)?single=1&mediaType=$2" | jq -r .ticket
+}
 ```
 
 Every answer is JSON. An error has `error_id`, `description` and a `hint` that names the next
-step. The requests to `/v1/uploads`, `/v1/orders` and `/v1/rooms` are the kernel's; its
+step. The requests to `/v1/upload-tokens`, the upload address it names, `/v1/orders` and `/v1/rooms` are the kernel's; its
 [API documentation](https://github.com/i3cm-org/i3cm-base/tree/main/docs/developer) describes
 them in full.
 
@@ -48,10 +54,10 @@ LETTERHEAD=$(jq -n --arg room "$ROOM" --rawfile html letterhead/layout.html --ra
 jq -n --arg room "$ROOM" --arg lh "$LETTERHEAD" --arg logo "$LOGO" --arg css "$CSS" '
   {ops: [
     {op: "create", ref: "logo", room: $room, types: {"massmail:Asset": {ownerId: $lh, name: "logo.png", role: "asset"}}},
-    {op: "content", id: "logo", upload: $logo},
+    {op: "content", id: "logo", ticket: $logo},
     {op: "link", reference: "massmail:Asset.letterhead", from: "logo", to: $lh},
     {op: "create", ref: "css", room: $room, types: {"massmail:Asset": {ownerId: $lh, name: "style.css", role: "asset"}}},
-    {op: "content", id: "css", upload: $css},
+    {op: "content", id: "css", ticket: $css},
     {op: "link", reference: "massmail:Asset.letterhead", from: "css", to: $lh}
   ]}' | curl -sS -X POST -H "$AUTH" -H "$JSON" -d @- "$SERVER/v1/orders"
 ```
