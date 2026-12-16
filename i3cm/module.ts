@@ -97,7 +97,9 @@ export const filters: Record<string, FilterDef> = {
  *   called: mails handed over stay queued at `mail` (`mail:cancelCampaign` cancels them);
  * - `checkMailing` (hook only): for everyone but the carrier, and for values under any type key
  *   of the operation (the kernel files them under the type that defines them), a new mailing is a
- *   `draft` that names the caller in `createdBy`; `fromName` and `replyTo` are values `mail` takes; `status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`, `approvedAt`,
+ *   `draft` that names the caller in `createdBy`; a type attached to an object that is a mailing
+ *   already is a change of that mailing; `fromName` and `replyTo` are values `mail` takes;
+ *   `status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`, `approvedAt`,
  *   `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`, `listOptions`,
  *   `handedSeq`, `handedAt` and `generator` are written by the module only; `fourEyes` cannot be
  *   switched off; an approved or cancelled mailing, its mailbox and its letterhead cannot change
