@@ -24,6 +24,8 @@ pub const DEFAULT_MAX_KB: u64 = 2048;
 pub const MAX_KB: u64 = 2048;
 /// The recipient list module code may read (the kernel's limit for contents is 16 MiB).
 pub const MAX_LIST: usize = 16 << 20;
+/// Characters of `fromName`, as `mail` keeps one line.
+pub const MAX_FROM_NAME: usize = 2000;
 
 /// Attributes of `massmail:Mailing` that `createMailing` takes, with their kind.
 const TEMPLATE_ATTRS: &[(&str, &str)] = &[
@@ -120,8 +122,15 @@ pub(crate) fn load(host: &dyn Host, id: &str, system: bool) -> Result<Loaded, St
             Some((l, a))
         }
     };
+    // the id as the kernel writes it: every filter and stored `mailingId` uses this form
+    let id = view
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_string();
     Ok(Loaded {
-        id: id.to_string(),
+        id,
         view,
         attrs,
         mailbox,
@@ -323,6 +332,7 @@ pub fn create_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> 
     }
     let mut a = Map::new();
     put_template_attrs(params, &mut a)?;
+    check_call_values(a.iter().map(|(k, v)| (k.as_str(), v)))?;
     if let Some(kb) = a.get("maxMailSizeKb").and_then(Value::as_u64)
         && !(1..=MAX_KB).contains(&kb)
     {
@@ -550,6 +560,7 @@ fn bad_list(e: String) -> String {
 pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
+    let id = m.id.clone();
     if status_of(&m.attrs) != "draft" {
         return Err(error(
             "massmail.not_draft",
@@ -805,6 +816,7 @@ pub(crate) fn delivery_values(attrs: &Map<String, Value>) -> Row {
 pub fn preview(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
+    let id = m.id.clone();
     let (row, key): (Row, String) = match params.get("row").and_then(Value::as_object) {
         Some(r) => (
             r.iter()
@@ -926,6 +938,7 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let limit = limit_param(params, RENDER_BATCH, RENDER_BATCH)?;
     let m = load(host, &id, false)?;
+    let id = m.id.clone();
     let st = status_of(&m.attrs);
     if st != "draft" && st != "rendering" {
         return Err(error(
@@ -956,6 +969,7 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id, "hint": "call loadRecipients until left is 0" }),
         ));
     }
+    check_call_values(m.attrs.iter().map(|(k, v)| (k.as_str(), v)))?;
     let t = template(&m)?;
     let inp = entry::inputs(host, &m, false)?;
     let fp = fingerprint(&m, &inp, &sender(host, &m, false)?);
@@ -1076,6 +1090,7 @@ fn count(host: &dyn Host, id: &str, state: &str) -> Result<u64, String> {
 pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
+    let id = m.id.clone();
     let a = &m.attrs;
     let rows = a.get("rows").and_then(Value::as_u64).unwrap_or(0);
     let loaded = a.get("loaded").and_then(Value::as_u64).unwrap_or(rows);
@@ -1153,8 +1168,13 @@ pub(crate) fn row_hashes(rows: &[Value]) -> Vec<String> {
 /// carrier. Agents and drones have other account types.
 fn person(host: &dyn Host) -> Result<Option<String>, String> {
     let me = host.me();
-    // the carrier reads accounts (profile `keeper`); an error here is the kernel's, not "no person"
-    let view = host.get_as_system(&me)?;
+    // the carrier reads accounts of persons only (profile `keeper`): an account it cannot see is
+    // no person; any other error is the kernel's
+    let view = match host.get_as_system(&me) {
+        Ok(v) => v,
+        Err(e) if e.contains("object.not_found") => return Ok(None),
+        Err(e) => return Err(e),
+    };
     // the kernel lists parts only for types the reader may read; `types` names the explicit ones too
     let named = |key: &str| {
         view.get(key).and_then(Value::as_array).is_some_and(|ps| {
@@ -1185,19 +1205,22 @@ fn approver(host: &dyn Host, id: &str) -> Result<String, String> {
     Ok(me)
 }
 
-/// `approve {id, count}`: the confirmation of a person. Only when the list is loaded completely,
-/// every row was checked and none failed, the rows are the ones loaded (`seq` 1 to `rows`, each
-/// once), nothing changed since (template, letterhead, assets, list, mailbox and its sender
-/// address), `count` is the number of mails, the mailbox has a sender address, and the caller is a
-/// person who may approve (profile `approver`; with `fourEyes` not the author) and may create
-/// mails in the room of the mailbox at `mail`. In one order: creates the approval in the caller's
-/// identity (`count`, `fingerprint`, `at`, `rowHashes`) and, as the carrier at the version read,
-/// sets the mailing to `approved` with `approvedBy`, `approvedAt`, `dispatcher` (the caller),
-/// `sender` and `handedSeq` 0. It queues nothing; the caller hands the rows over with
-/// `sendBatch`.
+/// `approve {id, count, autoSend?}`: the confirmation of a person. Only when the list is loaded
+/// completely, every row was checked and none failed, the rows are the ones loaded (`seq` 1 to
+/// `rows`, each once), nothing changed since (template, letterhead, assets, list, mailbox and its
+/// sender address), `fromName` and `replyTo` are values `mail` takes, `count` is the number of
+/// mails, the mailbox has a sender address, and the caller is a person who may approve (profile
+/// `approver`) and may create mails in the room of the mailbox at `mail`. With `fourEyes` the
+/// mailing must name its author (`createdBy`), and neither that account nor the account the
+/// kernel records as its creator may approve. `autoSend` is refused unless `false`: nothing hands
+/// the mails over by itself yet. In one order: creates the approval in the caller's identity
+/// (`count`, `fingerprint`, `at`, `rowHashes`) and, as the carrier at the version read, sets the
+/// mailing to `approved` with `approvedBy`, `approvedAt`, `dispatcher` (the caller), `sender` and
+/// `handedSeq` 0. It queues nothing; the caller hands the rows over with `sendBatch`.
 pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
+    let id = m.id.clone();
     let me = approver(host, &id)?;
     let st = status_of(&m.attrs);
     if st != "draft" {
@@ -1207,6 +1230,24 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id, "status": st, "hint": "only a draft whose mails are all checked is approved, once" }),
         ));
     }
+    match params.get("autoSend") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Err(bad(
+                "autoSend",
+                "autoSend is not supported by this version: nothing hands the mails over by itself",
+                "leave it out, or give false, and call sendBatch until more is false",
+            ));
+        }
+        Some(_) => {
+            return Err(bad(
+                "autoSend",
+                "autoSend has the wrong kind of value",
+                "leave it out, or give false",
+            ));
+        }
+    }
+    check_call_values(m.attrs.iter().map(|(k, v)| (k.as_str(), v)))?;
     let given = params.get("count").and_then(Value::as_u64).ok_or_else(|| {
         bad(
             "count",
@@ -1287,14 +1328,30 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id, "hint": "check the mails again (renderBatch) and look at them" }),
         ));
     }
-    if m.attrs.get("fourEyes").and_then(Value::as_bool) == Some(true)
-        && attr_str(&m.attrs, "createdBy").as_deref() == Some(me.as_str())
-    {
-        return Err(error(
-            "massmail.four_eyes",
-            "the author may not approve this mailing",
-            json!({ "id": id, "hint": "ask another person with the right to approve" }),
-        ));
+    if m.attrs.get("fourEyes").and_then(Value::as_bool) == Some(true) {
+        // the author is the attribute `createdBy` and the account the kernel records as the
+        // creator of the object; a mailing without `createdBy` has no known author and is refused
+        let author = attr_str(&m.attrs, "createdBy");
+        let creator = m.view.get("created_by").and_then(Value::as_str);
+        let refuse = |what: &str, hint: &str| {
+            error(
+                "massmail.four_eyes",
+                what,
+                json!({ "id": id, "hint": hint }),
+            )
+        };
+        if author.is_none() {
+            return Err(refuse(
+                "the mailing names no author, so four eyes cannot be kept",
+                "create the mailing with createMailing, which records its author",
+            ));
+        }
+        if author.as_deref() == Some(me.as_str()) || creator == Some(me.as_str()) {
+            return Err(refuse(
+                "the author may not approve this mailing",
+                "ask another person with the right to approve",
+            ));
+        }
     }
     // no approved mailing that its approver cannot hand over
     if !host.may(&m.mailbox, "create@mail:Mail")? {
@@ -1354,14 +1411,105 @@ fn loading(a: &Map<String, Value>) -> bool {
     }
 }
 
+/// The values of a mailing an operation of the kernel gives, as `(attribute, value)`: under every
+/// type key of `types` (create, update) and in `values` (attach), as far as the attribute is one of
+/// `massmail:Mailing`. The kernel files a value under the type that defines the attribute, also
+/// when the key names a subtype of the mailing or another type the object has; so a key other
+/// than `massmail:Mailing` is no way around the hook. The second value says whether the operation
+/// names the mailing's type itself.
+fn mailing_values(op: &Value) -> (Vec<(String, Value)>, bool) {
+    let mut maps: Vec<(&str, &Map<String, Value>)> = Vec::new();
+    if let Some(t) = op.get("types").and_then(Value::as_object) {
+        maps.extend(
+            t.iter()
+                .filter_map(|(k, v)| v.as_object().map(|m| (k.as_str(), m))),
+        );
+    }
+    if let Some(v) = op.get("values").and_then(Value::as_object) {
+        maps.push((op.get("type").and_then(Value::as_str).unwrap_or(""), v));
+    }
+    let named = maps.iter().any(|(t, _)| *t == MAILING);
+    let out = maps
+        .into_iter()
+        .flat_map(|(_, m)| m.iter())
+        .filter(|(k, _)| is_mailing_attr(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (out, named)
+}
+
+/// The values given for one attribute.
+fn given<'a>(values: &'a [(String, Value)], k: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
+    values.iter().filter(move |(a, _)| a == k).map(|(_, v)| v)
+}
+
+fn is_mailing_attr(k: &str) -> bool {
+    TEMPLATE_ATTRS.iter().any(|(a, _)| *a == k) || STATE_ATTRS.contains(&k)
+}
+
+/// The values of a mailing that go with every package to `mail` and that `mail` would refuse or
+/// change: `replyTo` only plain addresses as `mail` takes them, `fromName` one line without
+/// control characters, at most 2000 characters (`massmail.bad_params`). `null` is no value.
+pub(crate) fn check_call_values<'a>(
+    values: impl IntoIterator<Item = (&'a str, &'a Value)>,
+) -> Result<(), String> {
+    for (k, v) in values {
+        match k {
+            "replyTo" if !v.is_null() => {
+                let list = v.as_array().ok_or_else(|| {
+                    bad(
+                        "replyTo",
+                        "replyTo has the wrong kind of value",
+                        "give replyTo as a list of addresses",
+                    )
+                })?;
+                if let Some(a) = list
+                    .iter()
+                    .find(|a| !a.as_str().is_some_and(recipients::address_ok))
+                {
+                    return Err(bad(
+                        "replyTo",
+                        &format!(
+                            "replyTo holds `{}`, which is not an address the module mail takes",
+                            line(a.as_str().unwrap_or_default(), 200)
+                        ),
+                        "give plain addresses such as anna@example.org, without names",
+                    ));
+                }
+            }
+            "fromName" if !v.is_null() => {
+                let n = v.as_str().ok_or_else(|| {
+                    bad(
+                        "fromName",
+                        "fromName has the wrong kind of value",
+                        "give fromName as a string",
+                    )
+                })?;
+                if n.chars().any(char::is_control) || n.chars().count() > MAX_FROM_NAME {
+                    return Err(bad(
+                        "fromName",
+                        "fromName holds a control character or is longer than 2000 characters",
+                        "give the sender name on one line",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// `checkMailing` (hook, `hookOnly`): the state of a mailing is the module's. For everyone but the
-/// carrier `system`:
-/// - create: `status` only `draft`, `createdBy` only the caller, no other state attribute;
+/// carrier `system`, with the values the operation gives under any type key (see
+/// `mailing_values`):
+/// - create (also attaching the type): `status` only `draft`, `createdBy` given and the caller, no
+///   other state attribute;
 /// - update: no state attribute, `fourEyes` not switched off, and only while the mailing is in
 ///   `draft` or `rendering` (an approved or cancelled mailing is fixed); while its list is being
 ///   loaded (`0 < loaded < rows`) not the address columns, `skipColumn` or `attachmentColumn`
 ///   (`massmail.loading`), on which the rows and their order depend;
-/// - create and update: `maxMailSizeKb` only from 1 to 2048 (`massmail.bad_params`);
+/// - create and update: `maxMailSizeKb` only from 1 to 2048, `replyTo` and `fromName` as `mail`
+///   takes them (`massmail.bad_params`);
 /// - link or unlink of `mailbox` or `letterhead`: only while the mailing is in `draft` or
 ///   `rendering`.
 pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -1376,11 +1524,8 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id, "hint": "the module writes the state of a mailing; change a mailing only while it is a draft" }),
         )
     };
-    let values = params
-        .get("op")
-        .and_then(|o| o.get("types"))
-        .and_then(|t| t.get(MAILING))
-        .and_then(Value::as_object);
+    let (values, named) = mailing_values(params.get("op").unwrap_or(&Value::Null));
+    let has = |k: &str| given(&values, k).next().is_some();
     let current = |host: &dyn Host| -> Result<Option<Map<String, Value>>, String> {
         match host.get_as_system(&id) {
             Ok(v) => Ok(part(&v, MAILING).cloned()),
@@ -1390,43 +1535,46 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     };
     let editable = |a: &Map<String, Value>| matches!(status_of(a).as_str(), "draft" | "rendering");
-    // the size limit holds for every write, not only for createMailing
-    if let Some(kb) = values
-        .and_then(|v| v.get("maxMailSizeKb"))
-        .filter(|kb| !kb.is_null())
-        && !kb.as_u64().is_some_and(|kb| (1..=MAX_KB).contains(&kb))
-    {
-        return Err(bad(
-            "maxMailSizeKb",
-            "maxMailSizeKb is out of range",
-            "from 1 to 2048 (2 MiB, the limit of one mail handed to the module mail)",
-        ));
+    let on = params.get("on").and_then(Value::as_str);
+    if matches!(on, Some("create" | "update")) {
+        // the size limit holds for every write, not only for createMailing
+        if given(&values, "maxMailSizeKb")
+            .filter(|kb| !kb.is_null())
+            .any(|kb| !kb.as_u64().is_some_and(|kb| (1..=MAX_KB).contains(&kb)))
+        {
+            return Err(bad(
+                "maxMailSizeKb",
+                "maxMailSizeKb is out of range",
+                "from 1 to 2048 (2 MiB, the limit of one mail handed to the module mail)",
+            ));
+        }
+        check_call_values(values.iter().map(|(k, v)| (k.as_str(), v)))?;
     }
-    match params.get("on").and_then(Value::as_str) {
+    match on {
         Some("create") => {
-            let Some(v) = values else {
-                return Ok(json!({}));
-            };
-            if v.get("status").is_some_and(|s| s != "draft") {
+            if given(&values, "status").any(|s| s != "draft") {
                 return Err(fixed("a new mailing is a draft"));
             }
-            if v.get("createdBy")
-                .is_some_and(|c| c.as_str() != Some(host.me().as_str()))
+            let me = host.me();
+            if !has("createdBy")
+                || given(&values, "createdBy").any(|c| c.as_str() != Some(me.as_str()))
             {
-                return Err(fixed("createdBy is the account that creates the mailing"));
+                return Err(fixed(
+                    "createdBy must be given and be the account that creates the mailing",
+                ));
             }
             if let Some(k) = STATE_ATTRS
                 .iter()
-                .find(|k| !matches!(**k, "status" | "createdBy") && v.contains_key(**k))
+                .find(|k| !matches!(**k, "status" | "createdBy") && has(k))
             {
                 return Err(fixed(&format!("{k} is written by the module only")));
             }
         }
         Some("update") => {
-            let Some(v) = values else {
+            if !named && values.is_empty() {
                 return Ok(json!({}));
-            };
-            if let Some(k) = STATE_ATTRS.iter().find(|k| v.contains_key(**k)) {
+            }
+            if let Some(k) = STATE_ATTRS.iter().find(|k| has(k)) {
                 return Err(fixed(&format!("{k} is written by the module only")));
             }
             if let Some(cur) = current(host)? {
@@ -1436,7 +1584,7 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     ));
                 }
                 if loading(&cur)
-                    && let Some(k) = LIST_INPUTS.iter().find(|k| v.contains_key(**k))
+                    && let Some(k) = LIST_INPUTS.iter().find(|k| has(k))
                 {
                     return Err(error(
                         "massmail.loading",
@@ -1445,7 +1593,7 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     ));
                 }
                 if cur.get("fourEyes").and_then(Value::as_bool) == Some(true)
-                    && v.get("fourEyes").is_some_and(|f| f.as_bool() != Some(true))
+                    && given(&values, "fourEyes").any(|f| f.as_bool() != Some(true))
                 {
                     return Err(fixed("fourEyes cannot be switched off"));
                 }
@@ -1557,14 +1705,17 @@ pub fn check_approval(host: &dyn Host, params: &Value) -> Result<Value, String> 
 }
 
 /// `cancel {id}`: stops a mailing. Only the mailing is written (`status = cancelled`), as the
-/// carrier at the version read; its rows stay as they are, and the module `mail` is not called:
-/// the stop must always succeed, and a failed call would take it back. From then on `sendBatch`
-/// hands nothing over, `mail` takes no further mail of the mailing, and its queued mails no
-/// longer move into the send window. `more` is true when rows were handed over already; their
-/// mails are queued at `mail`. The caller needs write on the mailing.
+/// carrier at the version read (`version.changed` when a `sendBatch` wrote it meanwhile: call it
+/// again); its rows stay as they are, and the module `mail` is not called: the stop must always
+/// succeed, and a failed call would take it back. From then on `sendBatch` hands nothing over,
+/// `mail` takes no further mail of the mailing, and its queued mails no longer move into the send
+/// window. `more` is true when rows were handed over already: their mails stay queued at `mail`
+/// until someone cancels them there (`mail:cancelCampaign`). The caller needs write on the
+/// mailing.
 pub fn cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
+    let id = m.id.clone();
     if !host.may(&id, "write@massmail:Mailing")? {
         return Err(denied(&id));
     }

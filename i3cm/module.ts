@@ -138,6 +138,8 @@ export const hooks: HookDef[] = [
   { type: "massmail:Delivery", on: "create", phase: "before", op: "checkRow" },
   { type: "massmail:Delivery", on: "update", phase: "before", op: "checkRow" },
   { type: "massmail:Delivery", on: "delete", phase: "before", op: "checkRow" },
+  { type: "massmail:Delivery", on: "link", end: "mailing", phase: "before", op: "checkRow" },
+  { type: "massmail:Delivery", on: "unlink", end: "mailing", phase: "before", op: "checkRow" },
   { type: "massmail:Approval", on: "create", phase: "commit", op: "checkApproval" },
   { type: "massmail:Approval", on: "update", phase: "before", op: "checkApproval" },
   { type: "massmail:Approval", on: "delete", phase: "before", op: "checkApproval" },

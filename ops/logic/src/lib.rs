@@ -19,7 +19,8 @@
 //!    fingerprint of its parts. It stores no message.
 //! 5. `approve` is the confirmation of a person: only when the list is loaded, every row was
 //!    checked and none failed, with the number of mails the approver saw, by a person allowed to
-//!    approve (profile `approver`; with `fourEyes` not the author) who may create mails in the
+//!    approve (profile `approver`; with `fourEyes` not the author, and only a mailing that names
+//!    its author) who may create mails in the
 //!    mailbox's room at `mail`. It records the fingerprints of the rows in blocks of 20
 //!    (`rowHashes`) at the approval and makes the approver the mailing's `dispatcher`. The state
 //!    of a mailing (`status`, `createdBy`, `renderedHash`, `approvedBy`, …) is written by the
@@ -104,7 +105,10 @@ pub trait Host {
     }
 }
 
-/// The HTTP status of an error of this module.
+/// The statuses the kernel passes on from module code; any other becomes 400.
+pub const STATUSES: [u16; 4] = [400, 404, 409, 422];
+
+/// The HTTP status of an error of this module: one of [`STATUSES`].
 pub fn status(id: &str) -> u16 {
     match id {
         "massmail.not_draft"
@@ -120,8 +124,8 @@ pub fn status(id: &str) -> u16 {
         | "massmail.not_approved"
         | "massmail.loading"
         | "massmail.module_only"
-        | "massmail.not_sender" => 409,
-        "massmail.human_required" => 403,
+        | "massmail.not_sender"
+        | "massmail.human_required" => 409,
         "massmail.not_a_mailing"
         | "massmail.not_dispatcher"
         | "massmail.not_readable"
@@ -135,8 +139,9 @@ pub fn status(id: &str) -> u16 {
         | "massmail.too_many_rows"
         | "massmail.no_sender"
         | "massmail.bad_address"
-        | "massmail.no_recipient" => 422,
-        "massmail.bad_answer" => 502,
+        | "massmail.no_recipient"
+        | "massmail.too_many_parts"
+        | "massmail.bad_answer" => 422,
         _ => 400,
     }
 }

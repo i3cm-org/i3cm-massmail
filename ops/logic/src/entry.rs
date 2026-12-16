@@ -28,6 +28,10 @@ pub const MAX_IMAGES: usize = 100;
 pub const MAX_ATTACHMENTS: usize = 50;
 /// Length of the header with the original recipients of a test mail.
 pub const MAX_ORIGINAL_RECIPIENTS: usize = 900;
+/// Bytes of the assets (roles `asset` and `attachment`) of a mailing and its letterhead together.
+/// Every call that builds mails reads and hashes all of them, so this bounds the work of a call
+/// before its first mail.
+pub const MAX_INPUT_BYTES: u64 = 8 << 20;
 
 pub const HEADER_SES_CONFIGURATION_SET: &str = "X-SES-CONFIGURATION-SET";
 pub const HEADER_SES_TAGS: &str = "X-SES-MESSAGE-TAGS";
@@ -39,6 +43,9 @@ pub(crate) struct FileRef {
     pub id: String,
     pub name: String,
     pub media_type: String,
+    /// The media type at the content as the kernel gives it (`null` when it has none): what
+    /// `mail` writes into the mail.
+    pub content_type: Value,
     /// The file name of the content: the name the attachment has in the mail.
     pub filename: Option<String>,
     pub size: u64,
@@ -55,6 +62,8 @@ pub(crate) struct Inputs {
     pub files: BTreeMap<String, FileRef>,
     /// One entry per asset for the fingerprint of the mailing.
     pub keys: Vec<Value>,
+    /// Bytes of the assets read so far (roles `asset` and `attachment`).
+    bytes: u64,
     system: bool,
     read: RefCell<BTreeMap<String, Digest>>,
 }
@@ -106,6 +115,7 @@ fn file_ref(v: &Value, name: &str) -> FileRef {
             .and_then(Value::as_str)
             .map(String::from)
             .unwrap_or_else(|| i3cm_text::compose::media_type_for(name).to_string()),
+        content_type: c.get("mediaType").cloned().unwrap_or(Value::Null),
         filename: c
             .get("filename")
             .and_then(Value::as_str)
@@ -166,11 +176,29 @@ fn assets_of(
             out.files.insert(normalize_name(&name), f);
             continue;
         }
+        let too_large = |total: u64| {
+            error(
+                "massmail.too_many_parts",
+                &format!(
+                    "the assets of the mailing and its letterhead are larger than {} bytes together",
+                    MAX_INPUT_BYTES
+                ),
+                json!({ "id": owner, "asset": id, "bytes": total, "limit": MAX_INPUT_BYTES, "hint": "make images, stylesheets, fonts and attachments smaller, or use fewer" }),
+            )
+        };
+        // the size the kernel gives first, so that nothing above the limit is read at all
+        if out.bytes + f.size > MAX_INPUT_BYTES {
+            return Err(too_large(out.bytes + f.size));
+        }
         let bytes = if system {
             host.content_as_system(&id)
         } else {
             host.content(&id)
         }?;
+        out.bytes += bytes.len() as u64;
+        if out.bytes > MAX_INPUT_BYTES {
+            return Err(too_large(out.bytes));
+        }
         out.keys
             .push(json!([name, role, f.media_type, sha256_hex(&bytes)]));
         match role.as_str() {
@@ -192,6 +220,7 @@ pub(crate) fn inputs(host: &dyn Host, m: &Loaded, system: bool) -> Result<Inputs
         attachments: Vec::new(),
         files: BTreeMap::new(),
         keys: Vec::new(),
+        bytes: 0,
         system,
         read: RefCell::new(BTreeMap::new()),
     };
@@ -204,11 +233,13 @@ pub(crate) fn inputs(host: &dyn Host, m: &Loaded, system: bool) -> Result<Inputs
     Ok(out)
 }
 
-/// One attachment of an entry: the asset, its file name in the mail, and length and SHA-256 of
-/// its bytes.
+/// One attachment of an entry: the asset, its file name in the mail, the media type at its
+/// content, the version of the asset when it was read, and length and SHA-256 of its bytes.
 pub(crate) struct Attached {
     pub id: String,
     pub filename: String,
+    pub content_type: Value,
+    pub version: Value,
     pub digest: Digest,
 }
 
@@ -348,6 +379,14 @@ pub(crate) fn build(
             "give at most 100 addresses per row",
         ));
     }
+    // `campaign` (the mailing) and `key` (the row) go to `mail` and into the SES tags: never `|`,
+    // the separator of `campaignSlot` at `mail`, nor anything else an SES tag cannot hold
+    if let Some(v) = [m.id.as_str(), key].into_iter().find(|v| !tag_value_ok(v)) {
+        return Err(render_failed(
+            &format!("`{v}` cannot be the campaign or key of a mail"),
+            "the ids of the mailing and its rows must be ASCII letters, digits, _ and -, shorter than 256 characters",
+        ));
+    }
     let mut headers = Vec::new();
     // the order of the headers is part of `partsHash`: tags first, then the original recipients
     if let Some(set) = attr_str(a, "sesConfigurationSet") {
@@ -357,12 +396,6 @@ pub(crate) fn build(
             return Err(render_failed(
                 "sesConfigurationSet holds a control character",
                 "give the name of the configuration set on one line",
-            ));
-        }
-        if let Some(v) = [m.id.as_str(), key].into_iter().find(|v| !tag_value_ok(v)) {
-            return Err(render_failed(
-                &format!("`{v}` cannot be the value of an SES tag"),
-                "SES tag values are ASCII letters, digits, _ and -, shorter than 256 characters; leave sesConfigurationSet out",
             ));
         }
         headers.push((HEADER_SES_TAGS.to_string(), ses_tags(&m.id, key)));
@@ -434,6 +467,8 @@ pub(crate) fn build(
         attachments.push(Attached {
             id: f.id.clone(),
             filename,
+            content_type: f.content_type.clone(),
+            version: f.version.clone(),
             digest: digest.clone(),
         });
     }
@@ -463,9 +498,19 @@ pub(crate) fn build(
             if filename != f.name {
                 warnings.push(format!("file {} is named {filename} in the mail", f.name));
             }
+            // a file above the size limit is not read: its mail could not be handed over anyway
+            if b64_len(f.size as usize) > MAX_ENTRY_BYTES {
+                return Err(error(
+                    "massmail.too_large",
+                    &format!("the file `{}` is too large for a mail", f.name),
+                    json!({ "bytes": b64_len(f.size as usize), "limit": MAX_ENTRY_BYTES, "hint": "make the file smaller" }),
+                ));
+            }
             attachments.push(Attached {
                 id: f.id.clone(),
                 filename,
+                content_type: f.content_type.clone(),
+                version: f.version.clone(),
                 digest: inp.file_digest(host, f)?,
             });
             file = Some(norm);
@@ -515,7 +560,7 @@ pub(crate) fn build(
                 .collect::<Vec<_>>(),
             attachments
                 .iter()
-                .map(|f| json!([f.id, f.filename, f.digest.sha256]))
+                .map(|f| json!([f.id, f.filename, f.content_type, f.digest.sha256]))
                 .collect::<Vec<_>>(),
             headers
                 .iter()

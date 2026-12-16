@@ -18,6 +18,11 @@
 //!   Without a registered hook none runs.
 //! - **Side effects:** [`Fake::during_call`] lets the next `call` of an operation change the
 //!   kernel first, as a second order running at the same time would.
+//! - **Subtypes:** [`Fake::subtype`] declares a type that extends another. As in the kernel, values
+//!   given under its key are filed under the type it extends, the hooks of that type run for it,
+//!   and an update runs the hooks of every type of the object.
+//! - **Creator:** an object created through an order records the account of the order
+//!   (`created_by` in its view), as the kernel does.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -75,6 +80,8 @@ pub(crate) struct Obj {
     /// The file name of the content.
     pub filename: Option<String>,
     pub version: i64,
+    /// The account that created the object through an order.
+    pub created_by: Option<String>,
 }
 
 /// A mail the fake `mail` queued: by `campaignSlot` (`<campaign>|<key>`).
@@ -136,6 +143,8 @@ pub(crate) struct Fake {
     events: RefCell<Vec<(String, Vec<String>, String)>>,
     /// Changes to make before the next `call` of an operation.
     during: RefCell<BTreeMap<String, VecDeque<SideEffect>>>,
+    /// Subtypes: the type each extends.
+    supers: RefCell<BTreeMap<String, String>>,
 }
 
 /// A change of the kernel made while a call runs.
@@ -183,6 +192,7 @@ impl Fake {
             commit_hooks: RefCell::new(vec![]),
             events: RefCell::new(vec![]),
             during: RefCell::new(BTreeMap::new()),
+            supers: RefCell::new(BTreeMap::new()),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -363,13 +373,35 @@ impl Fake {
         e
     }
 
+    /// An object as the kernel shows it. As the kernel takes an id in any notation of a UUID, the
+    /// fake takes it in any case, and the view gives it as stored.
     pub fn view(&self, id: &str) -> Result<Value, String> {
         let k = self.k.borrow();
-        let o = k
+        let (id, o) = k
             .objects
-            .get(id)
+            .get_key_value(id)
+            .or_else(|| k.objects.iter().find(|(x, _)| x.eq_ignore_ascii_case(id)))
             .ok_or_else(|| error("object.not_found", "no such object", json!({ "id": id })))?;
         Ok(object_view(id, o))
+    }
+
+    /// Declare `sub` a subtype of `sup`.
+    pub fn subtype(&self, sub: &str, sup: &str) {
+        self.supers.borrow_mut().insert(sub.into(), sup.into());
+    }
+
+    /// A type and the types it extends.
+    fn with_supers(&self, t: &str) -> Vec<String> {
+        let mut out = vec![t.to_string()];
+        while let Some(s) = self.supers.borrow().get(out.last().unwrap()).cloned() {
+            out.push(s);
+        }
+        out
+    }
+
+    /// The type a value given under `t` is filed under: the root of its subtypes.
+    fn filed_under(&self, t: &str) -> String {
+        self.with_supers(t).pop().unwrap()
     }
 
     /// Register a `before` hook on `create`, `update` or `delete` of type `t`.
@@ -422,14 +454,30 @@ impl Fake {
                 .or_else(|| op["ref"].as_str())
                 .unwrap_or_default()
                 .to_string();
+            let keys = |op: &Value| -> Vec<String> {
+                let named: Vec<String> = match op["type"].as_str() {
+                    // attach as the kernel takes it: one type and its values
+                    Some(t) => vec![t.to_string()],
+                    None => op["types"].as_object().unwrap().keys().cloned().collect(),
+                };
+                named.iter().flat_map(|t| self.with_supers(t)).collect()
+            };
             let (on, types): (&str, Vec<String>) = match op["op"].as_str().unwrap_or_default() {
-                "create" | "attach" => (
-                    "create",
-                    op["types"].as_object().unwrap().keys().cloned().collect(),
-                ),
+                "create" | "attach" => ("create", keys(op)),
+                // as the kernel: the hooks of every type of the object
                 "update" => (
                     "update",
-                    op["types"].as_object().unwrap().keys().cloned().collect(),
+                    keys(op)
+                        .into_iter()
+                        .chain(
+                            self.k
+                                .borrow()
+                                .objects
+                                .get(&id)
+                                .map(|o| o.parts.keys().cloned().collect::<Vec<_>>())
+                                .unwrap_or_default(),
+                        )
+                        .collect(),
                 ),
                 "delete" => (
                     "delete",
@@ -443,6 +491,7 @@ impl Fake {
                 "detach" => ("delete", vec![op["type"].as_str().unwrap().to_string()]),
                 _ => continue,
             };
+            let types: BTreeSet<String> = types.into_iter().collect();
             for (t, hon, f) in &hooks {
                 if hon != on || !types.contains(t) {
                     continue;
@@ -494,10 +543,15 @@ impl Fake {
                     let mut o = Obj {
                         room: op["room"].as_str().unwrap().into(),
                         version: 1,
+                        created_by: Some(if system { CARRIER.into() } else { self.me() }),
                         ..Default::default()
                     };
                     for (t, a) in op["types"].as_object().unwrap() {
-                        o.parts.insert(t.clone(), a.as_object().unwrap().clone());
+                        o.parts.entry(t.clone()).or_default();
+                        o.parts
+                            .entry(self.filed_under(t))
+                            .or_default()
+                            .extend(a.as_object().unwrap().clone());
                     }
                     self.events.borrow_mut().push((
                         "create".into(),
@@ -517,7 +571,7 @@ impl Fake {
                         id.clone(),
                     ));
                     for (t, a) in op["types"].as_object().unwrap() {
-                        let p = o.parts.entry(t.clone()).or_default();
+                        let p = o.parts.entry(self.filed_under(t)).or_default();
                         for (n, v) in a.as_object().unwrap() {
                             if v.is_null() {
                                 p.remove(n);
@@ -526,6 +580,23 @@ impl Fake {
                             }
                         }
                     }
+                    written.insert(id);
+                }
+                "attach" => {
+                    let id = resolve(&names, op["id"].as_str().unwrap());
+                    let t = op["type"].as_str().unwrap().to_string();
+                    let o = k.objects.get_mut(&id).ok_or("no object")?;
+                    o.version += 1;
+                    o.parts.entry(t.clone()).or_default();
+                    o.parts
+                        .entry(self.filed_under(&t))
+                        .or_default()
+                        .extend(op["values"].as_object().cloned().unwrap_or_default());
+                    self.events.borrow_mut().push((
+                        "create".into(),
+                        self.with_supers(&t),
+                        id.clone(),
+                    ));
                     written.insert(id);
                 }
                 "link" => {
@@ -914,7 +985,7 @@ fn object_view(id: &str, o: &Obj) -> Value {
         .iter()
         .map(|(t, a)| json!({ "type": t, "attributes": a }))
         .collect();
-    let mut v = json!({ "id": id, "room": o.room, "rooms": [o.room], "parts": parts, "references": o.refs, "_version": o.version });
+    let mut v = json!({ "id": id, "room": o.room, "rooms": [o.room], "parts": parts, "references": o.refs, "_version": o.version, "created_by": o.created_by });
     if let Some((c, mt)) = &o.content {
         v["content"] = json!({ "size": c.len(), "mediaType": mt, "filename": o.filename, "sha256": sha256_hex(c) });
     }

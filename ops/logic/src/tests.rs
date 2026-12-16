@@ -696,9 +696,12 @@ fn render_batch_fails_rows_mail_would_refuse() {
         "{a:?}"
     );
 
-    // a key that cannot stand in the SES tags (here: a control character) fails its row
+    // a key that cannot stand in the SES tags (here: a control character) fails its row, also
+    // without sesConfigurationSet: it is the key of the mail at `mail` as well
     let h = Fake::new();
-    let id = with_list(&h, &mailing_params(), &list_of(1));
+    let mut p = mailing_params();
+    p["sesConfigurationSet"] = Value::Null;
+    let id = with_list(&h, &p, &list_of(1));
     let d = deliveries(&h)[0].clone();
     let o = h.k.borrow_mut().objects.remove(&d).unwrap();
     h.k.borrow_mut().objects.insert("bad\nkey".into(), o);
@@ -706,7 +709,10 @@ fn render_batch_fails_rows_mail_would_refuse() {
     let a = h.attrs("bad\nkey", DELIVERY);
     assert_eq!(a["status"], "renderFailed");
     assert!(
-        a["renderError"].as_str().unwrap().contains("SES tag"),
+        a["renderError"]
+            .as_str()
+            .unwrap()
+            .contains("campaign or key"),
         "{a:?}"
     );
 
@@ -1074,6 +1080,11 @@ fn headers_of_the_entry() {
     let m = mailing::load(&h, &id, false).unwrap();
     let e = entry::build(&h, &m, &t, &inp, &row, "row-1").unwrap();
     assert!(e.headers.is_empty());
+    // the key goes to `mail` all the same: never `|`
+    for bad in ["a|b", "a b"] {
+        let e = entry::build(&h, &m, &t, &inp, &row, bad).err().unwrap();
+        assert_eq!(err_id(&e), "massmail.render_failed", "{bad}");
+    }
     // the original recipients are cut at an address boundary
     let many: Vec<String> = (0..60)
         .map(|i| format!("person{i:03}@example.org"))
@@ -1211,6 +1222,12 @@ fn only_persons_approve() {
         err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
         "massmail.human_required"
     );
+    // an account the carrier cannot read (it reads accounts of persons only) is no person
+    *h.me.borrow_mut() = "acct-agent".into();
+    assert_eq!(
+        err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
+        "massmail.human_required"
+    );
     *h.me.borrow_mut() = "acct-other".into();
     h.deny("create@massmail:Approval");
     assert_eq!(
@@ -1324,6 +1341,14 @@ fn the_hook_keeps_the_state_of_a_mailing() {
         err_id(&hook(&h, "create", "new", json!({ "status": "approved" })).unwrap_err()),
         "massmail.mailing_fixed"
     );
+    // without createdBy: a mailing without a known author is not created past createMailing
+    for values in [json!({ "name": "x", "status": "draft" }), json!({})] {
+        assert_eq!(
+            err_id(&hook(&h, "create", "new", values.clone()).unwrap_err()),
+            "massmail.mailing_fixed",
+            "{values}"
+        );
+    }
     assert_eq!(
         err_id(
             &hook(
@@ -1525,6 +1550,40 @@ fn errors_carry_status_and_hint() {
     assert_eq!(status("massmail.bad_params"), 400);
     assert_eq!(status("massmail.missing_columns"), 422);
     assert_eq!(status("massmail.loading"), 409);
+    assert_eq!(status("massmail.human_required"), 409);
+    assert_eq!(status("massmail.bad_answer"), 422);
+    assert_eq!(status("massmail.too_many_parts"), 422);
+}
+
+// The kernel passes on only 400, 404, 409 and 422 from module code: every error id the code
+// raises has one of them.
+#[test]
+fn every_error_has_a_status_the_kernel_passes_on() {
+    let sources = [
+        include_str!("lib.rs"),
+        include_str!("mailing.rs"),
+        include_str!("dispatch.rs"),
+        include_str!("entry.rs"),
+        include_str!("recipients.rs"),
+        include_str!("../../component/src/lib.rs"),
+    ];
+    let mut ids = std::collections::BTreeSet::new();
+    for src in sources {
+        for (i, _) in src.match_indices("\"massmail.") {
+            let rest = &src[i + 1..];
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
+                .collect();
+            if id.len() > "massmail.".len() {
+                ids.insert(id);
+            }
+        }
+    }
+    assert!(ids.len() > 30, "{ids:?}");
+    for id in &ids {
+        assert!(STATUSES.contains(&status(id)), "{id}: {}", status(id));
+    }
 }
 
 // The declaration for kernel 0.12.
@@ -1593,10 +1652,17 @@ fn the_declaration_fits_kernel_0_12() {
     }
     assert!(!delivery.contains("@hasContent"));
     assert!(module.contains("handFailed"));
-    // from step 3: the hook checkRow on create, update and delete of a row, run as a hook only
+    // the hook checkRow on create, update and delete of a row, and on linking and unlinking
+    // its mailing, run as a hook only
     for on in ["create", "update", "delete"] {
         let line = format!(
             "{{ type: \"massmail:Delivery\", on: \"{on}\", phase: \"before\", op: \"checkRow\" }}"
+        );
+        assert!(module.contains(&line), "no hook {line}");
+    }
+    for on in ["link", "unlink"] {
+        let line = format!(
+            "{{ type: \"massmail:Delivery\", on: \"{on}\", end: \"mailing\", phase: \"before\", op: \"checkRow\" }}"
         );
         assert!(module.contains(&line), "no hook {line}");
     }
@@ -2278,14 +2344,19 @@ fn send_batch_limits_its_package() {
         );
     }
     for k in ["giveUp", "resume"] {
-        assert_eq!(
-            err_id(&batch(&h, &id, json!({ k: true })).unwrap_err()),
-            "massmail.bad_params"
-        );
+        for v in [json!(true), json!("false")] {
+            assert_eq!(
+                err_id(&batch(&h, &id, json!({ k: v })).unwrap_err()),
+                "massmail.bad_params"
+            );
+        }
     }
     assert!(h.calls.borrow().is_empty());
-    // 20 by default, fewer if asked
-    assert_eq!(batch(&h, &id, json!({})).unwrap()["handedSeq"], 20);
+    // 20 by default, fewer if asked; giveUp and resume false are no request
+    assert_eq!(
+        batch(&h, &id, json!({ "giveUp": false, "resume": false })).unwrap()["handedSeq"],
+        20
+    );
     assert_eq!(
         batch(&h, &id, json!({ "limit": 7 })).unwrap()["handedSeq"],
         27
@@ -2527,7 +2598,7 @@ fn results_of_mail_fail_rows_and_count_existing_mails() {
         let e = batch(&h, &id, json!({})).unwrap_err();
         assert_eq!(err_id(&e), "massmail.bad_answer", "{wrong}");
     }
-    assert_eq!(status("massmail.bad_answer"), 502);
+    assert_eq!(status("massmail.bad_answer"), 422);
     assert_eq!(h.attrs(&id, MAILING)["handedSeq"], 0);
 }
 
@@ -2628,6 +2699,27 @@ fn a_change_after_the_approval_hands_nothing_over() {
         (
             "no sender",
             Box::new(|h| set_attr(h, "mb1", "mail:Mailbox", "account", json!("login"))),
+        ),
+        (
+            "media type of an attachment",
+            Box::new(|h| {
+                h.k.borrow_mut().objects.get_mut("att1").unwrap().content =
+                    Some((b"%PDF agenda".to_vec(), "text/plain".into()));
+            }),
+        ),
+        (
+            "sender name",
+            Box::new(|h| {
+                let id = h.of_type(MAILING)[0].clone();
+                set_attr(h, &id, MAILING, "fromName", json!("Someone else"));
+            }),
+        ),
+        (
+            "reply address",
+            Box::new(|h| {
+                let id = h.of_type(MAILING)[0].clone();
+                set_attr(h, &id, MAILING, "replyTo", json!(["other@example.org"]));
+            }),
         ),
     ];
     for (what, change) in changes {
@@ -2966,5 +3058,327 @@ fn only_the_module_gives_an_approval() {
     assert_eq!(
         err_id(&h3.job(|h| h.order(&only)).unwrap_err()),
         "massmail.module_only"
+    );
+}
+
+// Four eyes: the author is `createdBy`, which the hook demands at every create, and the account
+// the kernel records as the creator; a mailing without `createdBy` is not approved with fourEyes.
+#[test]
+fn four_eyes_needs_a_known_author() {
+    let h = Fake::new();
+    h.hook(MAILING, "create", check_mailing);
+    h.hook(MAILING, "update", check_mailing);
+    // created past createMailing without createdBy: refused by the hook
+    let ops = json!([{ "op": "create", "ref": "m", "room": "r1", "types": { MAILING: {
+        "name": "x", "subject": "s", "body": "b", "to": ["a@example.org"], "fourEyes": true } } }]);
+    assert_eq!(
+        err_id(&h.job(|h| h.order(&ops)).unwrap_err()),
+        "massmail.mailing_fixed"
+    );
+    assert!(h.of_type(MAILING).is_empty());
+
+    let id = rendered(&h);
+    set_attr(&h, &id, MAILING, "fourEyes", json!(true));
+    assert_eq!(
+        h.view(&id).unwrap()["created_by"],
+        json!("acct-author"),
+        "the creator as the kernel records it"
+    );
+    // no createdBy (forced past the hook): nobody approves with four eyes
+    h.k.borrow_mut()
+        .objects
+        .get_mut(&id)
+        .unwrap()
+        .parts
+        .get_mut(MAILING)
+        .unwrap()
+        .remove("createdBy");
+    for who in ["acct-author", "acct-other"] {
+        *h.me.borrow_mut() = who.into();
+        assert_eq!(
+            err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
+            "massmail.four_eyes",
+            "{who}"
+        );
+    }
+    // createdBy naming someone else does not hide the creator the kernel recorded
+    set_attr(&h, &id, MAILING, "createdBy", json!("acct-other"));
+    *h.me.borrow_mut() = "acct-author".into();
+    assert_eq!(
+        err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
+        "massmail.four_eyes"
+    );
+    // nor the other way round
+    *h.me.borrow_mut() = "acct-other".into();
+    assert_eq!(
+        err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
+        "massmail.four_eyes"
+    );
+    assert!(h.of_type(APPROVAL).is_empty());
+    // the real author and another person
+    set_attr(&h, &id, MAILING, "createdBy", json!("acct-author"));
+    approve(&h, &json!({ "id": id, "count": 2 })).unwrap();
+    assert_eq!(h.attrs(&id, MAILING)["approvedBy"], "acct-other");
+}
+
+// The kernel files a value under the type that defines the attribute, also when the operation
+// names a subtype of the mailing or another type: the hook reads every type key, and attaching
+// the type to another object counts as creating a mailing.
+#[test]
+fn the_hook_reads_every_type_key() {
+    let h = Fake::new();
+    h.subtype("x:Sub", MAILING);
+    h.hook(MAILING, "create", check_mailing);
+    h.hook(MAILING, "update", check_mailing);
+    let id = rendered(&h);
+    let attempts = [
+        json!([{ "op": "update", "id": id, "types": { "x:Sub": {
+            "status": "approved", "approvedBy": "acct-author", "dispatcher": "acct-author" } } }]),
+        json!([{ "op": "update", "id": id, "types": { "x:Other": { "dispatcher": "acct-author" } } }]),
+        json!([{ "op": "update", "id": id, "types": { "x:Sub": { "replyTo": ["Club <club@example.org>"] } } }]),
+        json!([{ "op": "create", "ref": "n", "room": "r1", "types": { "x:Sub": {
+            "name": "n", "status": "approved", "createdBy": "acct-author" } } }]),
+        json!([{ "op": "attach", "id": "lh1", "type": MAILING, "values": {
+            "name": "n", "status": "approved", "dispatcher": "acct-author", "createdBy": "acct-author" } }]),
+        json!([{ "op": "attach", "id": "lh1", "type": "x:Sub", "values": { "name": "n" } }]),
+    ];
+    for ops in &attempts {
+        let e = h.job(|h| h.order(ops)).unwrap_err();
+        assert!(
+            matches!(
+                err_id(&e).as_str(),
+                "massmail.mailing_fixed" | "massmail.bad_params"
+            ),
+            "{ops}: {e}"
+        );
+    }
+    let a = h.attrs(&id, MAILING);
+    assert_eq!(a["status"], "draft");
+    assert!(a.get("dispatcher").is_none() && a.get("replyTo").is_none());
+    assert!(part(&h.view("lh1").unwrap(), MAILING).is_none());
+    assert_eq!(h.of_type(MAILING), vec![id.clone()]);
+    // the same values under the mailing's own key are refused alike
+    let own = json!([{ "op": "update", "id": id, "types": { MAILING: { "dispatcher": "acct-author" } } }]);
+    assert_eq!(
+        err_id(&h.job(|h| h.order(&own)).unwrap_err()),
+        "massmail.mailing_fixed"
+    );
+    // a template value under a subtype key is an ordinary change; a type without attributes of
+    // the mailing is not the hook's business
+    h.job(|h| {
+        h.order(&json!([{ "op": "update", "id": id, "types": { "x:Sub": { "subject": "Neu" } } }]))
+    })
+    .unwrap();
+    assert_eq!(h.attrs(&id, MAILING)["subject"], "Neu");
+    h.job(|h| {
+        h.order(
+            &json!([{ "op": "update", "id": id, "types": { "base:Tagged": { "tags": ["a"] } } }]),
+        )
+    })
+    .unwrap();
+}
+
+// fromName and replyTo go with every package to `mail`, which refuses an address it cannot take:
+// they are checked before anything is approved.
+#[test]
+fn sender_name_and_reply_addresses_are_checked_before_the_approval() {
+    let h = Fake::new();
+    for (k, v) in [
+        ("replyTo", json!(["Club <club@example.org>"])),
+        ("replyTo", json!(["no-at"])),
+        ("replyTo", json!([" club@example.org"])),
+        ("replyTo", json!([1])),
+        ("fromName", json!("Example\nClub")),
+        ("fromName", json!("x".repeat(2001))),
+    ] {
+        let mut p = mailing_params();
+        p[k] = v.clone();
+        let e = create_mailing(&h, &p).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.bad_params", "{k} {v}");
+        let e: Value = serde_json::from_str(&e).unwrap();
+        assert_eq!(e["params"]["param"], k, "{e}");
+    }
+    let mut p = mailing_params();
+    p["replyTo"] = json!(["club@example.org", "board@example.org"]);
+    let id = create_mailing(&h, &p).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // the hook: the same rule for a direct write
+    assert_eq!(
+        err_id(
+            &hook(
+                &h,
+                "update",
+                &id,
+                json!({ "replyTo": ["Club <club@example.org>"] })
+            )
+            .unwrap_err()
+        ),
+        "massmail.bad_params"
+    );
+    assert_eq!(
+        err_id(&hook(&h, "update", &id, json!({ "fromName": "a\u{7}b" })).unwrap_err()),
+        "massmail.bad_params"
+    );
+    hook(
+        &h,
+        "update",
+        &id,
+        json!({ "fromName": "Example Club", "replyTo": null }),
+    )
+    .unwrap();
+    // a value written past the hook: neither checked nor approved
+    let id = rendered(&h);
+    set_attr(&h, &id, MAILING, "replyTo", json!(["no-at"]));
+    assert_eq!(
+        err_id(&render_batch(&h, &json!({ "id": id })).unwrap_err()),
+        "massmail.bad_params"
+    );
+    assert_eq!(
+        err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
+        "massmail.bad_params"
+    );
+    assert!(h.of_type(APPROVAL).is_empty());
+}
+
+// approve takes autoSend false only: nothing hands the mails over by itself yet.
+#[test]
+fn approve_refuses_auto_send() {
+    let h = Fake::new();
+    let id = rendered(&h);
+    for v in [json!(true), json!("false")] {
+        let e = approve(&h, &json!({ "id": id, "count": 2, "autoSend": v })).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.bad_params", "{v}");
+    }
+    assert!(h.of_type(APPROVAL).is_empty());
+    approve(&h, &json!({ "id": id, "count": 2, "autoSend": false })).unwrap();
+    assert!(h.generator_requests.borrow().is_empty());
+}
+
+// The media type of an attachment is part of the fingerprint of a mail.
+#[test]
+fn parts_hash_holds_the_media_type_of_an_attachment() {
+    let h = Fake::new();
+    let id = loaded(&h);
+    file_asset(&h, "att1", &id, "agenda.pdf", "attachment", b"%PDF agenda");
+    let row = |h: &Fake| {
+        let m = mailing::load(h, &id, false).unwrap();
+        let t = mailing::template(&m).unwrap();
+        let inp = entry::inputs(h, &m, false).unwrap();
+        let d = row_at(h, &id, 1);
+        let values = mailing::delivery_values(&h.attrs(&d, DELIVERY));
+        entry::build(h, &m, &t, &inp, &values, &d)
+            .unwrap()
+            .parts_hash
+    };
+    let before = row(&h);
+    assert_eq!(row(&h), before);
+    h.k.borrow_mut().objects.get_mut("att1").unwrap().content =
+        Some((b"%PDF agenda".to_vec(), "application/octet-stream".into()));
+    assert_ne!(row(&h), before);
+}
+
+// `mail` reads an attachment while the package is handed over: if it changed after the module
+// hashed it, the order is aborted and the mails with it.
+#[test]
+fn an_attachment_changed_during_the_hand_over_aborts_it() {
+    let h = Fake::new();
+    let id = approved_with(
+        &h,
+        &mailing_params(),
+        &String::from_utf8(ex("recipients.csv")).unwrap(),
+        |h, id| file_asset(h, "att1", id, "agenda.pdf", "attachment", b"%PDF agenda"),
+    );
+    h.during_call("mail:sendRendered", |f| {
+        let mut k = f.k.borrow_mut();
+        let o = k.objects.get_mut("att1").unwrap();
+        o.content = Some((b"%PDF other".to_vec(), "application/pdf".into()));
+        o.version += 1;
+    });
+    let e = batch(&h, &id, json!({})).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.changed", "{e}");
+    assert!(e.contains("att1"), "{e}");
+    assert_eq!(h.calls_of("mail:sendRendered").len(), 1);
+    assert!(h.k.borrow().mails.is_empty());
+    assert_eq!(h.attrs(&id, MAILING)["handedSeq"], 0);
+}
+
+// Every call that builds mails reads all assets of the mailing and its letterhead: their bytes
+// are bounded, by the size the kernel gives before anything is read.
+#[test]
+fn the_assets_of_a_mailing_are_bounded_before_they_are_read() {
+    let h = Fake::new();
+    let id = loaded(&h);
+    let big = vec![b'x'; 5 << 20];
+    file_asset(&h, "big0", &id, "a.pdf", "attachment", &big);
+    file_asset(&h, "big1", &id, "b.pdf", "attachment", &big);
+    h.content_reads.borrow_mut().clear();
+    let e = render_batch(&h, &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.too_many_parts", "{e}");
+    assert!(h.content_reads.borrow().contains_key("big0"));
+    assert!(!h.content_reads.borrow().contains_key("big1"));
+    assert_eq!(
+        err_id(&preview(&h, &json!({ "id": id })).unwrap_err()),
+        "massmail.too_many_parts"
+    );
+    // within the limit it goes on
+    h.k.borrow_mut().objects.remove("big1");
+    render_batch(&h, &json!({ "id": id })).unwrap();
+
+    // a per-row file above the size of a mail is not read
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["attachmentColumn"] = json!("datei");
+    let csv = "to;cc;vorname;nachname;funktion;datum;datei\na@example.org;;A;N;;1;huge.pdf\n";
+    let id = with_list(&h, &p, csv);
+    file_asset(&h, "huge", &id, "huge.pdf", "file", &vec![0u8; 3 << 20]);
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    let a = h.attrs(&row_at(&h, &id, 1), DELIVERY);
+    assert_eq!(a["status"], "renderFailed", "{a:?}");
+    assert!(!h.content_reads.borrow().contains_key("huge"));
+}
+
+// At the hand-over, a mailbox the caller cannot read is a matter of rights, not a changed sender.
+#[test]
+fn an_unreadable_mailbox_is_not_reported_as_a_change() {
+    let h = Fake::new();
+    let id = approved_n(&h, 2);
+    h.hidden.borrow_mut().insert("mb1".into());
+    let e = batch(&h, &id, json!({})).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.not_readable", "{e}");
+    assert!(h.calls.borrow().is_empty());
+    h.hidden.borrow_mut().clear();
+    batch(&h, &id, json!({})).unwrap();
+}
+
+// An error of the template or the assets at the hand-over names no row.
+#[test]
+fn a_template_that_cannot_be_built_names_no_row() {
+    let h = Fake::new();
+    let id = approved_n(&h, 2);
+    set_attr(&h, &id, MAILING, "format", json!("pdf"));
+    let e = batch(&h, &id, json!({})).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.render_failed", "{e}");
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(v["params"]["cause"], "massmail.bad_template", "{v}");
+    assert!(v["params"].get("delivery").is_none() && v["params"].get("line").is_none());
+}
+
+// The id of a mailing is used as the kernel writes it, whatever form the caller gave.
+#[test]
+fn rows_carry_the_id_as_the_kernel_writes_it() {
+    let h = Fake::new();
+    let id = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let up = h.upload(&ex("recipients.csv"));
+    load_recipients(&h, &json!({ "id": id.to_uppercase(), "upload": up })).unwrap();
+    assert_ne!(id.to_uppercase(), id);
+    assert!(
+        deliveries(&h)
+            .iter()
+            .all(|d| h.attrs(d, DELIVERY)["mailingId"] == json!(id))
     );
 }
