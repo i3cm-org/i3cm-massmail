@@ -80,26 +80,32 @@ export const filters: Record<string, FilterDef> = {
  *   after a change of the mailing a call first only sets up to 50 checked rows back to `pending`
  *   (`restarted`, `left` the rows still to check);
  * - `progress {id}`: rows by status, `loaded`, `checked`, `handedSeq`, `handed`, `dispatcher`;
- * - `approve {id, count}`: only when the list is loaded, all rows are checked, none failed,
- *   nothing changed, `count` is their number, the mailbox has a sender address and the caller
- *   may create mails in its room at `mail`; creates the approval with the fingerprints of the
- *   rows (caller) and sets the mailing to `approved` with the caller as `dispatcher` (system);
- *   queues nothing;
+ * - `approve {id, count, autoSend?}`: only when the list is loaded, all rows are checked, none
+ *   failed, nothing changed, `fromName` and `replyTo` are values `mail` takes, `count` is their
+ *   number, the mailbox has a sender address and the caller may create mails in its room at
+ *   `mail`; with `fourEyes` the mailing names its author and neither `createdBy` nor the creator
+ *   the kernel records approves; creates the approval with the fingerprints of the rows (caller)
+ *   and sets the mailing to `approved` with the caller as `dispatcher` (system); queues nothing;
+ *   `autoSend` only `false`;
  * - `sendBatch {id, limit?}`: by the `dispatcher` only; checks the next rows (at most `limit`,
- *   20, also the most) against the approval, builds their mails again and hands them to
- *   `mail:sendRendered` in one package (caller), then moves `handedSeq` behind them and marks
- *   the rows `mail` refused `failed` (system); call until `more` is false;
+ *   20, also the most) and the fingerprint of the mailing against the approval, builds their
+ *   mails again and hands them to `mail:sendRendered` in one package (caller), checks that the
+ *   attachments did not change meanwhile, then moves `handedSeq` behind them and marks the rows
+ *   `mail` refused `failed` (system); call until `more` is false; `giveUp` and `resume` only
+ *   `false`;
  * - `cancel {id}`: sets the mailing to `cancelled` (system); rows are not written, `mail` is not
- *   called;
- * - `checkMailing` (hook only): for everyone but the carrier, a new mailing is a `draft` created
- *   by the caller; `status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`, `approvedAt`,
+ *   called: mails handed over stay queued at `mail` (`mail:cancelCampaign` cancels them);
+ * - `checkMailing` (hook only): for everyone but the carrier, and for values under any type key
+ *   of the operation (the kernel files them under the type that defines them), a new mailing is a
+ *   `draft` that names the caller in `createdBy`; `fromName` and `replyTo` are values `mail` takes; `status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`, `approvedAt`,
  *   `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`, `listOptions`,
  *   `handedSeq`, `handedAt` and `generator` are written by the module only; `fourEyes` cannot be
  *   switched off; an approved or cancelled mailing, its mailbox and its letterhead cannot change
  *   (`massmail.mailing_fixed`); while the list is being loaded the address columns, `skipColumn`
  *   and `attachmentColumn` cannot change (`massmail.loading`);
- * - `checkRow` (hook only): rows are created, changed and deleted by the module only, in every
- *   state of the mailing (`massmail.module_only`); rows deleted with their mailing run no hook;
+ * - `checkRow` (hook only): rows are created, changed, deleted and linked to their mailing by the
+ *   module only, in every state of the mailing (`massmail.module_only`); rows deleted with their
+ *   mailing run no hook;
  * - `checkApproval` (hook only): only the carrier changes or deletes an approval; a new approval
  *   stands only if, at the end of its order, its mailing is `approved` by the account of the order
  *   at its `at` with its `fingerprint`, and it is the mailing's only approval
