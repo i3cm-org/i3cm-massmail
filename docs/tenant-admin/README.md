@@ -39,7 +39,10 @@ Nothing is handed over for sending until a person approves the mailing:
   letterhead it uses, cannot change. The content of the letterhead, its assets and the mailing's
   assets are not frozen: anyone with `author` can still change them, but then the mailing stops
   handing over (`massmail.changed`) until the old state is put back, or it is cancelled. Nothing
-  changed reaches a recipient.
+  changed reaches a recipient. A letterhead serves every mailing that uses it: changing it, or one
+  of its assets, stops the hand-over of all approved mailings with that letterhead that are not
+  handed over completely. Change a letterhead in use only when none of its mailings is running,
+  or make a new one.
 - **Test first.** With `redirectTo` every mail of a mailing goes to that one address instead, with
   its subject marked `[TEST to …]`; use it with a copy of the mailing before the real one.
 - **The person who approves also hands over.** `approve` records the approver as the mailing's

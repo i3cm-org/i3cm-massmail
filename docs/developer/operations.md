@@ -161,7 +161,10 @@ Notes:
    `mail:Mail` per row with `campaign` and `campaignKey` (the row's id). An error of the call is
    passed on unchanged. `mail` reads the attachments by their ids during the call; afterwards
    every attachment must still be at the version it was hashed at, else the call fails with
-   `massmail.changed` (`asset`) and the mails queued in it are discarded with the order.
+   `massmail.changed` (`asset`) and the mails queued in it are discarded with the order. This
+   check relies on the kernel's database running at the isolation level READ COMMITTED (the
+   default of PostgreSQL, and the kernel sets no other): every read of the order sees what other
+   orders committed until then, so a file replaced while `mail` reads it shows as a new version.
 7. **All or nothing.** The call and the module's own bookkeeping are one order of the kernel:
    either the mails are queued at `mail` and the pointer (`handedSeq`, with `handedAt`) stands
    behind them, or nothing happened. A handed-over row is not written; it stays `rendered`. A
@@ -190,7 +193,7 @@ Notes:
 | `mail.not_sender` (404) | the caller lost the right to create mails in the room of the mailbox | do not repeat; give `mail:importer` or `mail:clerk` |
 | `mail.too_many_items` | should not happen (a package stays within the limits of `mail`) | halve `limit` |
 | `massmail.changed`, `massmail.render_failed` | something changed after the approval | do not repeat; put it back, or cancel the mailing. When the rows of a block no longer match (`seq`, `block`), cancel |
-| `massmail.not_readable` | the caller cannot read the mailbox | do not repeat; give read on the mailbox (`mail:mailboxUser`) |
+| `massmail.not_readable` | the caller cannot read the mailbox (the kernel answered `rights.denied` or `object.not_found`; any other error of the kernel passes unchanged) | do not repeat; give read on the mailbox (`mail:mailboxUser`) |
 | `massmail.bad_answer` (422) | the answer of `mail` does not fit the request; the order is aborted | do not repeat; check the version of `mail` |
 | `{error}` of an entry | that row is `failed`, the others are handed over | nothing; the row is in `handFailed` |
 | `massmail.not_dispatcher`, `massmail.not_approved`, other 4xx | the order is aborted | do not repeat |
@@ -229,8 +232,11 @@ who approved who acts. Such mails come back as `existing` when they carry the ke
 | `massmail:Approval` | update, delete | `checkApproval` (before) |
 | `massmail:Approval` | create (also attach of the type) | `checkApproval` (commit) |
 
-`checkMailing` lets the carrier `system` through. For everyone else: a new mailing (also the type
-attached to an existing object) is a `draft` and must name the caller in `createdBy`; the state
+`checkMailing` lets the carrier `system` through. For everyone else: a new mailing (also the
+mailing's type attached to an object that is no mailing yet) is a `draft` and must name the caller
+in `createdBy`; a type attached to an object that is a mailing already (a subtype of the mailing),
+which the kernel runs as a create, is a change of that mailing and follows the rules of an update
+below; the state
 attributes (`status`, `createdBy`, `renderedHash`, `checkedSeq`,
 `approvedBy`, `approvedAt`, `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`,
 `loaded`, `listOptions`, `handedSeq`, `handedAt`, `generator`) cannot be written; `fourEyes`
@@ -241,7 +247,11 @@ list is being loaded, `toColumns`, `ccColumns`, `bccColumns`, `skipColumn` and `
 cannot change (`massmail.loading`). The kernel files a value under the type that defines the
 attribute, also when an operation gives it under the key of a subtype or another type of the
 object; so the hook reads the values under every type key of the operation (and those of an
-`attach`), and an attribute of the mailing under another key counts as one of the mailing.
+`attach`), and an attribute of the mailing under another key counts as one of the mailing. The
+module does not see the catalog and cannot tell a subtype of the mailing from another type of the
+object: an object that is a mailing should carry no other type with attributes named like the
+mailing's (`name`, `status`, `subject`, `rows`, …), whose changes the hook would refuse as changes
+of the mailing.
 
 `checkRow` lets the carrier `system` through and refuses everyone else, in every state of the
 mailing (`massmail.module_only`), also when someone links a row to another mailing or unlinks it. A row is a part of its mailing, and on kernel 0.12 the rights on
@@ -260,6 +270,25 @@ only approval. Only the module writes that state of a mailing, so an approval cr
 way fails: before `approve` the mailing is not approved, after it there is one already.
 
 None of the hooks can be called as an operation (`hookOnly`).
+
+### Known limits
+
+Some operations of the kernel on a mailing run none of these hooks. None of them lets anything
+that was not approved reach a recipient; each either fails closed or changes nothing the mails are
+built from:
+
+- **Detaching `massmail:Mailing`.** The object is no mailing any more: `sendBatch` hands nothing
+  more over and `mail` no longer finds an approved mailing for the campaign. Attaching the type
+  again makes a new draft under the rules of a create, but the rows of the old mailing stay
+  linked to the object: once a list is loaded again, its rows are no longer numbered each once,
+  and `approve` refuses. Create a new mailing instead.
+- **`move`, `place` and `remove`.** They change the rooms a mailing lies in, and with them who may
+  read or write it; they write no value. A mailing the person who approved can no longer read is
+  not handed over until that is undone.
+- **`content`.** The content of a mailing is its stored list. Replacing it while the list is being
+  loaded makes the next `loadRecipients` fail (`massmail.changed`, against `listSha256`); once the
+  list is loaded the content is not read again: the mails are built from the rows, which are
+  fixed and part of the approval.
 
 ## Filters
 

@@ -54,6 +54,10 @@ A `massmail:Letterhead` is the frame of every mail:
 
 A letterhead without `{{ content }}` is refused (`massmail.bad_template`).
 
+A letterhead and its assets are part of the fingerprint of every mailing that uses it. Changing
+them after an approval stops the hand-over of all approved mailings with that letterhead
+(`massmail.changed`) until the old state is put back; for a new design, make a new letterhead.
+
 ## Images, stylesheets, fonts and attachments
 
 Nothing is fetched from the network when a mail is built. Every file a template names is a
