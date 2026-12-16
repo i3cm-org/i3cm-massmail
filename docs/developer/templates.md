@@ -63,7 +63,7 @@ Nothing is fetched from the network when a mail is built. Every file a template 
 |---|---|
 | `<img src="logo.png">` or `![Logo](logo.png)` | `name: "logo.png"`, `role: "asset"`; embedded in the mail (or linked, with `images: "link"`) |
 | `<link rel="stylesheet" href="style.css">` | `name: "style.css"`, `role: "asset"`; the rules are written into the elements, as mail programs need it |
-| a file for every mail | `role: "attachment"`; in the mail it is called by the file name of its content, else by `name` (with a warning) |
+| a file for every mail | `role: "attachment"`; in the mail it is called by the file name of its content, else `attachment-<n>` by its place (with a warning) |
 | a file for some rows | `role: "file"`; the row names it in the column given as `attachmentColumn`; in the mail it is called by the file name of its content, which it must have |
 
 - `logo.png`, `./logo.png` and `/logo.png` name the same asset. An asset of the mailing wins over
@@ -75,6 +75,9 @@ Nothing is fetched from the network when a mail is built. Every file a template 
   row say what was removed or looks wrong (a missing `alt` text, an HTML part above 102 KB).
 - SVG images are refused: the row fails with `renderFailed`, because the `mail` module does not
   take them.
+- The assets of role `asset` and `attachment` of a mailing and its letterhead hold at most 8 MiB
+  together (`massmail.too_many_parts`): every call that builds mails reads them all. A file of
+  role `file` larger than a mail can be is not read, and the rows naming it fail.
 
 ## Recipients
 

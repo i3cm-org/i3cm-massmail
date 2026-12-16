@@ -25,8 +25,8 @@ One template sent to every row of a recipient list. Its content is the recipient
 | `images` | `embed` \| `link` | Images of the letterhead and body embedded in the mail (default) or linked |
 | `parts` | `html` \| `text` | Send HTML with a text part (default) or text only |
 | `textWidth` | int? | Line width of a derived text part |
-| `fromName` | string? | Display name of the sender; the address is the mailbox's |
-| `replyTo` | string[]? | Reply-To addresses |
+| `fromName` | string? | Display name of the sender; the address is the mailbox's. One line, no control characters, at most 2000 characters |
+| `replyTo` | string[]? | Reply-To addresses, plain addresses only (as in the address columns, without `Name <…>`) |
 | `to`, `cc`, `bcc` | string[]? | Fixed recipients of every mail (Bcc only in the envelope). A mailing needs `to` or `toColumns` |
 | `toColumns`, `ccColumns`, `bccColumns` | string[]? | Columns of the list that hold addresses (several per cell, separated by `,` or `;`, each bare or as `Name <address>`). Cannot change while the list is being loaded |
 | `skipColumn` | string? | A row with `nein`, `no`, `false` or `0` there is left out. Cannot change while the list is being loaded |
@@ -36,7 +36,7 @@ One template sent to every row of a recipient list. Its content is the recipient
 | `maxMailSizeKb` | int? | Largest mail in KiB, 1 to 2048 (default 2048, also checked when changed), counted as `mail` counts it, see [limits](../architecture.md#limits) |
 | `fourEyes` | boolean? | The author may not approve; once on, it stays on |
 | `status` | `draft` \| `rendering` \| `approved` \| `cancelled`, indexed *(module)* | `rendering` while `renderBatch` has rows left to check; `approved` stays while and after the rows are handed over; see [architecture](../architecture.md#the-life-of-a-mailing) |
-| `createdBy` | string *(module)* | Account that created the mailing |
+| `createdBy` | string *(module)* | Account that created the mailing; every create must name the caller here |
 | `columns`, `rows`, `skipped`, `listSha256` | *(module)* | The loaded list: its columns, rows used, rows skipped, SHA-256 |
 | `loaded` | int? *(module)* | Rows created so far; the list is loaded completely when it equals `rows` |
 | `listOptions` | string? *(module)* | JSON: the reading options of the first `loadRecipients` (`format`, `delimiter`, `sheet`) and the column settings then (`toColumns`, `ccColumns`, `bccColumns`, `skipColumn`, `attachmentColumn`); the following calls read the list with these |

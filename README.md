@@ -25,7 +25,8 @@ Mail merge module for [i3cm](https://github.com/i3cm-org/i3cm-base), namespace `
 A mailing combines a template, a letterhead and a list of recipients into one mail per row of the
 list. The module checks the list, checks every mail as the `mail` module will take it, shows
 previews, and lets a person approve the mailing; nothing is handed over for sending before that
-approval, and an agent cannot give it.
+approval, and an agent or drone account cannot give it (an agent using a person's credentials
+counts as that person).
 
 **Work in progress.** The module is a thin layer over the `mail` module. Built: the mails are
 checked with the kernel's mail merge (`i3cm-text`, feature `merge`), the module stores no message,

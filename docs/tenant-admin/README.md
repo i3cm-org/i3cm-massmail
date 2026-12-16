@@ -25,13 +25,21 @@ loaded; a mistake in the list needs a new mailing. Deleting a mailing deletes it
 Nothing is handed over for sending until a person approves the mailing:
 
 - **Only persons approve.** `approve` refuses agents and drones (`massmail.human_required`), even
-  when they hold `approver`. Give `approver` to people who check what goes out.
+  when they hold `approver`. The module knows a person by the account type
+  (`base:PersonAccount`): an agent given a person's credentials counts as that person, so keep
+  the credentials of approvers to the people themselves. Give `approver` to people who check what
+  goes out.
 - **The approval is bound to what was checked.** It names the number of mails and the fingerprint
   of template, letterhead, assets, list and the sender address of the mailbox. A change after
   checking makes `approve` refuse until the mails are checked again.
 - **Four eyes.** With `fourEyes` on a mailing its author may not approve it; once on, it stays on.
-- **Fixed after approval.** An approved or cancelled mailing, its mailbox and its letterhead cannot
-  change.
+  The author is recorded when the mailing is created, and a mailing without a recorded author is
+  not approved with four eyes.
+- **What is fixed after approval.** An approved or cancelled mailing, and which mailbox and
+  letterhead it uses, cannot change. The content of the letterhead, its assets and the mailing's
+  assets are not frozen: anyone with `author` can still change them, but then the mailing stops
+  handing over (`massmail.changed`) until the old state is put back, or it is cancelled. Nothing
+  changed reaches a recipient.
 - **Test first.** With `redirectTo` every mail of a mailing goes to that one address instead, with
   its subject marked `[TEST to …]`; use it with a copy of the mailing before the real one.
 - **The person who approves also hands over.** `approve` records the approver as the mailing's
@@ -41,7 +49,13 @@ Nothing is handed over for sending until a person approves the mailing:
   `mail:clerk`); without it `approve` refuses with `massmail.not_sender`. If that person loses
   these rights or the account is deactivated while a mailing is going out, the hand-over stops;
   what should happen then (another approver takes over, or cancel and start again) is not decided
-  yet.
+  yet. For now: cancel (with `author`) and create a new mailing.
+- **Failed rows.** A row `mail` refused at the hand-over is `failed` (filter `handFailed`) and is
+  not sent later; its recipients are reached only by a new mailing.
+- **Cancelling.** `cancel` stops a mailing; mails already handed to `mail` stay queued there and
+  no longer move into the send window. To cancel them at `mail`, someone who may create mails at
+  the mailbox (`mail:importer` or `mail:clerk`) calls `mail:cancelCampaign` with the mailbox and
+  the mailing's id as `campaign`, repeated while `more` is true.
 
 ## A first mailing
 

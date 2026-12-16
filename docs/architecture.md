@@ -70,17 +70,23 @@ createMailing ──► draft ──loadRecipients … (40 rows per call)──�
    room of the mailbox (`massmail.not_sender`). It stores a `massmail:Approval` in the caller's
    identity, with the fingerprint of the mailing and one hash per block of 20 rows (`rowHashes`),
    and sets the mailing to `approved`, with the caller as `dispatcher` and the sender address of
-   the moment. With `fourEyes` on, the author of the mailing may not approve it. Nothing is
-   queued yet.
+   the moment. With `fourEyes` on, the author of the mailing may not approve it (the account in
+   `createdBy` and the account the kernel records as its creator), and a mailing that names no
+   author is not approved. Nothing is queued yet.
 6. **Hand over.** The person who approved calls `sendBatch` until `more` is false. Each call
-   checks the mailing, the approval and the blocks of rows it reads against the approval, builds
-   the next mails again, compares each with its `partsHash`, and hands them to
+   checks the mailing, the approval and the blocks of rows it reads against the approval,
+   computes the fingerprint of the mailing again, builds the next mails again, compares each with
+   its `partsHash`, and hands them to
    `mail:sendRendered` as one package of at most 20 mails and 2 MiB; then it moves the pointer
-   `handedSeq` behind them. `mail` queues the mails and sends them. See
+   `handedSeq` behind them. `mail` reads the attachments by id during the call; if one changed
+   since it was hashed, the order is aborted with the mails. `mail` queues the mails and sends
+   them. See
    [developer/operations.md](developer/operations.md#handing-over-sendbatch).
 7. **Cancel.** `cancel` stops a mailing at any time; it writes only the status of the mailing, and
-   nothing more is handed over. Mails already queued at `mail` are not cancelled yet
-   ([Next milestone](#next-milestone)).
+   nothing more is handed over. Mails already queued at `mail` stay `queued` there and no longer
+   move into its send window; this module does not cancel them yet
+   ([Next milestone](#next-milestone)), but anyone who may create mails at the mailbox can, with
+   `mail:cancelCampaign`.
 
 [developer/walkthrough.md](developer/walkthrough.md) shows these steps as HTTP calls.
 
@@ -90,7 +96,9 @@ The state of a mailing (`status`, `createdBy`, `renderedHash`, `checkedSeq`, `ap
 `approvedAt`, `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`,
 `listOptions`, `handedSeq`, `handedAt`, `generator`) is written by the module's operations: they
 check the caller, then write as the module's carrier `system` with the profile `keeper`. A hook
-(`checkMailing`) refuses every other write of these attributes, keeps `fourEyes` on once set,
+(`checkMailing`) refuses every other write of these attributes, under whatever type key an
+operation gives them (the kernel files a value under the type that defines it, a subtype's key
+included), demands `createdBy` of the caller on every create, keeps `fourEyes` on once set,
 keeps the columns the rows depend on while the list is being loaded (`massmail.loading`), and
 refuses any change to an approved or cancelled mailing, its mailbox or its letterhead.
 
@@ -125,13 +133,16 @@ approval. An approval made by hand is refused. See
 | Recipients, images, attachments of one mail | 100, 100, 50 |
 | Size of one asset | 16 MiB |
 | Assets of a mailing or letterhead | 500 |
+| Bytes of the assets (roles `asset` and `attachment`) of a mailing and its letterhead together | 8 MiB |
 
 - **Time per call.** The kernel gives an order of module code 10 seconds (`module.timeout`) and
   aborts it as a whole after that; an aborted call wrote nothing and can be repeated. Every call
   writes at most 50 rows and the mailing: `loadRecipients` 40 rows, `renderBatch` 25, the reset
   50, `sendBatch` the rows `mail` refused (at most 20). `renderBatch` reads only the rows it
   checks, `sendBatch` the blocks of 20 its package lies in (at most 40 rows); `approve` is the one
-  operation that reads every row of a mailing.
+  operation that reads every row of a mailing. Every call that builds mails reads all assets
+  again, at most 8 MiB, and the per-row file of its package, at most one mail's size; so the work
+  before the first mail of a call is bounded, and every call builds at least one.
 
 ## Next milestone
 
@@ -149,8 +160,8 @@ generator, once a minute: sendBatch ─► mail:sendRendered (a package)
 - **A generator hands over.** `approve` creates a generator (a schedule of the kernel) in the
   approver's identity, which calls `sendBatch` once a minute until every row is handed over;
   `autoSend: false` leaves it out. Until then the approver calls `sendBatch` in a loop, and
-  `autoSend` has no effect. `giveUp` and `resume` for a stuck row or a resting generator come with
-  it. See [decisions/0008](decisions/0008-handed-over-in-the-approvers-identity.md).
+  `approve` refuses `autoSend: true` and takes `false`. `giveUp` and `resume` for a stuck row or a
+  resting generator come with it; until then only `false` is taken. See [decisions/0008](decisions/0008-handed-over-in-the-approvers-identity.md).
 - **Cancelling in two steps.** The first `cancel` stays as built; further calls of `cancel` (or
   the generator) cancel the mails already queued at `mail` through `mail:cancelCampaign`.
 - **Progress of the mails.** `progress` with `mails: true` also counts the mails at `mail` by

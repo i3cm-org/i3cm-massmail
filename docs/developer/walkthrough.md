@@ -171,7 +171,9 @@ curl -sS -X POST -H "Authorization: Bearer $TOKEN_PERSON" -H "$JSON" \
 
 The call is made once. An agent or drone gets `massmail.human_required`; a wrong number
 `massmail.count_mismatch`; a change since checking `massmail.changed`; a person who may not create
-mails at the mailbox `massmail.not_sender`. The approval queues nothing. It makes the person the
+mails at the mailbox `massmail.not_sender`; with `fourEyes` the author `massmail.four_eyes`.
+`autoSend: true` is refused, as nothing hands the mails over by itself yet. The approval queues
+nothing. It makes the person the
 mailing's `dispatcher`, the only account that hands it over, and records the fingerprints of the
 rows, against which every package is checked.
 
@@ -198,8 +200,9 @@ done
 
 Each mail is now a `mail:Mail` in the mailbox's room, with `campaign` the id of the mailing and
 `campaignKey` the id of its row; `mail` and its sending drone send it. Before each package the
-call checks the rows against the approval and builds every mail again; a change after the approval
-stops it with `massmail.changed` and nothing goes out. An error such as `module.timeout` or
+call checks the rows and the mailing's fingerprint against the approval and builds every mail
+again; a change after the approval (also of a letterhead or an asset) stops it with
+`massmail.changed` and nothing goes out. An error such as `module.timeout` or
 `version.changed` wrote nothing and the same call is repeated; which errors to repeat is in
 [operations](operations.md#rules-for-the-caller). A row `mail` refused is `failed`, with the
 reason in `error`, and is found with the filter `handFailed`.
@@ -215,8 +218,20 @@ op cancel "{\"id\": \"$MAILING\"}"
 ```
 
 `cancel` writes only the status of the mailing; the rows keep theirs. Nothing more is handed
-over, and mails of the mailing still waiting at `mail` no longer move into its send window. `more`
-says that rows were handed over already; cancelling their mails at `mail` is planned.
+over, and mails of the mailing still waiting at `mail` no longer move into its send window. If a
+`sendBatch` runs at the same moment, `cancel` fails with `version.changed`; call it again. `more`
+is no request to call `cancel` again: it says that rows were handed over already, and their mails
+stay `queued` at `mail`. To cancel them there, the person who approved (or anyone who may create
+mails at the mailbox) calls `mail:cancelCampaign` until its `more` is false:
+
+```sh
+mailop() { curl -sS -X POST -H "$PERSON" -H "$JSON" -d "$2" "$SERVER/v1/modules/mail/ops/$1"; }
+while :; do
+  r=$(mailop cancelCampaign "{\"mailbox\": \"$MAILBOX\", \"campaign\": \"$MAILING\"}"); echo "$r" >&2
+  echo "$r" | jq -e .error_id >/dev/null && break
+  [ "$(echo "$r" | jq -r .more)" = false ] && break
+done
+```
 
 ## Next milestone
 
