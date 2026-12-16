@@ -20,7 +20,9 @@
 //!   kernel first, as a second order running at the same time would.
 //! - **Subtypes:** [`Fake::subtype`] declares a type that extends another. As in the kernel, values
 //!   given under its key are filed under the type it extends, the hooks of that type run for it,
-//!   and an update runs the hooks of every type of the object.
+//!   and an update runs the hooks of every type of the object. A hook sees an attach as the kernel
+//!   gives it: `{"op": "attach", "id", "types": {T: values}}`, with `on` `create` and the id of
+//!   the object.
 //! - **Creator:** an object created through an order records the account of the order
 //!   (`created_by` in its view), as the kernel does.
 
@@ -137,6 +139,8 @@ pub(crate) struct Fake {
     pub reads: RefCell<BTreeMap<String, usize>>,
     /// Objects the caller cannot read (the carrier can).
     pub hidden: RefCell<BTreeSet<String>>,
+    /// Objects whose `get` by the caller fails with this error.
+    pub get_errors: RefCell<BTreeMap<String, String>>,
     /// `commit` hooks: type, event, handler.
     commit_hooks: RefCell<Vec<(String, String, HookFn)>>,
     /// Events of the running job: event, types, id.
@@ -149,6 +153,17 @@ pub(crate) struct Fake {
 
 /// A change of the kernel made while a call runs.
 pub(crate) type SideEffect = Box<dyn Fn(&Fake)>;
+
+/// An operation as the kernel gives it to a hook: an attach in the shape of a create,
+/// `{"op": "attach", "id", "types": {T: values}}`, every other one as it is.
+fn hook_op(op: &Value) -> Value {
+    if op["op"] == "attach" && op.get("types").is_none() {
+        let t = op["type"].as_str().unwrap_or_default();
+        json!({ "op": "attach", "id": op["id"], "types": { t: op.get("values").cloned().unwrap_or_else(|| json!({})) } })
+    } else {
+        op.clone()
+    }
+}
 
 fn end_of(reference: &str) -> (&str, String) {
     // "massmail:Delivery.mailing": the end `mailing` at the object `from`; the other side gets
@@ -189,6 +204,7 @@ impl Fake {
             hooks: RefCell::new(vec![]),
             reads: RefCell::new(BTreeMap::new()),
             hidden: RefCell::new(BTreeSet::new()),
+            get_errors: RefCell::new(BTreeMap::new()),
             commit_hooks: RefCell::new(vec![]),
             events: RefCell::new(vec![]),
             during: RefCell::new(BTreeMap::new()),
@@ -288,6 +304,9 @@ impl Fake {
     }
 
     fn readable(&self, id: &str) -> Result<(), String> {
+        if let Some(e) = self.get_errors.borrow().get(id) {
+            return Err(e.clone());
+        }
         if self.hidden.borrow().contains(id) {
             return Err(error(
                 "object.not_found",
@@ -502,7 +521,7 @@ impl Fake {
                 }
                 let r = f(
                     self,
-                    &json!({ "phase": "before", "on": on, "type": t, "id": id, "op": op }),
+                    &json!({ "phase": "before", "on": on, "type": t, "id": id, "op": hook_op(op) }),
                 );
                 *self.me.borrow_mut() = caller;
                 r?;

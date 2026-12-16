@@ -122,6 +122,16 @@ fn entry_error(e: &Value) -> String {
     line(&text, 2000)
 }
 
+/// Whether an error of the kernel says that the object cannot be read: missing rights, or no
+/// object the caller may see (`rights.denied`, `object.not_found`).
+fn is_unreadable(e: &str) -> bool {
+    let v: Value = serde_json::from_str(e).unwrap_or(Value::Null);
+    matches!(
+        v.get("error_id").and_then(Value::as_str),
+        Some("rights.denied" | "object.not_found")
+    )
+}
+
 fn bad_answer(id: &str, what: &str) -> String {
     error(
         "massmail.bad_answer",
@@ -231,13 +241,18 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     // the mailbox as the caller reads it, as `mail` does: a mailbox the caller cannot read is a
-    // matter of rights, not a change of the sender
-    if host.get(&m.mailbox).is_err() {
-        return Err(error(
-            "massmail.not_readable",
-            "you cannot read the mailbox of the mailing",
-            json!({ "id": id, "mailbox": m.mailbox, "hint": "the person who approved needs read on the mailbox (profile mail:mailboxUser); nothing was handed over" }),
-        ));
+    // matter of rights, not a change of the sender; any other error (the kernel busy, an order to
+    // repeat) passes unchanged, so that the caller repeats the call
+    if let Err(e) = host.get(&m.mailbox) {
+        return Err(if is_unreadable(&e) {
+            error(
+                "massmail.not_readable",
+                "you cannot read the mailbox of the mailing",
+                json!({ "id": id, "mailbox": m.mailbox, "hint": "the person who approved needs read on the mailbox (profile mail:mailboxUser); nothing was handed over" }),
+            )
+        } else {
+            e
+        });
     }
     let sender = match mailing::sender(host, &m, false) {
         Ok(s) if Some(&s) == attr_str(a, "sender").as_ref() => s,

@@ -3382,3 +3382,147 @@ fn rows_carry_the_id_as_the_kernel_writes_it() {
             .all(|d| h.attrs(d, DELIVERY)["mailingId"] == json!(id))
     );
 }
+
+/// A hook that refuses an attach unless it comes as the kernel gives it to hooks.
+fn attach_as_the_kernel_gives_it(_: &dyn Host, p: &Value) -> Result<Value, String> {
+    let op = &p["op"];
+    if op["op"] == "attach"
+        && (p["on"] != "create"
+            || p["id"].as_str().is_none()
+            || op.get("type").is_some()
+            || op.get("values").is_some()
+            || !op["types"].is_object())
+    {
+        return Err(error(
+            "test.form",
+            "not the kernel's form",
+            json!({ "p": p }),
+        ));
+    }
+    Ok(json!({}))
+}
+
+// Attaching a subtype to an object that is a mailing already changes that mailing: the kernel
+// runs it as a create with the id of the object, and the rules of an update hold.
+#[test]
+fn attaching_a_subtype_to_a_mailing_follows_the_rules_of_an_update() {
+    let setup = |h: &Fake| {
+        h.subtype("x:Sub", MAILING);
+        h.hook(MAILING, "create", attach_as_the_kernel_gives_it);
+        h.hook(MAILING, "create", check_mailing);
+        h.hook(MAILING, "update", check_mailing);
+    };
+    let attach = |id: &str, values: Value| json!([{ "op": "attach", "id": id, "type": "x:Sub", "values": values }]);
+    let refused = |h: &Fake, ops: &Value| {
+        let e = h.job(|h| h.order(ops)).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.mailing_fixed", "{ops}: {e}");
+    };
+
+    // a draft with four eyes: they cannot be switched off, the state cannot be written
+    let h = Fake::new();
+    setup(&h);
+    let id = rendered(&h);
+    set_attr(&h, &id, MAILING, "fourEyes", json!(true));
+    for values in [
+        json!({ "createdBy": "acct-author", "fourEyes": false }),
+        json!({ "fourEyes": false }),
+        json!({ "createdBy": "acct-author", "status": "draft", "renderedHash": "x" }),
+        json!({ "createdBy": "acct-other" }),
+    ] {
+        refused(&h, &attach(&id, values));
+    }
+    let a = h.attrs(&id, MAILING);
+    assert_eq!(a["fourEyes"], true);
+    assert_eq!(a["createdBy"], "acct-author");
+    assert_ne!(a.get("renderedHash"), Some(&json!("x")));
+    // a template value of a draft is an ordinary change
+    h.job(|h| h.order(&attach(&id, json!({ "subject": "Neu" }))))
+        .unwrap();
+    assert_eq!(h.attrs(&id, MAILING)["subject"], "Neu");
+
+    // an approved mailing: neither its status nor its template change
+    let h = Fake::new();
+    setup(&h);
+    let id = approved_n(&h, 2);
+    let subject = h.attrs(&id, MAILING)["subject"].clone();
+    for values in [
+        json!({ "createdBy": "acct-author", "status": "draft" }),
+        json!({ "status": "draft" }),
+        json!({ "subject": "Neu" }),
+        json!({ "createdBy": "acct-author", "subject": "Neu" }),
+    ] {
+        refused(&h, &attach(&id, values));
+    }
+    let a = h.attrs(&id, MAILING);
+    assert_eq!(
+        (a["status"].clone(), a["subject"].clone()),
+        (json!("approved"), subject)
+    );
+
+    // a cancelled mailing is not set back
+    let h = Fake::new();
+    setup(&h);
+    let id = rendered(&h);
+    cancel(&h, &json!({ "id": id })).unwrap();
+    refused(
+        &h,
+        &attach(
+            &id,
+            json!({ "createdBy": "acct-author", "status": "draft" }),
+        ),
+    );
+    assert_eq!(h.attrs(&id, MAILING)["status"], "cancelled");
+
+    // attaching the mailing's type, or a subtype, to an object that is no mailing yet creates a
+    // mailing, as before
+    let h = Fake::new();
+    setup(&h);
+    h.job(|h| {
+        h.order(&attach(
+            "lh1",
+            json!({ "name": "n", "status": "draft", "createdBy": "acct-author" }),
+        ))
+    })
+    .unwrap();
+    let a = h.attrs("lh1", MAILING);
+    assert_eq!(
+        (a["status"].clone(), a["createdBy"].clone()),
+        (json!("draft"), json!("acct-author"))
+    );
+    h.job(|h| {
+        h.order(
+            &json!([{ "op": "attach", "id": "mb1", "type": MAILING, "values": {
+            "name": "m", "createdBy": "acct-author" } }]),
+        )
+    })
+    .unwrap();
+    assert_eq!(h.attrs("mb1", MAILING)["createdBy"], "acct-author");
+    // without the author it is refused, as a create
+    refused(
+        &h,
+        &json!([{ "op": "attach", "id": "as0", "type": MAILING, "values": { "name": "m" } }]),
+    );
+}
+
+// A mailbox the caller cannot read is `massmail.not_readable`; an error that asks to repeat the
+// call passes unchanged.
+#[test]
+fn only_an_unreadable_mailbox_is_not_readable() {
+    for (kernel, expected) in [
+        ("rights.denied", "massmail.not_readable"),
+        ("object.not_found", "massmail.not_readable"),
+        ("order.retry", "order.retry"),
+        ("tenant.busy", "tenant.busy"),
+    ] {
+        let h = Fake::new();
+        let id = approved_n(&h, 2);
+        h.get_errors
+            .borrow_mut()
+            .insert("mb1".into(), error(kernel, "from the kernel", json!({})));
+        let e = batch(&h, &id, json!({})).unwrap_err();
+        assert_eq!(err_id(&e), expected, "{kernel}: {e}");
+        assert!(h.calls.borrow().is_empty());
+        h.get_errors.borrow_mut().clear();
+        batch(&h, &id, json!({})).unwrap();
+    }
+}

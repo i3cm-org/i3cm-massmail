@@ -1415,8 +1415,11 @@ fn loading(a: &Map<String, Value>) -> bool {
 /// type key of `types` (create, update) and in `values` (attach), as far as the attribute is one of
 /// `massmail:Mailing`. The kernel files a value under the type that defines the attribute, also
 /// when the key names a subtype of the mailing or another type the object has; so a key other
-/// than `massmail:Mailing` is no way around the hook. The second value says whether the operation
-/// names the mailing's type itself.
+/// than `massmail:Mailing` is no way around the hook. The module does not see the catalog and
+/// cannot tell a subtype of the mailing from another type of the object, so an attribute of
+/// another type with the name of one of the mailing's counts as the mailing's: stricter than
+/// needed, never looser. The second value says whether the operation names the mailing's type
+/// itself.
 fn mailing_values(op: &Value) -> (Vec<(String, Value)>, bool) {
     let mut maps: Vec<(&str, &Map<String, Value>)> = Vec::new();
     if let Some(t) = op.get("types").and_then(Value::as_object) {
@@ -1502,9 +1505,11 @@ pub(crate) fn check_call_values<'a>(
 /// `checkMailing` (hook, `hookOnly`): the state of a mailing is the module's. For everyone but the
 /// carrier `system`, with the values the operation gives under any type key (see
 /// `mailing_values`):
-/// - create (also attaching the type): `status` only `draft`, `createdBy` given and the caller, no
-///   other state attribute;
-/// - update: no state attribute, `fourEyes` not switched off, and only while the mailing is in
+/// - create (also attaching the type to an object that is no mailing yet): `status` only `draft`,
+///   `createdBy` given and the caller, no other state attribute;
+/// - update, and attaching a type (a subtype of the mailing) to an object that is a mailing
+///   already, which the kernel runs as a create with the id of the object and which can write the
+///   mailing's attributes as well: no state attribute, `fourEyes` not switched off, and only while the mailing is in
 ///   `draft` or `rendering` (an approved or cancelled mailing is fixed); while its list is being
 ///   loaded (`0 < loaded < rows`) not the address columns, `skipColumn` or `attachmentColumn`
 ///   (`massmail.loading`), on which the rows and their order depend;
@@ -1550,8 +1555,45 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         check_call_values(values.iter().map(|(k, v)| (k.as_str(), v)))?;
     }
+    // the rules of an update; `cur` is the mailing as it is, if there is one
+    let change = |cur: Option<Map<String, Value>>| -> Result<(), String> {
+        if !named && values.is_empty() {
+            return Ok(());
+        }
+        if let Some(k) = STATE_ATTRS.iter().find(|k| has(k)) {
+            return Err(fixed(&format!("{k} is written by the module only")));
+        }
+        if let Some(cur) = cur {
+            if !editable(&cur) {
+                return Err(fixed(
+                    "the mailing is approved or cancelled and cannot change",
+                ));
+            }
+            if loading(&cur)
+                && let Some(k) = LIST_INPUTS.iter().find(|k| has(k))
+            {
+                return Err(error(
+                    "massmail.loading",
+                    &format!("{k} cannot change while the list is being loaded"),
+                    json!({ "id": id, "attribute": k, "hint": "call loadRecipients until left is 0, then change it" }),
+                ));
+            }
+            if cur.get("fourEyes").and_then(Value::as_bool) == Some(true)
+                && given(&values, "fourEyes").any(|f| f.as_bool() != Some(true))
+            {
+                return Err(fixed("fourEyes cannot be switched off"));
+            }
+        }
+        Ok(())
+    };
     match on {
         Some("create") => {
+            // an attach comes with the id of the object: is it a mailing already, the operation
+            // changes that mailing
+            let existing = if id.is_empty() { None } else { current(host)? };
+            if existing.is_some() {
+                return change(existing).map(|()| json!({}));
+            }
             if given(&values, "status").any(|s| s != "draft") {
                 return Err(fixed("a new mailing is a draft"));
             }
@@ -1570,35 +1612,7 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 return Err(fixed(&format!("{k} is written by the module only")));
             }
         }
-        Some("update") => {
-            if !named && values.is_empty() {
-                return Ok(json!({}));
-            }
-            if let Some(k) = STATE_ATTRS.iter().find(|k| has(k)) {
-                return Err(fixed(&format!("{k} is written by the module only")));
-            }
-            if let Some(cur) = current(host)? {
-                if !editable(&cur) {
-                    return Err(fixed(
-                        "the mailing is approved or cancelled and cannot change",
-                    ));
-                }
-                if loading(&cur)
-                    && let Some(k) = LIST_INPUTS.iter().find(|k| has(k))
-                {
-                    return Err(error(
-                        "massmail.loading",
-                        &format!("{k} cannot change while the list is being loaded"),
-                        json!({ "id": id, "attribute": k, "hint": "call loadRecipients until left is 0, then change it" }),
-                    ));
-                }
-                if cur.get("fourEyes").and_then(Value::as_bool) == Some(true)
-                    && given(&values, "fourEyes").any(|f| f.as_bool() != Some(true))
-                {
-                    return Err(fixed("fourEyes cannot be switched off"));
-                }
-            }
-        }
+        Some("update") if named || !values.is_empty() => change(current(host)?)?,
         Some("link" | "unlink") => {
             if let Some(cur) = current(host)?
                 && !editable(&cur)
