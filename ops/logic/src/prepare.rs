@@ -485,14 +485,16 @@ fn reading_options(a: &Map<String, Value>) -> ListOptions {
     }
 }
 
-/// The list read and checked as a whole, in memory: the rows in the order of `seq` and the
-/// count of rows skipped, or a final error.
+/// A list read and checked as a whole: its rows in the order of `seq`, the count of rows skipped
+/// and the columns.
+pub(crate) type ReadList = (Vec<mailing::ListRow>, u64, Vec<String>);
+
+/// The list read and checked as a whole, in memory, or a final error.
 pub(crate) fn read_rows(
-    host: &dyn Host,
     m: &Loaded,
     bytes: &[u8],
     opts: &ListOptions,
-) -> Result<Result<(Vec<mailing::ListRow>, u64, Vec<String>), Final>, String> {
+) -> Result<Result<ReadList, Final>, String> {
     let table =
         match recipients::read_table(bytes, &opts.format, opts.delimiter, opts.sheet.as_deref()) {
             Ok(t) => t,
@@ -573,7 +575,7 @@ fn list_portion(
     };
     let m = mailing::load(host, id, true)?;
     let opts = reading_options(a);
-    let (rows, skipped, columns) = match read_rows(host, &m, &bytes, &opts)? {
+    let (rows, skipped, columns) = match read_rows(&m, &bytes, &opts)? {
         Ok(r) => r,
         Err(f) => return write_final(host, id, view, a, &f),
     };
