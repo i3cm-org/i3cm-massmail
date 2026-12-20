@@ -5502,3 +5502,310 @@ fn a_change_of_role_in_both_places_of_attaching() {
     assert!(task_of(&h, &id).is_none());
     assert!(h.attrs(&id, MAILING).get("taskDue").is_none());
 }
+
+// The schedule `watch`.
+
+use crate::watch;
+
+/// An attribute of the mailing is empty (absent or null).
+fn empty(h: &Fake, id: &str, k: &str) -> bool {
+    h.attrs(id, MAILING).get(k).is_none_or(Value::is_null)
+}
+
+/// `watch` as the carrier, as one order of the kernel, scheduled at `at`.
+fn watch_at(h: &Fake, at: &str) -> Result<Value, String> {
+    let me = h.me.borrow().clone();
+    *h.me.borrow_mut() = CARRIER.into();
+    let r = h.job(|h| watch::watch(h, &json!({ "scheduled": at })));
+    *h.me.borrow_mut() = me;
+    r
+}
+
+/// One run of `watch` as the carrier with the place of attaching given, as one order of the
+/// kernel; what it did, or its error.
+fn watch_run(h: &Fake, at: &str, attach: bool) -> Result<watch::Run, String> {
+    let me = h.me.borrow().clone();
+    *h.me.borrow_mut() = CARRIER.into();
+    let got = std::cell::RefCell::new(None);
+    let r = h.job(|h| {
+        let run = watch::run(h, &json!({ "scheduled": at }), attach)?;
+        *got.borrow_mut() = Some(run);
+        Ok(json!({}))
+    });
+    *h.me.borrow_mut() = me;
+    r.map(|_| got.into_inner().unwrap())
+}
+
+/// An approved mailing `m<i>` handed over by a generator `g<i>` in `state`, put directly.
+fn put_handing(h: &Fake, i: usize, state: &str) -> String {
+    let (id, g) = (format!("m{i:04}"), format!("g{i:04}"));
+    h.put(
+        &id,
+        "r1",
+        MAILING,
+        json!({ "name": "n", "status": "approved", "rows": 3, "handedSeq": 1, "createdBy": "acct-author",
+                "dispatcher": "acct-author", "approvedBy": "acct-author", "generator": g }),
+    );
+    h.k.borrow_mut()
+        .generators
+        .insert(g, json!({ "state": state, "failures": 0 }));
+    id
+}
+
+const AT: &str = "2026-12-04T12:00:00+00:00";
+
+// The fallback: operations write `taskDue`, `watch` attaches the task as the carrier and empties
+// `taskDue`; when nothing is wanted any more it only empties it. A task that no longer fits is
+// brought in step as well. The declared rule fits the place of attaching, and so does the
+// interval the number of a run is counted in.
+#[test]
+fn watch_attaches_what_is_due_and_its_rule_fits_the_place_of_attaching() {
+    let h = Fake::new();
+    *h.commit_checks_role.borrow_mut() = true;
+    let id = with_list(&h, &mailing_params(), &list_of(2));
+    h.job(|h| task::sync_task_with(h, &id, false).map(|o| json!(o.as_str())))
+        .unwrap();
+    *h.commit_checks_role.borrow_mut() = false;
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    h.order_as_system(&Value::Array(task::detach_ops(&id)))
+        .unwrap();
+    *h.commit_checks_role.borrow_mut() = true;
+    h.job(|h| task::sync_task_with(h, &id, false).map(|o| json!(o.as_str())))
+        .unwrap();
+    assert_eq!(h.attrs(&id, MAILING)["taskDue"], "approve");
+    assert!(task_of(&h, &id).is_none());
+    // a mailing whose task is due, but cancelled meanwhile: taskDue emptied, nothing attached
+    let gone = with_list(&h, &mailing_params(), &list_of(2));
+    set_attr(&h, &gone, MAILING, "taskDue", json!("check_needed"));
+    set_attr(&h, &gone, MAILING, "status", json!("cancelled"));
+    // the run attaches as the carrier: the role checked in its identity passes
+    let r = watch_at(&h, AT).unwrap();
+    assert_eq!(
+        r,
+        json!({ "candidates": 2, "visited": 2, "written": 2, "left": 0 })
+    );
+    let t = task_of(&h, &id).unwrap();
+    assert_eq!(
+        (t["role"].as_str(), t["subject"].as_str()),
+        (Some("massmail:approver"), Some("approve · 2"))
+    );
+    assert!(empty(&h, &id, "taskDue"));
+    assert!(empty(&h, &gone, "taskDue") && task_of(&h, &gone).is_none());
+    // in step: a further run writes nothing
+    let r = watch_at(&h, AT).unwrap();
+    assert_eq!(
+        (r["candidates"].as_u64(), r["written"].as_u64()),
+        (Some(1), Some(0))
+    );
+    // a task that no longer fits (found through @ownTasks): detached
+    set_attr(&h, &id, MAILING, "status", json!("cancelled"));
+    let r = watch_at(&h, AT).unwrap();
+    assert_eq!(r["written"], 1);
+    assert!(task_of(&h, &id).is_none());
+    // the rule and the interval follow the place of attaching
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../i3cm");
+    let module = std::fs::read_to_string(format!("{root}/module.ts")).unwrap();
+    assert!(module.contains(&format!(
+        "export const schedules: ScheduleDef[] = [ {{ op: \"watch\", rrule: \"{}\" }} ];",
+        watch::WATCH_RRULE
+    )));
+    assert_eq!(watch::WATCH_RRULE, watch::rrule(task::ATTACH_IN_ORDER));
+    assert_eq!(watch::rrule(true), "FREQ=HOURLY");
+    assert_eq!(watch::rrule(false), "FREQ=MINUTELY;INTERVAL=10");
+    assert_eq!(
+        (watch::interval_secs(true), watch::interval_secs(false)),
+        (3600, 600)
+    );
+    assert!(module.contains("{ name: \"watch\", impersonates: [\"system\"] }"));
+    // the number of a run counts in the interval of its rule
+    let h = Fake::new();
+    for i in 0..40 {
+        put_handing(&h, i, "active");
+    }
+    // 1970-01-01T05:20:00Z: run 5 of the hourly rule, run 32 of the rule every 10 minutes
+    let at = "1970-01-01T05:20:00+00:00";
+    assert_eq!(watch_run(&h, at, true).unwrap().start, 50 % 40);
+    assert_eq!(watch_run(&h, at, false).unwrap().start, 320 % 40);
+}
+
+// A resting generator: `handRestingSince` set and the task `handover_stopped` to the dispatcher
+// in one write; running again, or gone, empties it and detaches the task. `sendBatch` that moves
+// the pointer, and with `resume`, empty it too.
+#[test]
+fn watch_notices_a_resting_generator() {
+    let h = Fake::new();
+    let id = approved_n(&h, 30);
+    let g = h.attrs(&id, MAILING)["generator"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rest =
+        |h: &Fake| h.k.borrow_mut().generators.get_mut(&g).unwrap()["state"] = json!("resting");
+    // running: nothing to write
+    let r = watch_at(&h, AT).unwrap();
+    assert_eq!(
+        r,
+        json!({ "candidates": 1, "visited": 1, "written": 0, "left": 0 })
+    );
+    rest(&h);
+    let n = h.k.borrow().orders.len();
+    let r = watch_at(&h, AT).unwrap();
+    assert_eq!(r["written"], 1);
+    assert_eq!(h.k.borrow().orders.len(), n + 1, "one write");
+    assert_eq!(
+        h.attrs(&id, MAILING)["handRestingSince"],
+        "2026-12-04T12:00:00Z"
+    );
+    let t = task_of(&h, &id).unwrap();
+    assert_eq!(t["role"], "massmail:approver");
+    assert_eq!(t["subject"], "handover_stopped · 2026-12-04T12:00:00Z");
+    assert_eq!(ends(&h, &id, "assignees"), ["acct-author"]);
+    assert_eq!(
+        progress(&h, &json!({ "id": id })).unwrap()["handRestingSince"],
+        "2026-12-04T12:00:00Z"
+    );
+    // still resting: nothing written again
+    assert_eq!(watch_at(&h, AT).unwrap()["written"], 0);
+    // running again: emptied, task detached
+    h.k.borrow_mut().generators.get_mut(&g).unwrap()["state"] = json!("active");
+    assert_eq!(watch_at(&h, AT).unwrap()["written"], 1);
+    assert!(empty(&h, &id, "handRestingSince") && task_of(&h, &id).is_none());
+    // gone from the kernel's list: the same
+    rest(&h);
+    watch_at(&h, AT).unwrap();
+    assert!(task_of(&h, &id).is_some());
+    let kept = h.k.borrow_mut().generators.remove(&g).unwrap();
+    assert_eq!(watch_at(&h, AT).unwrap()["written"], 1);
+    assert!(empty(&h, &id, "handRestingSince") && task_of(&h, &id).is_none());
+    h.k.borrow_mut().generators.insert(g.clone(), kept);
+    // a list of generators that cannot be read decides nothing about resting
+    h.answer("generator", Err(kernel_error("rights.denied")));
+    assert_eq!(watch_at(&h, AT).unwrap()["written"], 0);
+    // sendBatch that moves the pointer empties it
+    watch_at(&h, AT).unwrap();
+    assert!(!empty(&h, &id, "handRestingSince"));
+    let r = batch(&h, &id, json!({ "limit": 1 })).unwrap();
+    assert_eq!(r["task"], "detached", "{r}");
+    assert!(empty(&h, &id, "handRestingSince") && task_of(&h, &id).is_none());
+    // and so does sendBatch with resume, which sets the generator going
+    watch_at(&h, AT).unwrap();
+    assert!(!empty(&h, &id, "handRestingSince"));
+    let r = batch(&h, &id, json!({ "limit": 1, "resume": true })).unwrap();
+    assert_eq!(
+        (r["resumed"].as_bool(), r["task"].as_str()),
+        (Some(true), Some("detached")),
+        "{r}"
+    );
+    assert!(empty(&h, &id, "handRestingSince") && task_of(&h, &id).is_none());
+    assert_eq!(watch_at(&h, AT).unwrap()["written"], 0);
+}
+
+// Limits of a run: every page of a list is read; the start moves by 10 with the number of the
+// run; the first section always runs; no section starts after 4 s; no mailing is visited or
+// written after 7 s; `left` counts the rest; within ⌈n/10⌉ runs every candidate was in a first
+// section.
+#[test]
+fn watch_works_in_sections_within_its_budget() {
+    // more than 500 candidates in a list
+    let h = Fake::new();
+    for i in 0..1203 {
+        put_handing(&h, i, "active");
+    }
+    let r = watch_at(&h, AT).unwrap();
+    assert_eq!(
+        r,
+        json!({ "candidates": 1203, "visited": 1203, "written": 0, "left": 0 })
+    );
+    // 37 candidates; a clock that moves 400 ms per reading lets only the first section run
+    let h = Fake::new();
+    let ids: Vec<String> = (0..37).map(|i| put_handing(&h, i, "active")).collect();
+    h.set_tick(chrono::Duration::milliseconds(400));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut last: Option<usize> = None;
+    for k in 0..4 {
+        let at = format!("1970-01-0{}T0{k}:00:00+00:00", 2);
+        let run = watch_run(&h, &at, true).unwrap();
+        assert_eq!(run.visited.len(), 10);
+        let want: Vec<String> = (0..10).map(|i| ids[(run.start + i) % 37].clone()).collect();
+        assert_eq!(run.visited, want);
+        if let Some(l) = last {
+            assert_eq!(run.start, (l + 10) % 37);
+        }
+        last = Some(run.start);
+        seen.extend(run.visited);
+    }
+    assert_eq!(
+        seen.len(),
+        37,
+        "every candidate in a first section within 4 runs"
+    );
+    // 600 ms per reading: the first section runs to its end though 4 s passed in it
+    h.set_tick(chrono::Duration::milliseconds(600));
+    let r = watch_at(&h, AT).unwrap();
+    assert_eq!(
+        r,
+        json!({ "candidates": 37, "visited": 10, "written": 0, "left": 27 })
+    );
+    // 300 ms: the second section starts at 3.3 s and runs; the third would start at 6.9 s
+    h.set_tick(chrono::Duration::milliseconds(300));
+    assert_eq!(watch_at(&h, AT).unwrap()["visited"], 20);
+    // 700 ms: the tenth mailing comes at 7 s and is neither visited nor written
+    let h = Fake::new();
+    let ids: Vec<String> = (0..12).map(|i| put_handing(&h, i, "resting")).collect();
+    h.set_tick(chrono::Duration::milliseconds(700));
+    let run = watch_run(&h, "1970-01-01T00:00:00+00:00", true).unwrap();
+    assert_eq!((run.start, run.visited.len(), run.written.len()), (0, 9, 9));
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(empty(&h, id, "handRestingSince"), i >= 9, "{id}");
+    }
+}
+
+// A run writes without expected versions, the task too; a write that fails discards the whole
+// run, also what it wrote at other mailings; a mailing whose write fails lastingly discards every
+// run that reaches it, and no other; anyone but the carrier is refused.
+#[test]
+fn watch_writes_without_versions_and_fails_whole() {
+    let h = Fake::new();
+    let ids: Vec<String> = (0..3).map(|i| put_handing(&h, i, "resting")).collect();
+    let n = h.k.borrow().orders.len();
+    assert_eq!(watch_at(&h, AT).unwrap()["written"], 3);
+    let w = orders_since(&h, n);
+    assert!(!w.contains("expectVersions"), "{w}");
+    assert!(
+        w.contains("\"attach\"") && w.contains("handRestingSince"),
+        "{w}"
+    );
+    // a lock on the middle one: the error passes unchanged and nothing of the run stays
+    let h = Fake::new();
+    let ids2: Vec<String> = (0..3).map(|i| put_handing(&h, i, "resting")).collect();
+    h.locked.borrow_mut().insert(ids2[1].clone());
+    let e = watch_at(&h, AT).unwrap_err();
+    assert_eq!(err_id(&e), "lock.held");
+    for id in &ids2 {
+        assert!(
+            empty(&h, id, "handRestingSince") && task_of(&h, id).is_none(),
+            "{id}"
+        );
+    }
+    // every run fails while every run reaches it
+    assert_eq!(
+        err_id(&watch_at(&h, "2026-12-04T13:00:00+00:00").unwrap_err()),
+        "lock.held"
+    );
+    // with more candidates than a run reaches, only the runs whose sections hold it
+    let h = Fake::new();
+    let ids3: Vec<String> = (0..25).map(|i| put_handing(&h, i, "resting")).collect();
+    h.locked.borrow_mut().insert(ids3[12].clone());
+    h.set_tick(chrono::Duration::milliseconds(400));
+    // run 1 starts at 10 and reaches the locked one
+    let e = watch_run(&h, "1970-01-01T01:00:00+00:00", true).unwrap_err();
+    assert_eq!(err_id(&e), "lock.held");
+    assert!(empty(&h, &ids3[10], "handRestingSince"));
+    // run 0 starts at 0 and does not
+    let run = watch_run(&h, "1970-01-01T00:00:00+00:00", true).unwrap();
+    assert_eq!(run.written, ids3[..10].to_vec());
+    // a person may not run it
+    let e = h.job(|h| watch::watch(h, &json!({}))).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+    assert_eq!(ids.len(), 3);
+}

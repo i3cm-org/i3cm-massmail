@@ -39,7 +39,10 @@
 //! hand-over), the module attaches a `tasks:Task` to it with the responsible role and detaches it
 //! when the cause is gone (`task`). The hook `noteChange` empties the fingerprint of a checked
 //! draft as soon as someone changes its template, recipients, mailbox or letterhead, so that the
-//! task asks for a new check; `acknowledge` accepts the rows that failed at the hand-over.
+//! task asks for a new check; `acknowledge` accepts the rows that failed at the hand-over. The
+//! schedule `watch` runs every hour as the carrier: it notices a generator that rests
+//! (`handRestingSince`, the task `handover_stopped`) and brings in step the tasks no call did
+//! (`watch`).
 //!
 //! The module never sends itself. `cancel` stops a mailing in two steps: the first call writes only
 //! its status, every further call (and every `sendBatch` of the stopped mailing) cancels the mails
@@ -56,6 +59,7 @@ pub mod entry;
 pub mod mailing;
 pub mod recipients;
 pub mod task;
+pub mod watch;
 
 use serde_json::{Map, Value, json};
 
@@ -65,6 +69,7 @@ pub use mailing::{
     load_recipients, note_change, preview, progress, render_batch,
 };
 pub use task::sync_task;
+pub use watch::watch;
 
 pub const MAILING: &str = "massmail:Mailing";
 pub const DELIVERY: &str = "massmail:Delivery";

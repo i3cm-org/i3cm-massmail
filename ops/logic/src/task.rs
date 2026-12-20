@@ -41,15 +41,18 @@
 //! make (`may_as_system`; a mailing outside the module's room) is skipped (`denied`).
 //!
 //! **One write, from a fresh read.** [`sync_task`] reads the mailing as the carrier immediately
-//! before its own order and writes with `expectVersions` on that version: of two syncs at the same
+//! before its own write and writes with `expectVersions` on that version: of two syncs at the same
 //! time only one attaches. The other fails, and its order with it: with `version.changed` when it
 //! read the older version, with `order.retry` when the kernel (0.12.8) finds the object written by
-//! an order that committed while this one waited. Both mean: repeat the operation.
+//! an order that committed while this one waited. Both mean: repeat the operation. The schedule
+//! `watch` is the exception: it writes the [`plan`] without `expectVersions`, because a
+//! `version.changed` would discard its whole run (`crate::watch`).
 //!
 //! **Where the task is attached.** With [`ATTACH_IN_ORDER`] true the operation attaches the task
 //! itself, as the carrier. With it false no operation writes a `role`: where a task would be
-//! attached, the mailing gets `taskDue` with the wanted state instead, for a later run to attach.
-//! The module as built here attaches in the operation; nothing runs later yet.
+//! attached, the mailing gets `taskDue` with the wanted state instead, for the schedule `watch` to
+//! attach as the carrier (`crate::watch`), which then runs every 10 minutes instead of every hour.
+//! The module as built here attaches in the operation.
 
 use serde_json::{Map, Value, json};
 
@@ -70,8 +73,9 @@ pub const ORIGIN: &str = "massmail";
 pub const PREPARING: &str = "massmail:Preparing";
 /// The most characters of a subject.
 pub const MAX_SUBJECT: usize = 200;
-/// Whether operations attach the task themselves (true), or only write `taskDue` for a later run to
-/// attach (false). The module is built with true.
+/// Whether operations attach the task themselves (true), or only write `taskDue` for the schedule
+/// `watch` to attach (false). The module is built with true. The rule of the schedule in
+/// `i3cm/module.ts` follows it (`crate::watch::WATCH_RRULE`).
 pub const ATTACH_IN_ORDER: bool = true;
 
 /// The statuses that close a task; the module's task found closed is opened again.
@@ -294,7 +298,7 @@ pub fn holds_own(view: &Value) -> bool {
     matches!(held(view), Held::Ours { .. } | Held::Blocked)
 }
 
-/// The module's task at the mailing as read, as `progress` shows it: `{state, subject}`, the
+/// The module's task at the mailing as read, as `progress` shows it: `{state, subject, role}`, the
 /// state being the key the subject starts with.
 pub fn shown(view: &Value) -> Option<Value> {
     if !holds_own(view) {

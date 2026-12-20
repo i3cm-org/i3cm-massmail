@@ -43,6 +43,13 @@
 //!   in the identity of the order, `tasks.status_reserved`, `tasks.no_responsible`); a refusal
 //!   aborts the order. With [`Fake::commit_checks_role`] the role is checked once more at the end
 //!   of the job, in the identity of the whole job.
+//! - **Locks:** an object in [`Fake::locked`] is held by someone else: every order that writes it
+//!   is refused with `lock.held` (409), and the job fails with it.
+//! - **Lost races and failed reads of the carrier:** [`Fake::system_order_errors`] refuses the
+//!   next orders of the carrier with the given errors (as `order.retry` of a concurrent order);
+//!   [`Fake::system_get_errors`] lets `get_as_system` of an object fail.
+//! - **Named filters:** a `query` with `where` `@massmail:<name>` evaluates the filter as
+//!   `i3cm/module.ts` declares it (with `exists()` and `empty()`), on the type it names.
 //! - **Rights of the carrier:** `may_as_system` refuses what [`Fake::deny_system`] names, and any
 //!   right at `tasks:Task` of an object outside the module's room (`r1`).
 
@@ -200,6 +207,12 @@ pub(crate) struct Fake {
     after_hooks: RefCell<Vec<AfterHook>>,
     /// Every call of an `after` hook: event, id.
     pub after_calls: RefCell<Vec<(String, String)>>,
+    /// Objects locked by someone else: every order that writes one is refused with `lock.held`.
+    pub locked: RefCell<BTreeSet<String>>,
+    /// Errors of the next orders of the carrier, one per order: a concurrent order won the race.
+    pub system_order_errors: RefCell<VecDeque<String>>,
+    /// Objects whose `get_as_system` fails with this error.
+    pub system_get_errors: RefCell<BTreeMap<String, String>>,
 }
 
 /// An `after` hook: type, event, end of a link, handler.
@@ -284,6 +297,9 @@ impl Fake {
             role_writes: RefCell::new(vec![]),
             after_hooks: RefCell::new(vec![]),
             after_calls: RefCell::new(vec![]),
+            locked: RefCell::new(BTreeSet::new()),
+            system_order_errors: RefCell::new(VecDeque::new()),
+            system_get_errors: RefCell::new(BTreeMap::new()),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -863,6 +879,21 @@ impl Fake {
     pub fn apply(&self, system: bool, ops: &Value) -> Result<Value, String> {
         let before = self.k.borrow().objects.clone();
         let list = ops.get("ops").unwrap_or(ops).as_array().unwrap().clone();
+        // an object someone else holds locked: refused before anything runs
+        for op in &list {
+            for k in ["id", "from"] {
+                if let Some(id) = op.get(k).and_then(Value::as_str)
+                    && self.locked.borrow().contains(id)
+                {
+                    self.k.borrow_mut().orders.push((system, ops.clone()));
+                    return Err(self.fail(error(
+                        "lock.held",
+                        "the object is locked",
+                        json!({ "id": id, "holder": "acct-other" }),
+                    )));
+                }
+            }
+        }
         let r = self
             .run_hooks(system, ops)
             .and_then(|()| self.apply_inner(system, ops))
@@ -1081,6 +1112,17 @@ impl Fake {
     /// `query` as the carrier (`system`) or the caller, who does not see hidden objects.
     fn find_as(&self, t: &str, filter: &Value, system: bool) -> Value {
         let w = filter["where"].as_str().unwrap_or("");
+        // a named filter of the module, as `i3cm/module.ts` declares it
+        let named;
+        let w = match w.strip_prefix("@massmail:") {
+            Some(name) => {
+                let (ft, fw) = named_filter(name);
+                assert_eq!(ft, t, "filter {name} is one of {ft}");
+                named = fw;
+                named.as_str()
+            }
+            None => w,
+        };
         let limit = filter["limit"].as_u64().unwrap_or(50) as usize;
         let after = filter["after"].as_str();
         let k = self.k.borrow();
@@ -1469,8 +1511,35 @@ fn object_view(id: &str, o: &Obj) -> Value {
     v
 }
 
-/// `a = 'x' and (b = 'y' or b = 'z') and n >= 3`, as the operations write them: `=`, `!=` with
-/// strings and numbers, `<`, `<=`, `>`, `>=` with numbers.
+/// The type and expression of a filter the module declares in `i3cm/module.ts`.
+pub(crate) fn named_filter(name: &str) -> (String, String) {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../i3cm");
+    let module = std::fs::read_to_string(format!("{root}/module.ts")).unwrap();
+    let line = module
+        .lines()
+        .find(|l| l.trim_start().starts_with(&format!("{name}: {{ type: \"")))
+        .unwrap_or_else(|| panic!("no filter {name} in module.ts"));
+    let field = |k: &str| {
+        let from = line.find(&format!("{k}: \"")).unwrap() + k.len() + 3;
+        let len = line[from..].find('"').unwrap();
+        line[from..from + len].to_string()
+    };
+    (field("type"), field("where"))
+}
+
+/// Whether a value counts as there for `exists()`: not absent, null, empty text or empty list.
+fn present(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// `a = 'x' and (b = 'y' or b = 'z') and n >= 3 and c.exists()`, as the operations and the
+/// declared filters write them: `=`, `!=` with strings and numbers, `<`, `<=`, `>`, `>=` with
+/// numbers, `exists()` and `empty()`.
 pub(crate) fn matches(w: &str, a: &Map<String, Value>) -> bool {
     if w.is_empty() {
         return true;
@@ -1478,6 +1547,12 @@ pub(crate) fn matches(w: &str, a: &Map<String, Value>) -> bool {
     w.split(" and ").all(|c| {
         let c = c.trim().trim_start_matches('(').trim_end_matches(')');
         c.split(" or ").any(|t| {
+            let t = t.trim();
+            for (suffix, want) in [(".exists(", true), (".empty(", false)] {
+                if let Some(f) = t.trim_end_matches(')').strip_suffix(suffix) {
+                    return present(a.get(f.trim())) == want;
+                }
+            }
             let (f, op, v) = ["<=", ">=", "!=", "=", "<", ">"]
                 .iter()
                 .find_map(|op| {
@@ -1549,9 +1624,16 @@ impl Host for Fake {
         self.apply(false, ops)
     }
     fn order_as_system(&self, ops: &Value) -> Result<Value, String> {
+        if let Some(e) = self.system_order_errors.borrow_mut().pop_front() {
+            self.k.borrow_mut().orders.push((true, ops.clone()));
+            return Err(self.fail(e));
+        }
         self.apply(true, ops)
     }
     fn get_as_system(&self, id: &str) -> Result<Value, String> {
+        if let Some(e) = self.system_get_errors.borrow().get(id) {
+            return Err(e.clone());
+        }
         let v = self.view(id)?;
         self.count_reads(&v);
         Ok(without_rooms(v))

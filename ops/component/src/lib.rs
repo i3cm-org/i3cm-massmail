@@ -102,6 +102,7 @@ impl Guest for Massmail {
             "sendBatch" => m::send_batch,
             "cancel" => m::cancel,
             "acknowledge" => m::acknowledge,
+            "watch" => m::watch,
             "checkMailing" => m::check_mailing,
             "noteChange" => m::note_change,
             "checkRow" => m::check_row,

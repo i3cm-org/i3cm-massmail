@@ -1,4 +1,4 @@
-import type { CarrierDef, FilterDef, HookDef, OperationDef, ProfileDef } from "@i3cm/lib";
+import type { CarrierDef, FilterDef, HookDef, OperationDef, ProfileDef, ScheduleDef } from "@i3cm/lib";
 
 /**
  * The massmail module: one template sent to every row of a recipient list. The module keeps the
@@ -74,12 +74,16 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["keeper"] }
 /**
  * `renderFailed`: rows whose mail could not be built; they block the approval. `handFailed`: rows
  * the module `mail` refused when they were handed over. `ownTasks`: tasks with a role of this
- * module, the tasks it attaches to mailings.
+ * module, the tasks it attaches to mailings. `handingOver`: approved mailings with a generator.
+ * `taskDue`: mailings whose task is due to be attached by `watch` (written only while operations
+ * do not attach tasks themselves). The last three are the lists `watch` works through.
  */
 export const filters: Record<string, FilterDef> = {
   renderFailed: { type: "massmail:Delivery", where: "status = 'renderFailed'" },
   handFailed: { type: "massmail:Delivery", where: "status = 'failed'" },
   ownTasks: { type: "tasks:Task", where: "role = 'massmail:approver' or role = 'massmail:author'" },
+  handingOver: { type: "massmail:Mailing", where: "status = 'approved' and generator.exists()" },
+  taskDue: { type: "massmail:Mailing", where: "taskDue.exists()" },
 };
 
 /**
@@ -138,6 +142,14 @@ export const filters: Record<string, FilterDef> = {
  *   whose rows are all handed over and some failed, records `failedAckAt` (system), which ends the
  *   task `rows_not_handed`; answers `{mailing, acknowledged}`, false when there was nothing to
  *   acknowledge;
+ * - `watch` (the module's schedule, as the carrier `system`; anyone else gets
+ *   `massmail.module_only`): every hour one run over the mailings of `@handingOver`, `@ownTasks`
+ *   and `@taskDue`, in sections of 10 from a start that moves by 10 with every run (from the
+ *   `scheduled` time the kernel adds); no section starts after 4 s and no mailing is written after
+ *   7 s. It sets `handRestingSince` of an approved mailing whose generator rests, empties it when
+ *   the generator runs again or is gone, and brings the task in step, at most one write per
+ *   mailing, without expected versions (system); answers `{candidates, visited, written, left}`.
+ *   A write that fails discards the whole run, which passes the error on unchanged;
  * - `noteChange` (hook only, phase after): see the tasks below;
  * - `checkMailing` (hook only): for everyone but the carrier, and for values under any type key
  *   of the operation (the kernel files them under the type that defines them), a new mailing is a
@@ -174,6 +186,7 @@ export const operations: OperationDef[] = [
   { name: "sendBatch", impersonates: ["system"] },
   { name: "cancel", impersonates: ["system"] },
   { name: "acknowledge", impersonates: ["system"] },
+  { name: "watch", impersonates: ["system"] },
   { name: "checkMailing", impersonates: ["system"], hookOnly: true },
   { name: "noteChange", impersonates: ["system"], hookOnly: true },
   { name: "checkRow", impersonates: ["system"], hookOnly: true },
@@ -186,7 +199,8 @@ export const operations: OperationDef[] = [
  * (`massmail:author`, the author assigned) for a loaded draft not checked since its last change,
  * `rows_failed` (`massmail:author`, the author assigned) for a checked draft with failed rows,
  * `approve` (`massmail:approver`, no assignees) for a checked draft without failed rows,
- * `handover_stopped` (`massmail:approver`, the dispatcher assigned) while the generator rests,
+ * `handover_stopped` (`massmail:approver`, the dispatcher assigned) while the generator rests
+ * (noticed by `watch`, up to an hour later),
  * `rows_not_handed` (`massmail:approver`, the dispatcher assigned) when every row is handed over,
  * some failed and nobody acknowledged them. The subject is `<task> · <detail>` and names nothing
  * of the mailing's content. `noteChange` (after an update of a template or recipient attribute,
@@ -199,6 +213,13 @@ export const operations: OperationDef[] = [
  * approval is checked at the end of the order that creates it, against the state of its mailing
  * (see `checkApproval`).
  */
+/**
+ * `watch` every hour, as the module's carrier `system`; the one schedule of the module. The rule
+ * fits the place where tasks are attached in the code (`ATTACH_IN_ORDER`): `FREQ=HOURLY` while the
+ * operations attach them, `FREQ=MINUTELY;INTERVAL=10` while only `watch` does.
+ */
+export const schedules: ScheduleDef[] = [ { op: "watch", rrule: "FREQ=HOURLY" } ];
+
 export const hooks: HookDef[] = [
   { type: "massmail:Mailing", on: "create", phase: "before", op: "checkMailing" },
   { type: "massmail:Mailing", on: "update", phase: "before", op: "checkMailing" },
