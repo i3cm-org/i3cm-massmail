@@ -267,7 +267,8 @@ The first `cancel` writes only the status of the mailing; the rows keep theirs. 
 handed over, and mails of the mailing still waiting at `mail` no longer move into its send window;
 mails already in the send window can still go out.
 If a `sendBatch` runs at the same moment, `cancel` fails with `version.changed`; call it again.
-`more` says that the pointer has moved, so mails may still be `queued` at `mail`. While
+`more` says that the pointer has moved, so mails may still be `queued` at `mail`, or that the
+mailing still names a generator. While
 the generator runs, its next run cancels them at `mail` and then removes it. Without waiting,
 call `cancel` again until `more` is false; each further call cancels up to 50 mails at `mail`:
 

@@ -3019,11 +3019,11 @@ fn after_cancel_nothing_is_handed_over() {
             .is_none_or(Value::is_null)
     );
     assert_eq!(*h.last_writes.borrow(), 1);
-    // before any hand-over: nothing more to cancel at mail
+    // before any hand-over: nothing at mail, but the generator is left for a further call
     let h = Fake::new();
     let id = approved_n(&h, 2);
     let r = cancel(&h, &json!({ "id": id })).unwrap();
-    assert_eq!(r["more"], false);
+    assert_eq!(r["more"], true);
 }
 
 // The stop in two steps: the first call writes only the mailing, every further one cancels at
@@ -4293,4 +4293,31 @@ fn progress_counts_mails_over_pages() {
         let p = progress(&h, &json!({ "id": id, "mails": v })).unwrap();
         assert!(p.get("mails").is_none(), "{p}");
     }
+}
+
+// A first cancel before any hand-over: more is true while a generator is named, so a loop while
+// more goes on to the further call that removes it.
+#[test]
+fn a_first_cancel_says_more_while_a_generator_is_left() {
+    let h = Fake::new();
+    let id = approved_n(&h, 30);
+    let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(
+        (r["handedSeq"].as_u64(), r["more"].as_bool()),
+        (Some(0), Some(true))
+    );
+    let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(r["more"], false);
+    assert!(h.k.borrow().generators.is_empty());
+    assert!(
+        h.attrs(&id, MAILING)
+            .get("generator")
+            .is_none_or(Value::is_null)
+    );
+    // without a generator and nothing handed over: no more
+    let h = Fake::new();
+    let id = rendered(&h);
+    approve(&h, &json!({ "id": id, "count": 2, "autoSend": false })).unwrap();
+    let r = cancel(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(r["more"], false);
 }

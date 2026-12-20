@@ -1876,7 +1876,8 @@ fn may_cancel(host: &dyn Host, m: &Loaded) -> Result<bool, String> {
 ///   `mail` is not called: the stop must always succeed, and a failed call would take it back.
 ///   From then on `sendBatch` hands nothing over, `mail` takes no further mail of the mailing, and
 ///   its queued mails no longer move into the send window. Answers `{mailing, status, handedSeq,
-///   more}`; `more` is true when the pointer `handedSeq` has moved.
+///   more}`; `more` is true when the pointer `handedSeq` has moved or the mailing names a
+///   generator, which a further call removes.
 /// - **Every further call** (the mailing is `cancelled`): exactly one `mail:cancelCampaign
 ///   {mailbox, campaign}` in the caller's identity, which cancels up to 50 queued mails of the
 ///   mailing; answers `{mailing, status, cancelled, more}`. Call it again while `more` is true,
@@ -1906,7 +1907,9 @@ pub fn cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
         vec![json!({ "op": "update", "id": id, "types": { MAILING: { "status": "cancelled" } } })];
     order_expecting(host, &id, &version_of(&m.view), update)?;
     let handed = handed_of(&m.attrs);
-    Ok(json!({ "mailing": id, "status": "cancelled", "handedSeq": handed, "more": handed > 0 }))
+    // more: mails may be queued at mail, or a generator is left that only a further call removes
+    let more = handed > 0 || attr_str(&m.attrs, "generator").is_some();
+    Ok(json!({ "mailing": id, "status": "cancelled", "handedSeq": handed, "more": more }))
 }
 
 /// The `error_id` of an error, if it is one of JSON.

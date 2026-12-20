@@ -76,7 +76,11 @@ Nothing is handed over for sending until a person approves the mailing:
 - **Deleting.** A generator of the module can be removed only by the module, not by the person it
   runs as and not by you. So a mailing that names a generator cannot be deleted
   (`massmail.mailing_fixed`). Stop it, and call `cancel` again until `more` is false: that removes
-  the generator, also a resting one (`progress` then shows no `generator`). Then delete it.
+  the generator, also a resting one (`progress` then shows no `generator`). Then delete it. The
+  further `cancel` is what removes the generator, and it needs the right to create mails in the
+  room of the mailbox (a profile of `mail` that gives `create@mail:Mail`, such as `mail:importer`
+  or `mail:clerk`); give that right to the person who stops. Without it the generator stays and
+  the mailing cannot be deleted, though nothing more is handed over.
 
 ## A first mailing
 

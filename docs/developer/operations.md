@@ -124,8 +124,7 @@ Notes:
   a mail the caller may not read does not count. The kernel has no count, so this reads every
   mail of the mailing as a whole object, in pages of 500, once per state: for 2000 mails at
   least four queries and 2000 objects read. Leave it off when only the rows matter.
-  `generatorState` comes from the kernel's list of the module's generators, read in the caller's
-  identity; when the generator is gone or the list cannot be read, the field is left out, and
+  `generatorState` comes from the kernel's list of the module's generators; when the generator is gone or the list cannot be read, the field is left out, and
   that is no error. When `handedSeq` stands still for several minutes, the generator rests or its
   runs fail: call `sendBatch` by hand, and its error is the cause.
 
@@ -281,7 +280,8 @@ With `autoSend: false` there is no generator, and the approver calls `sendBatch`
    send window, or taken for sending, can still go out. The rows keep their state. The answer is
    `{mailing, status: "cancelled", handedSeq, more}`; `more` is true when the pointer
    `handedSeq` has moved, so mails may be queued at `mail` (it is true as well when every row up
-   to the pointer failed). A
+   to the pointer failed), or when the mailing names a generator, which only a further `cancel`
+   (or a run of the generator) removes. A
    first `cancel` that meets a `sendBatch` writing the mailing at the same time fails with
    `version.changed`: repeat it.
 2. **Every further `cancel`** (the mailing is `cancelled`) calls `mail:cancelCampaign {mailbox,
@@ -300,7 +300,9 @@ With `autoSend: false` there is no generator, and the approver calls `sendBatch`
 While the generator runs, nobody needs to do step 2: its next run is a `sendBatch` at a cancelled
 mailing, which cancels at `mail` in the same way, once a minute, until `more` is false, and then
 removes the generator. Both ways may run side by side. When the generator rests, step 2 by hand
-also removes it.
+is needed to remove it, and it needs the right to create mails in the room of the mailbox (a
+profile of `mail` that gives `create@mail:Mail`, such as `mail:importer` or `mail:clerk`): give
+that right to the person who stops.
 
 Who may stop: anyone who may write the mailing (`massmail:author`) and the mailing's
 `dispatcher`, the person who approved it. The dispatcher holds only read on the mailing with
@@ -395,12 +397,18 @@ closed or changes nothing the mails are built from:
   linked to the object: once a list is loaded again, its rows are no longer numbered each once,
   and `approve` refuses. Create a new mailing instead.
 - **`move`, `place` and `remove`.** They change the rooms a mailing lies in, and with them who may
-  read or write it; they write no value. A mailing the person who approved can no longer read is
+  read or write it; they write no value and run no hook, also when `remove` takes the mailing out
+  of its last room. A mailing the person who approved can no longer read is
   not handed over until that is undone.
 - **`content`.** The content of a mailing is its stored list. Replacing it while the list is being
   loaded makes the next `loadRecipients` fail (`massmail.changed`, against `listSha256`); once the
   list is loaded the content is not read again: the mails are built from the rows, which are
   fixed and part of the approval.
+- **A stop that cannot reach `mail`.** If `mail:cancelCampaign` fails lastingly for everyone who
+  may stop the mailing (most often: none of them may create mails in the room of the mailbox),
+  no call gets `more: false`; the generator stays named and the mailing cannot be deleted. Nothing
+  is handed over meanwhile. The way out is that right for the person who stops; then a further
+  `cancel` removes the generator.
 
 ## Filters
 
