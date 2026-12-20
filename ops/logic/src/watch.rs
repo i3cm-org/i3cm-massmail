@@ -8,11 +8,16 @@
 //!   `handRestingSince` emptied, the task detached;
 //! - a mailing whose task is not the wanted one, and, when the operations do not attach tasks
 //!   themselves, a mailing with `taskDue`: the task attached and `taskDue` emptied, or only emptied
-//!   when nothing is wanted any more.
+//!   when nothing is wanted any more;
+//! - a preparation without a portion for an hour: the task `prepare_stalled` to the author;
+//! - a part of the preparation at a mailing that is no draft any more (cancelled): detached.
 //!
 //! **Candidates.** The mailings of the filters `@massmail:handingOver` (approved, with a
-//! generator), `@massmail:ownTasks` (carrying a task of the module) and `@massmail:taskDue`, read
-//! as the carrier in pages of [`PAGE`] to the end of each list, ordered by id, each once.
+//! generator), `@massmail:ownTasks` (carrying a task of the module), `@massmail:taskDue` and
+//! `@massmail:preparing` (carrying the part of the preparation), read as the carrier in pages of
+//! [`PAGE`] to the end of each list, ordered by id, each once. A draft whose preparation had a
+//! portion within the last hour is passed over: the drone works on it, and its lock would fail
+//! the write.
 //!
 //! **Where a run starts.** A run is numbered by the time it was scheduled for (`scheduled`, which
 //! the kernel adds), in seconds since 1970, divided by the interval of the schedule. It starts at
@@ -56,7 +61,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 
 use crate::mailing::status_of;
-use crate::task::{self, ATTACH_IN_ORDER, TASK};
+use crate::task::{self, ATTACH_IN_ORDER, PREPARING, TASK};
 use crate::{Host, MAILING, attr_str, error, items, part, stamp};
 
 /// The rule of the schedule while operations attach tasks themselves.
@@ -74,10 +79,11 @@ pub const SECTION_BUDGET_MS: i64 = 4000;
 /// No mailing is visited or written after this time since the start of a run.
 pub const WRITE_BUDGET_MS: i64 = 7000;
 /// The lists of candidates: type and named filter.
-pub const LISTS: [(&str, &str); 3] = [
+pub const LISTS: [(&str, &str); 4] = [
     (MAILING, "@massmail:handingOver"),
     (TASK, "@massmail:ownTasks"),
     (MAILING, "@massmail:taskDue"),
+    (PREPARING, "@massmail:preparing"),
 ];
 
 /// The rule of the schedule for a place of attaching.
@@ -247,6 +253,14 @@ fn visit(
     let Some(a) = part(&view, MAILING) else {
         return Ok(Visit::Nothing);
     };
+    // a preparation at work: the drone's, and its lock would fail the write
+    if matches!(status_of(a).as_str(), "draft" | "rendering")
+        && let Some(p) = crate::prepare::preparing(&view)
+        && !crate::prepare::failed(p)
+        && !crate::prepare::stalled(p, now)
+    {
+        return Ok(Visit::Nothing);
+    }
     let mut ops = Vec::new();
     let mut after = view.clone();
     if status_of(a) == "approved"
@@ -258,7 +272,7 @@ fn visit(
         after = with_attr(&view, MAILING, "handRestingSince", v);
     }
     // the run attaches itself, in either place of attaching: it runs as the carrier
-    let (task_ops, _) = task::plan(host, id, &after, true);
+    let (task_ops, _) = task::plan_with_part(host, id, &after, true);
     ops.extend(task_ops);
     if ops.is_empty() {
         return Ok(Visit::Nothing);

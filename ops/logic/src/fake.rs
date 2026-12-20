@@ -47,9 +47,13 @@
 //!   is refused with `lock.held` (409), and the job fails with it.
 //! - **Lost races and failed reads of the carrier:** [`Fake::system_order_errors`] refuses the
 //!   next orders of the carrier with the given errors (as `order.retry` of a concurrent order);
-//!   [`Fake::system_get_errors`] lets `get_as_system` of an object fail.
+//!   [`Fake::system_get_errors`] lets `get_as_system` of an object fail, and
+//!   [`Fake::content_errors`] the reading of its content.
+//! - **Large contents:** [`Fake::content_sizes`] lets the view of an object name another
+//!   `content.size` than the bytes stored, so that a content over a limit needs no such bytes.
 //! - **Named filters:** a `query` with `where` `@massmail:<name>` evaluates the filter as
-//!   `i3cm/module.ts` declares it (with `exists()` and `empty()`), on the type it names.
+//!   `i3cm/module.ts` declares it (with `exists()`, `empty()`, `now()` at the fake's clock and
+//!   other named filters), on the type it names.
 //! - **Rights of the carrier:** `may_as_system` refuses what [`Fake::deny_system`] names, and any
 //!   right at `tasks:Task` of an object outside the module's room (`r1`).
 
@@ -213,6 +217,10 @@ pub(crate) struct Fake {
     pub system_order_errors: RefCell<VecDeque<String>>,
     /// Objects whose `get_as_system` fails with this error.
     pub system_get_errors: RefCell<BTreeMap<String, String>>,
+    /// Objects whose content cannot be read, with the error.
+    pub content_errors: RefCell<BTreeMap<String, String>>,
+    /// Objects whose view names this `content.size`.
+    pub content_sizes: RefCell<BTreeMap<String, u64>>,
 }
 
 /// An `after` hook: type, event, end of a link, handler.
@@ -300,6 +308,8 @@ impl Fake {
             locked: RefCell::new(BTreeSet::new()),
             system_order_errors: RefCell::new(VecDeque::new()),
             system_get_errors: RefCell::new(BTreeMap::new()),
+            content_errors: RefCell::new(BTreeMap::new()),
+            content_sizes: RefCell::new(BTreeMap::new()),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -519,7 +529,13 @@ impl Fake {
             .get_key_value(id)
             .or_else(|| k.objects.iter().find(|(x, _)| x.eq_ignore_ascii_case(id)))
             .ok_or_else(|| error("object.not_found", "no such object", json!({ "id": id })))?;
-        Ok(object_view(id, o))
+        let mut v = object_view(id, o);
+        if let Some(n) = self.content_sizes.borrow().get(id)
+            && v.get("content").is_some()
+        {
+            v["content"]["size"] = json!(n);
+        }
+        Ok(v)
     }
 
     /// Declare `sub` a subtype of `sup`.
@@ -1125,6 +1141,7 @@ impl Fake {
         };
         let limit = filter["limit"].as_u64().unwrap_or(50) as usize;
         let after = filter["after"].as_str();
+        let clock = *self.clock.borrow();
         let k = self.k.borrow();
         // the mails `mail` queued, as objects of `mail:Mail` in the room of the mailbox
         let mails: BTreeMap<String, Obj> = if t == "mail:Mail" {
@@ -1150,7 +1167,9 @@ impl Fake {
         let hits: Vec<Value> = source
             .iter()
             .filter(|(id, o)| {
-                o.parts.get(t).is_some_and(|a| matches(w, a))
+                o.parts
+                    .get(t)
+                    .is_some_and(|a| matches_at(w, a, Some(clock)))
                     && after.is_none_or(|x| id.as_str() > x)
                     && (system || !self.hidden.borrow().contains(id.as_str()))
             })
@@ -1541,6 +1560,12 @@ fn present(v: Option<&Value>) -> bool {
 /// declared filters write them: `=`, `!=` with strings and numbers, `<`, `<=`, `>`, `>=` with
 /// numbers, `exists()` and `empty()`.
 pub(crate) fn matches(w: &str, a: &Map<String, Value>) -> bool {
+    matches_at(w, a, None)
+}
+
+/// [`matches`] at a time for `now()` (`<`, `<=`, `>`, `>=` of a time against `now()`), and with
+/// `@<name>`, a named filter of the module, as a term.
+pub(crate) fn matches_at(w: &str, a: &Map<String, Value>, now: Option<DateTime<Utc>>) -> bool {
     if w.is_empty() {
         return true;
     }
@@ -1548,6 +1573,31 @@ pub(crate) fn matches(w: &str, a: &Map<String, Value>) -> bool {
         let c = c.trim().trim_start_matches('(').trim_end_matches(')');
         c.split(" or ").any(|t| {
             let t = t.trim();
+            if let Some(name) = t.strip_prefix('@') {
+                let (_, fw) = named_filter(name.strip_prefix("massmail:").unwrap_or(name));
+                return matches_at(&fw, a, now);
+            }
+            if let Some((f, rest)) = t.split_once(' ')
+                && let Some((op, v)) = rest.trim().split_once(' ')
+                && v.trim().starts_with("now(")
+            {
+                let now = now.expect("a clock for now()");
+                let Some(have) = a
+                    .get(f)
+                    .and_then(Value::as_str)
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc))
+                else {
+                    return false;
+                };
+                return match op {
+                    "<" => have < now,
+                    "<=" => have <= now,
+                    ">" => have > now,
+                    ">=" => have >= now,
+                    _ => panic!("{op} with now()"),
+                };
+            }
             for (suffix, want) in [(".exists(", true), (".empty(", false)] {
                 if let Some(f) = t.trim_end_matches(')').strip_suffix(suffix) {
                     return present(a.get(f.trim())) == want;
@@ -1657,6 +1707,9 @@ impl Host for Fake {
         self.content_as_system(id)
     }
     fn content_as_system(&self, id: &str) -> Result<Vec<u8>, String> {
+        if let Some(e) = self.content_errors.borrow().get(id) {
+            return Err(e.clone());
+        }
         *self
             .content_reads
             .borrow_mut()

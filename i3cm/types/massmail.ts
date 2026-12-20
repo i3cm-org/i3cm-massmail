@@ -1,4 +1,4 @@
-import { ns, hasContent, partOf, indexed, Ref, DateTime, Enum, Int } from "@i3cm/lib";
+import { ns, hasContent, partOf, indexed, requires, Ref, DateTime, Enum, Int } from "@i3cm/lib";
 import { Mailbox } from "@i3cm/mail";
 
 /**
@@ -79,10 +79,13 @@ export class Asset {
  * task about them. `handRestingSince` is the time since which the hourly check `watch` found the
  * mailing's generator resting; while it is set the `dispatcher` has a task; `watch` clears it when
  * the generator runs again or is gone, and so does a `sendBatch` that moves the pointer. An empty
- * `renderedHash` at a draft whose rows are loaded means: not checked, or changed since the check (the hook `noteChange` empties it). `taskDue` names the task a mailing
- * waits for when the module is built to leave attaching to `watch` (one of the states of its
- * task; `prepare_failed` and `prepare_stalled` are reserved for a preparation not built yet); the
- * module as delivered attaches the task in the operation itself and never writes it.
+ * `renderedHash` at a draft whose rows are loaded means: not checked, or changed since the check
+ * (the hook `noteChange` empties it). `taskDue` names the task a mailing waits for when the module
+ * is built to leave attaching to `watch` (one of the states of its task); the module as delivered
+ * attaches the task in the operation itself and never writes it. While the part
+ * `massmail:Preparing` hangs, the list is being prepared (`rows`, `columns` and `skipped` are
+ * missing until the list is read); the preparation does not write the status `rendering`, and its
+ * writes at a mailing in `rendering` set `draft`.
  */
 @ns("massmail")
 @hasContent()
@@ -135,6 +138,32 @@ export class Mailing {
   @indexed taskDue?: Enum<"prepare_failed" | "prepare_stalled" | "check_needed" | "rows_failed" | "approve" | "handover_stopped" | "rows_not_handed">;
   mailbox!: Ref<Mailbox, "massmailMailings">;
   letterhead?: Ref<Letterhead, "mailings">;
+}
+
+/**
+ * The preparation of a mailing's list, a part attached to the mailing while its list is read,
+ * loaded or checked in portions (`stepPrepare`, by the operations drone or by hand), or while it is
+ * in its error state; the module attaches and detaches it (`prepare`; hook `checkPreparing`), and
+ * the portion that checks the last row detaches it. Its attributes start with `prepare` because the
+ * filters of the type name them alone and none may share the name of an attribute of the mailing.
+ * The phase of the work (`list`, `load`, `check`) follows from `rows`, `loaded` and `checkedSeq`
+ * of the mailing.
+ * - `prepareSince`: since when the preparation is open; set anew with every portion that works.
+ * - `prepareTries`: tries reported as failed in a row (`failPrepare`); a portion that works
+ *   empties it. `prepareRetryAfter`: the earliest next try after a `retry`.
+ * - `prepareError`: the last error as `<error_id>: <description>`, at most 2000 characters; it
+ *   names line numbers and column names, never a value of the list.
+ * - `prepareStatus`: empty while it is worked through, `failed` in the error state (a final error
+ *   of the list, `failPrepare` with `failed`, or the third try).
+ */
+@ns("massmail")
+@requires(Mailing)
+export class Preparing {
+  @indexed prepareSince!: DateTime;
+  @indexed prepareTries?: Int;
+  @indexed prepareRetryAfter?: DateTime;
+  prepareError?: string;
+  @indexed prepareStatus?: Enum<"failed">;
 }
 
 /**

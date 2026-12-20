@@ -1594,6 +1594,8 @@ fn every_error_has_a_status_the_kernel_passes_on() {
         include_str!("entry.rs"),
         include_str!("recipients.rs"),
         include_str!("task.rs"),
+        include_str!("prepare.rs"),
+        include_str!("watch.rs"),
         include_str!("../../component/src/lib.rs"),
     ];
     let mut ids = std::collections::BTreeSet::new();
@@ -4818,7 +4820,7 @@ fn system_orders_since(h: &Fake, from: usize) -> Vec<Value> {
 fn the_states_of_a_task_follow_the_mailing() {
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(3));
-    let w = |h: &Fake| task::wanted(&h.get_as_system(&id).unwrap());
+    let w = |h: &Fake| task::wanted(&h.get_as_system(&id).unwrap(), h.now());
     // loaded, not checked: the author checks
     let c = w(&h).unwrap();
     assert_eq!(
@@ -4854,13 +4856,15 @@ fn the_states_of_a_task_follow_the_mailing() {
     set_attr(&h, &id, MAILING, "status", json!("rendering"));
     assert_eq!(w(&h).unwrap().state.key(), "approve");
     set_attr(&h, &id, MAILING, "status", json!("draft"));
-    // a part of the preparation: nobody has to act yet
+    // a part of the preparation at work: nobody has to act yet
+    let mut p = serde_json::Map::new();
+    p.insert("prepareSince".into(), json!(stamp(h.now())));
     h.k.borrow_mut()
         .objects
         .get_mut(&id)
         .unwrap()
         .parts
-        .insert(task::PREPARING.into(), serde_json::Map::new());
+        .insert(task::PREPARING.into(), p);
     assert!(w(&h).is_none());
     h.k.borrow_mut()
         .objects
@@ -5445,7 +5449,7 @@ fn check_failed_counts_the_rows_that_failed() {
     let id = with_list(&h, &p, &csv);
     render_batch(&h, &json!({ "id": id })).unwrap();
     del_attr(&h, &id, MAILING, "checkFailed");
-    assert!(task::wanted(&h.get_as_system(&id).unwrap()).is_none());
+    assert!(task::wanted(&h.get_as_system(&id).unwrap(), h.now()).is_none());
     render_batch(&h, &json!({ "id": id })).unwrap();
     assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 10);
     assert_eq!(task_of(&h, &id).unwrap()["subject"], "rows_failed · 10/30");
@@ -5989,4 +5993,801 @@ fn watch_counts_a_mailing_once_and_reads_every_list_to_its_end() {
         r,
         json!({ "candidates": 502, "visited": 502, "written": 0, "skipped": 0, "left": 0 })
     );
+}
+
+// The preparation: `prepare`, `stepPrepare`, `failPrepare`, the hook `checkPreparing`.
+
+use crate::task::PREPARING;
+
+/// The list `bytes` taken in at mailing `id` as the acceptance does it: the content, its SHA-256
+/// in `listSha256`, and the file name and media type in `listOptions`.
+fn put_list(h: &Fake, id: &str, bytes: &[u8], filename: &str) {
+    {
+        let mut k = h.k.borrow_mut();
+        let o = k.objects.get_mut(id).unwrap();
+        o.content = Some((bytes.to_vec(), "text/csv".into()));
+        o.filename = Some(filename.into());
+    }
+    set_attr(h, id, MAILING, "listSha256", json!(sha256_hex(bytes)));
+    set_attr(
+        h,
+        id,
+        MAILING,
+        "listOptions",
+        json!(json!({ "filename": filename, "mediaType": "text/csv" }).to_string()),
+    );
+}
+
+/// A mailing created with `params`, the list `csv` taken in and its preparation asked for.
+fn accepted(h: &Fake, params: &Value, csv: &str) -> String {
+    let id = create_mailing(h, params).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    put_list(h, &id, csv.as_bytes(), "list.csv");
+    h.job(|h| prepare(h, &json!({ "id": id }))).unwrap();
+    assert!(has_preparing(h, &id));
+    id
+}
+
+fn has_preparing(h: &Fake, id: &str) -> bool {
+    h.k.borrow().objects[id].parts.contains_key(PREPARING)
+}
+
+fn set_prep(h: &Fake, id: &str, k: &str, v: Value) {
+    h.k.borrow_mut()
+        .objects
+        .get_mut(id)
+        .unwrap()
+        .parts
+        .entry(PREPARING.to_string())
+        .or_default()
+        .insert(k.into(), v);
+}
+
+/// One portion as one order of the kernel.
+fn step(h: &Fake, id: &str) -> Result<Value, String> {
+    h.job(|h| step_prepare(h, &json!({ "id": id })))
+}
+
+/// Portions until the answer carries no `more: true`; every answer.
+fn step_all(h: &Fake, id: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    loop {
+        let r = step(h, id).unwrap();
+        assert!(r["more"].is_boolean(), "{r}");
+        let more = r["more"] == json!(true);
+        out.push(r);
+        if !more {
+            return out;
+        }
+        assert!(out.len() < 1000);
+    }
+}
+
+fn as_account<T>(h: &Fake, who: &str, f: impl FnOnce() -> T) -> T {
+    let me = h.me.borrow().clone();
+    *h.me.borrow_mut() = who.into();
+    let r = f();
+    *h.me.borrow_mut() = me;
+    r
+}
+
+fn preparing_hooks(h: &Fake) {
+    for on in ["create", "update", "delete"] {
+        h.hook(PREPARING, on, check_preparing);
+    }
+}
+
+fn rows_of(h: &Fake, id: &str) -> usize {
+    rows_by_seq(h, id).len()
+}
+
+// The part is the module's: attached, written and detached by the module only; a write of the
+// mailing and the deletion of the whole mailing pass.
+#[test]
+fn only_the_module_writes_the_part_of_the_preparation() {
+    let h = Fake::new();
+    mailing_hooks(&h);
+    preparing_hooks(&h);
+    let id = accepted(&h, &mailing_params(), &list_of(3));
+    for who in ["acct-author", "acct-drone"] {
+        as_account(&h, who, || {
+            for ops in [
+                json!([{ "op": "update", "id": id, "types": { PREPARING: { "prepareTries": 0 } } }]),
+                json!([{ "op": "detach", "id": id, "type": PREPARING }]),
+            ] {
+                let e = h.job(|h| h.order(&ops)).unwrap_err();
+                assert_eq!(err_id(&e), "massmail.module_only", "{who} {ops}");
+            }
+        });
+    }
+    assert!(has_preparing(&h, &id));
+    // a template change passes
+    h.job(|h| {
+        h.order(&json!([{ "op": "update", "id": id, "types": { MAILING: { "subject": "Neu {{ vorname }}" } } }]))
+    })
+    .unwrap();
+    // attaching it is refused as well
+    let other = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let e = h
+        .job(|h| {
+            h.order(&json!([{ "op": "attach", "id": other, "type": PREPARING,
+                "values": { "prepareSince": AT } }]))
+        })
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+    // the author deletes the whole draft with the part
+    h.job(|h| h.order(&json!([{ "op": "delete", "id": id }])))
+        .unwrap();
+    assert!(!h.k.borrow().objects.contains_key(&id));
+}
+
+// 2000 rows in portions of 40 and 25; `more` is always a boolean; the last portion detaches the
+// part and attaches the task to approve. The order of the rows is the one loadRecipients gives.
+#[test]
+fn step_prepare_loads_and_checks_2000_rows() {
+    let h = Fake::new();
+    let id = accepted(&h, &mailing_params(), &list_of(2000));
+    let answers = step_all(&h, &id);
+    assert_eq!(answers.len(), 1 + 49 + 80, "{}", answers.len());
+    let a = h.attrs(&id, MAILING);
+    assert_eq!(
+        (
+            a["rows"].as_u64(),
+            a["loaded"].as_u64(),
+            a["checkedSeq"].as_u64()
+        ),
+        (Some(2000), Some(2000), Some(2000))
+    );
+    assert_eq!(a["checkFailed"], 0);
+    assert_eq!(a["status"], "draft");
+    assert!(
+        answers[..50]
+            .iter()
+            .all(|r| r["prepare"]["phase"] == "load" || r["prepare"]["phase"] == "check")
+    );
+    assert!(answers[50..129].iter().all(|r| r["rendered"] == 25));
+    let rows = rows_by_seq(&h, &id);
+    assert_eq!(rows.len(), 2000);
+    assert!(rows.iter().enumerate().all(|(i, r)| r.0 == i as u64 + 1));
+    assert!(!has_preparing(&h, &id));
+    let last = answers.last().unwrap();
+    assert_eq!(last["more"], false);
+    assert_eq!(last["prepare"]["state"], "none");
+    assert!(
+        task_of(&h, &id).unwrap()["subject"]
+            .as_str()
+            .unwrap()
+            .starts_with("approve")
+    );
+    // nothing left: a further portion is refused
+    assert_eq!(
+        err_id(&step(&h, &id).unwrap_err()),
+        "massmail.not_preparing"
+    );
+}
+
+#[test]
+fn step_prepare_orders_the_rows_as_load_recipients() {
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["attachmentColumn"] = json!("datei");
+    p["skipColumn"] = json!("senden");
+    let files = ["c.pdf", "", "./a.pdf", "a.pdf", "b.pdf", ""];
+    let mut csv = format!("{HEADER};datei;senden\n");
+    for i in 0..95 {
+        let skip = if i % 19 == 7 { "nein" } else { "ja" };
+        csv.push_str(&format!(
+            "r{i}@example.org;;R{i};N{};;1;{};{skip}\n",
+            i % 4,
+            files[i % files.len()]
+        ));
+    }
+    let old = with_list(&h, &p, &csv);
+    let new = accepted(&h, &p, &csv);
+    step_all(&h, &new);
+    let strip = |v: Vec<(u64, u64, Value)>| v;
+    assert_eq!(strip(rows_by_seq(&h, &old)), strip(rows_by_seq(&h, &new)));
+    assert_eq!(h.attrs(&new, MAILING)["skipped"], 5);
+    assert_eq!(
+        h.attrs(&new, MAILING)["columns"],
+        h.attrs(&old, MAILING)["columns"]
+    );
+}
+
+// A portion repeated after a lost answer creates nothing twice; it writes at the version read.
+// Every portion that works renews `prepareSince` and empties the count of tries.
+#[test]
+fn a_repeated_portion_creates_nothing_twice_and_renews_the_part() {
+    let h = Fake::new();
+    h.set_now(chrono::DateTime::parse_from_rfc3339(AT).unwrap().into());
+    let id = accepted(&h, &mailing_params(), &list_of(100));
+    let n = h.k.borrow().orders.len();
+    step(&h, &id).unwrap();
+    assert!(orders_since(&h, n).contains("expectVersions"));
+    // the answer was lost: the drone calls again
+    step(&h, &id).unwrap();
+    let rows = rows_by_seq(&h, &id);
+    assert_eq!(rows.len(), 80);
+    let seqs: std::collections::BTreeSet<u64> = rows.iter().map(|r| r.0).collect();
+    assert_eq!(seqs.len(), 80);
+    // a portion that lost the race writes nothing
+    h.system_order_errors
+        .borrow_mut()
+        .push_back(kernel_error("version.changed"));
+    assert_eq!(err_id(&step(&h, &id).unwrap_err()), "version.changed");
+    assert_eq!(rows_of(&h, &id), 80);
+    // tries, retry time and error emptied, the time renewed
+    set_prep(&h, &id, "prepareTries", json!(2));
+    set_prep(&h, &id, "prepareRetryAfter", json!(AT));
+    set_prep(&h, &id, "prepareError", json!("module.timeout: x"));
+    h.set_now(
+        chrono::DateTime::parse_from_rfc3339("2026-12-04T12:05:00+00:00")
+            .unwrap()
+            .into(),
+    );
+    step(&h, &id).unwrap();
+    let p = h.attrs(&id, PREPARING);
+    assert_eq!(p["prepareSince"], "2026-12-04T12:05:00Z");
+    for k in ["prepareTries", "prepareRetryAfter", "prepareError"] {
+        assert!(p.get(k).is_none_or(Value::is_null), "{k}: {p:?}");
+    }
+    assert_eq!(rows_of(&h, &id), 100);
+}
+
+/// The preparation of `csv` (or of `bytes` set up by `setup`) ends in the error state with
+/// `error_id`; no row, the task `prepare_failed` to the author. Answers `prepareError`.
+fn fails_with(
+    h: &Fake,
+    params: &Value,
+    csv: &str,
+    setup: impl Fn(&Fake, &str),
+    error_id: &str,
+) -> String {
+    let id = accepted(h, params, csv);
+    setup(h, &id);
+    let r = step(h, &id).unwrap();
+    assert_eq!(r["more"], false, "{r}");
+    assert_eq!(r["prepare"]["state"], "failed", "{r}");
+    assert_eq!(r["prepare"]["error"]["error_id"], error_id, "{r}");
+    let p = h.attrs(&id, PREPARING);
+    assert_eq!(p["prepareStatus"], "failed");
+    assert_eq!(rows_of(h, &id), 0);
+    let a = h.attrs(&id, MAILING);
+    assert!(a.get("rows").is_none_or(Value::is_null), "{a:?}");
+    let t = task_of(h, &id).unwrap();
+    assert_eq!(t["subject"], format!("prepare_failed · {error_id}"));
+    assert_eq!(t["role"], "massmail:author");
+    assert_eq!(ends(h, &id, "assignees"), ["acct-author"]);
+    let w = task::wanted(&h.get_as_system(&id).unwrap(), h.now()).unwrap();
+    assert_eq!(
+        (w.state.key(), w.state.role()),
+        ("prepare_failed", "massmail:author")
+    );
+    // a further portion is refused
+    assert_eq!(err_id(&step(h, &id).unwrap_err()), "massmail.not_preparing");
+    p["prepareError"].as_str().unwrap().to_string()
+}
+
+// Each final error of the list: the error state, no row, the task to the author; the error names
+// line numbers and columns, never a value of the list.
+#[test]
+fn final_errors_of_the_list_are_written_by_the_portion() {
+    let h = Fake::new();
+    let p = mailing_params();
+    let none = |_: &Fake, _: &str| {};
+    // over 16 MiB: not read
+    let e = fails_with(
+        &h,
+        &p,
+        &list_of(2),
+        |h, id| {
+            h.content_sizes
+                .borrow_mut()
+                .insert(id.into(), 16 * 1024 * 1024 + 1);
+        },
+        "massmail.list_too_large",
+    );
+    assert!(e.contains("16 MiB"), "{e}");
+    // the kernel refuses to give it
+    fails_with(
+        &h,
+        &p,
+        &list_of(2),
+        |h, id| {
+            h.content_errors
+                .borrow_mut()
+                .insert(id.into(), kernel_error("module.content_too_large"));
+        },
+        "massmail.list_too_large",
+    );
+    // not readable: a line with more cells than columns
+    let e = fails_with(
+        &h,
+        &p,
+        &format!("{HEADER}\na@example.org;;A;B;;1;geheim-wert\n"),
+        none,
+        "massmail.bad_list",
+    );
+    assert!(e.contains("line 2") && !e.contains("geheim"), "{e}");
+    // missing columns, named
+    let e = fails_with(
+        &h,
+        &p,
+        "to;vorname\nx@example.org;X\n",
+        none,
+        "massmail.missing_columns",
+    );
+    assert!(
+        e.contains("cc") && e.contains("nachname") && !e.contains("x@example.org"),
+        "{e}"
+    );
+    // unusable rows: numbers and columns only
+    let mut csv = list_of(2);
+    csv.push_str("geheim-adresse;;G;N;;1\n;;Leer;N;;1\n");
+    let e = fails_with(&h, &p, &csv, none, "massmail.bad_rows");
+    assert!(
+        e.contains("line 4") && e.contains("`to`") && e.contains("line 5"),
+        "{e}"
+    );
+    assert!(!e.contains("geheim") && !e.contains("Leer"), "{e}");
+    // no row left
+    fails_with(&h, &p, &format!("{HEADER}\n"), none, "massmail.no_rows");
+    // 2001 rows
+    fails_with(&h, &p, &list_of(2001), none, "massmail.too_many_rows");
+    // not the content taken in
+    fails_with(
+        &h,
+        &p,
+        &list_of(2),
+        |h, id| set_attr(h, id, MAILING, "listSha256", json!("0".repeat(64))),
+        "massmail.changed",
+    );
+    // a content over the limit is not read
+    let id = accepted(&h, &p, &list_of(2));
+    h.content_sizes
+        .borrow_mut()
+        .insert(id.clone(), 17 * 1024 * 1024);
+    let before = h.content_reads.borrow().get(&id).copied().unwrap_or(0);
+    step(&h, &id).unwrap();
+    assert_eq!(
+        h.content_reads.borrow().get(&id).copied().unwrap_or(0),
+        before
+    );
+    // a read that fails otherwise is passed on: the drone repeats
+    let id = accepted(&h, &p, &list_of(2));
+    h.content_errors
+        .borrow_mut()
+        .insert(id.clone(), kernel_error("module.timeout"));
+    assert_eq!(err_id(&step(&h, &id).unwrap_err()), "module.timeout");
+    assert!(h.attrs(&id, PREPARING).get("prepareStatus").is_none());
+}
+
+// failPrepare counts the tries, waits after a retry and puts the part into its error state with
+// the third try or `failed`.
+#[test]
+fn fail_prepare_counts_and_gives_up() {
+    let h = Fake::new();
+    h.set_now(chrono::DateTime::parse_from_rfc3339(AT).unwrap().into());
+    let id = accepted(&h, &mailing_params(), &list_of(3));
+    let fail = |h: &Fake, p: Value| h.job(|h| fail_prepare(h, &p));
+    // status first must be one of two, after the mailing and the part
+    let e = fail(&h, json!({ "id": id, "status": "later" })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.bad_params");
+    let r = fail(&h, json!({ "id": id, "status": "retry", "errorId": "module.timeout", "description": "too slow" })).unwrap();
+    assert_eq!(r["prepare"]["state"], "waiting", "{r}");
+    assert!(r.get("more").is_none());
+    let p = h.attrs(&id, PREPARING);
+    assert_eq!(p["prepareTries"], 1);
+    assert_eq!(p["prepareRetryAfter"], "2026-12-04T12:01:00Z");
+    assert_eq!(p["prepareError"], "module.timeout: too slow");
+    fail(
+        &h,
+        json!({ "id": id, "status": "retry", "errorId": "Not An Id!", "description": "x" }),
+    )
+    .unwrap();
+    let p = h.attrs(&id, PREPARING);
+    assert_eq!(p["prepareTries"], 2);
+    assert_eq!(p["prepareRetryAfter"], "2026-12-04T12:02:00Z");
+    assert_eq!(p["prepareError"], "massmail.unknown: x");
+    assert!(task_of(&h, &id).is_none());
+    // the third try
+    fail(
+        &h,
+        json!({ "id": id, "status": "retry", "errorId": "module.timeout" }),
+    )
+    .unwrap();
+    let p = h.attrs(&id, PREPARING);
+    assert_eq!(
+        (p["prepareTries"].as_u64(), p["prepareStatus"].as_str()),
+        (Some(3), Some("failed"))
+    );
+    assert_eq!(
+        task_of(&h, &id).unwrap()["subject"],
+        "prepare_failed · module.timeout"
+    );
+    // in the error state, and without the part
+    let e = fail(&h, json!({ "id": id, "status": "retry" })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.not_preparing");
+    assert_eq!(status("massmail.not_preparing"), 409);
+    let other = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let e = fail(&h, json!({ "id": other, "status": "later" })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.not_preparing");
+    // `failed` at once
+    let id = accepted(&h, &mailing_params(), &list_of(3));
+    fail(
+        &h,
+        json!({ "id": id, "status": "failed", "errorId": "lock.lost" }),
+    )
+    .unwrap();
+    assert_eq!(h.attrs(&id, PREPARING)["prepareStatus"], "failed");
+    assert_eq!(h.attrs(&id, PREPARING)["prepareTries"], 1);
+    // prepare takes it up again
+    h.job(|h| prepare(h, &json!({ "id": id }))).unwrap();
+    let p = h.attrs(&id, PREPARING);
+    assert!(p.get("prepareStatus").is_none_or(Value::is_null), "{p:?}");
+    assert!(p.get("prepareTries").is_none_or(Value::is_null), "{p:?}");
+    assert!(task_of(&h, &id).is_none());
+}
+
+// The order of the checks: a mailing, the part, then the right.
+#[test]
+fn step_prepare_checks_mailing_and_part_before_the_right() {
+    let h = Fake::new();
+    let id = accepted(&h, &mailing_params(), &list_of(3));
+    let plain = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    asset(
+        &h,
+        "a1",
+        &id,
+        "mailing",
+        "x.png",
+        "asset",
+        b"x",
+        "image/png",
+        None,
+    );
+    h.deny("write@massmail:Preparing");
+    h.deny("write@massmail:Mailing");
+    as_account(&h, "acct-nobody", || {
+        for (target, want) in [
+            ("a1", "massmail.not_a_mailing"),
+            ("nothing", "massmail.not_a_mailing"),
+            (plain.as_str(), "massmail.not_preparing"),
+            (id.as_str(), "rights.denied"),
+        ] {
+            let e = step(&h, target).unwrap_err();
+            assert_eq!(err_id(&e), want, "{target}");
+            let e = h
+                .job(|h| fail_prepare(h, &json!({ "id": target, "status": "x" })))
+                .unwrap_err();
+            assert_eq!(err_id(&e), want, "{target}");
+        }
+    });
+    assert_eq!(status("massmail.not_a_mailing"), 404);
+    // either right lets the drone work
+    h.denied
+        .borrow_mut()
+        .retain(|d| d != "write@massmail:Preparing");
+    as_account(&h, "acct-drone", || step_all(&h, &id));
+    // and once the part is gone it hears `not_preparing`
+    h.denied
+        .borrow_mut()
+        .push("write@massmail:Preparing".into());
+    as_account(&h, "acct-drone", || {
+        assert_eq!(
+            err_id(&step(&h, &id).unwrap_err()),
+            "massmail.not_preparing"
+        )
+    });
+}
+
+// The filters of the drone over the states of the part.
+#[test]
+fn the_filters_of_the_drone_follow_the_part() {
+    let h = Fake::new();
+    h.set_now(chrono::DateTime::parse_from_rfc3339(AT).unwrap().into());
+    let states = [
+        ("p-new", json!({ "prepareSince": AT })),
+        (
+            "p-wait",
+            json!({ "prepareSince": AT, "prepareTries": 1, "prepareRetryAfter": "2026-12-04T12:01:00Z" }),
+        ),
+        (
+            "p-due",
+            json!({ "prepareSince": AT, "prepareTries": 2, "prepareRetryAfter": "2026-12-04T11:59:00Z" }),
+        ),
+        (
+            "p-failed",
+            json!({ "prepareSince": AT, "prepareTries": 1, "prepareStatus": "failed" }),
+        ),
+        ("p-third", json!({ "prepareSince": AT, "prepareTries": 3 })),
+    ];
+    for (id, p) in &states {
+        h.put(id, "r1", MAILING, json!({ "status": "draft" }));
+        h.k.borrow_mut()
+            .objects
+            .get_mut(*id)
+            .unwrap()
+            .parts
+            .insert(PREPARING.into(), p.as_object().unwrap().clone());
+    }
+    let found = |f: &str| -> Vec<String> {
+        items(
+            &h.query_as_system(PREPARING, &json!({ "where": f, "limit": 50 }))
+                .unwrap(),
+        )
+        .0
+        .iter()
+        .map(|v| v["id"].as_str().unwrap().to_string())
+        .collect()
+    };
+    assert_eq!(
+        found("@massmail:needsPrepare"),
+        ["p-due", "p-new", "p-wait"]
+    );
+    assert_eq!(found("@massmail:readyToPrepare"), ["p-due", "p-new"]);
+    assert_eq!(found("@massmail:preparing").len(), 5);
+    // after the time of the retry
+    h.set_now(
+        chrono::DateTime::parse_from_rfc3339("2026-12-04T12:01:00+00:00")
+            .unwrap()
+            .into(),
+    );
+    assert_eq!(
+        found("@massmail:readyToPrepare"),
+        ["p-due", "p-new", "p-wait"]
+    );
+}
+
+// A draft in `rendering` from before the preparation: taken up, worked through, never written as
+// `rendering`.
+#[test]
+fn the_preparation_does_not_write_rendering() {
+    let h = Fake::new();
+    let id = with_list(&h, &mailing_params(), &list_of(30));
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(h.attrs(&id, MAILING)["status"], "rendering");
+    put_list(&h, &id, list_of(30).as_bytes(), "list.csv");
+    let n = h.k.borrow().orders.len();
+    h.job(|h| prepare(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(h.attrs(&id, MAILING)["status"], "draft");
+    set_attr(&h, &id, MAILING, "status", json!("rendering"));
+    h.job(|h| {
+        fail_prepare(
+            h,
+            &json!({ "id": id, "status": "retry", "errorId": "module.timeout" }),
+        )
+    })
+    .unwrap();
+    assert_eq!(h.attrs(&id, MAILING)["status"], "draft");
+    set_attr(&h, &id, MAILING, "status", json!("rendering"));
+    let answers = step_all(&h, &id);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["rendered"], 5);
+    assert!(!orders_since(&h, n).contains("\"rendering\""));
+    assert_eq!(h.attrs(&id, MAILING)["status"], "draft");
+    let p = h.job(|h| progress(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(p["status"], "draft", "{p}");
+    assert_eq!(p["prepare"]["state"], "none", "{p}");
+}
+
+// A checked draft from before the preparation, with failed rows and no `checkFailed`: the portion
+// that finds it done counts them. An approved mailing without `failedRows` goes on.
+#[test]
+fn the_done_portion_counts_failed_rows_of_an_older_draft() {
+    let h = Fake::new();
+    let id = with_list(&h, &mailing_params(), &list_of(30));
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    let d = by_status(&h, "rendered")[0].clone();
+    h.k.borrow_mut()
+        .objects
+        .get_mut(&d)
+        .unwrap()
+        .parts
+        .get_mut(DELIVERY)
+        .unwrap()
+        .insert("status".into(), json!("renderFailed"));
+    del_attr(&h, &id, MAILING, "checkFailed");
+    put_list(&h, &id, list_of(30).as_bytes(), "list.csv");
+    h.job(|h| prepare(h, &json!({ "id": id }))).unwrap();
+    let n = h.k.borrow().orders.len();
+    let answers = step_all(&h, &id);
+    assert_eq!(answers.len(), 1);
+    assert!(!orders_since(&h, n).contains(DELIVERY));
+    assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 1);
+    assert_eq!(task_of(&h, &id).unwrap()["subject"], "rows_failed · 1/30");
+    // approved without failedRows
+    let id = approved_n(&h, 30);
+    del_attr(&h, &id, MAILING, "failedRows");
+    batch(&h, &id, json!({})).unwrap();
+}
+
+// prepare: a change sets the checked rows back in portions of 50; up to 25 rows are checked within
+// the call; a checked, unchanged mailing writes no row; and its refusals.
+#[test]
+fn prepare_checks_again_after_a_change_and_small_lists_at_once() {
+    let h = Fake::new();
+    mailing_hooks(&h);
+    let id = with_list(&h, &mailing_params(), &list_of(60));
+    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    put_list(&h, &id, list_of(60).as_bytes(), "list.csv");
+    h.job(|h| {
+        h.order(&json!([{ "op": "update", "id": id, "types": { MAILING: { "subject": "Neu {{ vorname }}" } } }]))
+    })
+    .unwrap();
+    // approve names prepare
+    let e = h
+        .job(|h| approve(h, &json!({ "id": id, "count": 60 })))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.changed");
+    assert!(e.contains("prepare"), "{e}");
+    h.job(|h| prepare(h, &json!({ "id": id }))).unwrap();
+    // approve while it is prepared
+    let e = h
+        .job(|h| approve(h, &json!({ "id": id, "count": 60 })))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.loading");
+    let answers = step_all(&h, &id);
+    let reset: Vec<Value> = answers.iter().map(|r| r["reset"].clone()).collect();
+    assert_eq!(&reset[..2], [json!(50), json!(10)]);
+    let rendered: Vec<Value> = answers[2..].iter().map(|r| r["rendered"].clone()).collect();
+    assert_eq!(rendered, [json!(25), json!(25), json!(10)]);
+    assert_eq!(h.attrs(&id, MAILING)["checkedSeq"], 60);
+    // checked and unchanged: the first portion ends without writing a row
+    h.job(|h| prepare(h, &json!({ "id": id }))).unwrap();
+    let n = h.k.borrow().orders.len();
+    assert_eq!(step_all(&h, &id).len(), 1);
+    assert!(!orders_since(&h, n).contains(DELIVERY));
+    // up to 25 rows: checked within the call, without the part
+    let small = with_list(&h, &mailing_params(), &list_of(5));
+    put_list(&h, &small, list_of(5).as_bytes(), "list.csv");
+    let r = h.job(|h| prepare(h, &json!({ "id": small }))).unwrap();
+    assert!(!has_preparing(&h, &small));
+    assert_eq!(r["prepare"]["state"], "none", "{r}");
+    assert_eq!(h.attrs(&small, MAILING)["checkedSeq"], 5);
+    assert_eq!(
+        by_status(&h, "rendered")
+            .iter()
+            .filter(|d| h.attrs(d, DELIVERY)["mailingId"] == json!(small))
+            .count(),
+        5
+    );
+    assert!(
+        task_of(&h, &small).unwrap()["subject"]
+            .as_str()
+            .unwrap()
+            .starts_with("approve")
+    );
+    // again: no row written
+    let n = h.k.borrow().orders.len();
+    h.job(|h| prepare(h, &json!({ "id": small }))).unwrap();
+    assert!(!orders_since(&h, n).contains(DELIVERY));
+    // a read that fails within the call leaves it to the drone
+    set_attr(
+        &h,
+        &small,
+        MAILING,
+        "subject",
+        json!("Anders {{ vorname }}"),
+    );
+    del_attr(&h, &small, MAILING, "renderedHash");
+    h.system_get_errors
+        .borrow_mut()
+        .insert("lh1".into(), kernel_error("module.timeout"));
+    h.job(|h| prepare(h, &json!({ "id": small }))).unwrap();
+    assert!(has_preparing(&h, &small));
+    h.system_get_errors.borrow_mut().clear();
+    // the refusals
+    let fresh = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let e = h.job(|h| prepare(h, &json!({ "id": fresh }))).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.no_rows");
+    let done = approved_n(&h, 3);
+    let e = h.job(|h| prepare(h, &json!({ "id": done }))).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.not_draft");
+    h.deny("write@massmail:Mailing");
+    let e = h.job(|h| prepare(h, &json!({ "id": small }))).unwrap_err();
+    assert_eq!(err_id(&e), "rights.denied");
+}
+
+// Cancelled, stalled, watched: the part goes with the draft, a preparation without a portion for an
+// hour gives the author a task, `watch` passes over one at work.
+#[test]
+fn a_preparation_stalls_and_goes_with_a_cancelled_mailing() {
+    let h = Fake::new();
+    let t0: chrono::DateTime<chrono::Utc> =
+        chrono::DateTime::parse_from_rfc3339(AT).unwrap().into();
+    h.set_now(t0);
+    // a task of the module gives way to the preparation
+    let id = with_list(&h, &mailing_params(), &list_of(30));
+    h.job(|h| task::sync_task(h, &id).map(|o| json!(o.as_str())))
+        .unwrap();
+    assert_eq!(task_of(&h, &id).unwrap()["subject"], "check_needed");
+    put_list(&h, &id, list_of(30).as_bytes(), "list.csv");
+    h.job(|h| prepare(h, &json!({ "id": id }))).unwrap();
+    assert!(task_of(&h, &id).is_none());
+    // stalled after 60 minutes, not before
+    h.set_now(t0 + chrono::Duration::minutes(59));
+    watch_at(&h, "2026-12-04T12:59:00+00:00").unwrap();
+    assert!(task_of(&h, &id).is_none());
+    h.set_now(t0 + chrono::Duration::minutes(61));
+    watch_at(&h, "2026-12-04T13:01:00+00:00").unwrap();
+    let t = task_of(&h, &id).unwrap();
+    assert_eq!(t["subject"], "prepare_stalled · 2026-12-04T12:00:00Z");
+    assert_eq!(t["role"], "massmail:author");
+    assert_eq!(ends(&h, &id, "assignees"), ["acct-author"]);
+    // a portion takes it back
+    step(&h, &id).unwrap();
+    assert!(task_of(&h, &id).is_none());
+    // a part with a portion within the hour: watch does not read it further
+    h.set_now(t0 + chrono::Duration::minutes(100));
+    let n = h.k.borrow().orders.len();
+    let r = watch_at(&h, "2026-12-04T13:40:00+00:00").unwrap();
+    assert_eq!(r["written"], 0, "{r}");
+    assert_eq!(h.k.borrow().orders.len(), n);
+    // stepPrepare at a cancelled mailing detaches the part
+    set_attr(&h, &id, MAILING, "status", json!("cancelled"));
+    let r = step(&h, &id).unwrap();
+    assert_eq!(r["more"], false);
+    assert!(!has_preparing(&h, &id));
+    // watch does the same
+    let other = accepted(&h, &mailing_params(), &list_of(3));
+    set_attr(&h, &other, MAILING, "status", json!("cancelled"));
+    watch_at(&h, "2026-12-04T14:40:00+00:00").unwrap();
+    assert!(!has_preparing(&h, &other));
+    // the first cancel says more while the part hangs, the further one takes it off
+    let third = accepted(&h, &mailing_params(), &list_of(3));
+    let r = h.job(|h| cancel(h, &json!({ "id": third }))).unwrap();
+    assert_eq!(r["more"], true, "{r}");
+    assert!(has_preparing(&h, &third));
+    let r = h.job(|h| cancel(h, &json!({ "id": third }))).unwrap();
+    assert_eq!(r["more"], false, "{r}");
+    assert!(!has_preparing(&h, &third));
+}
+
+// Locks: the author writes between two portions; a portion that lost the race fails and works
+// when repeated; while a portion holds the lock, writing and cancel are refused.
+#[test]
+fn the_author_writes_between_portions() {
+    let h = Fake::new();
+    mailing_hooks(&h);
+    let id = accepted(&h, &mailing_params(), &list_of(100));
+    step(&h, &id).unwrap();
+    h.job(|h| {
+        h.order(&json!([{ "op": "update", "id": id, "types": { MAILING: { "name": "Anders" } } }]))
+    })
+    .unwrap();
+    h.system_order_errors
+        .borrow_mut()
+        .push_back(kernel_error("version.changed"));
+    assert_eq!(err_id(&step(&h, &id).unwrap_err()), "version.changed");
+    step(&h, &id).unwrap();
+    assert_eq!(rows_of(&h, &id), 80);
+    // a portion holds the lock
+    h.locked.borrow_mut().insert(id.clone());
+    let e = h
+        .job(|h| {
+            h.order(&json!([{ "op": "update", "id": id, "types": { MAILING: { "name": "X" } } }]))
+        })
+        .unwrap_err();
+    assert_eq!(err_id(&e), "lock.held");
+    let e = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap_err();
+    assert_eq!(err_id(&e), "lock.held");
+    h.locked.borrow_mut().clear();
+    step_all(&h, &id);
+    assert_eq!(h.attrs(&id, MAILING)["name"], "Anders");
 }

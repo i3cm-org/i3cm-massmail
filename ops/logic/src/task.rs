@@ -11,7 +11,9 @@
 //! | state | mailing | `role` | `assignees` | `subject` |
 //! |---|---|---|---|---|
 //! | none | `cancelled` | | | |
-//! | none | draft with a part `massmail:Preparing` | | | |
+//! | `prepare_failed` | draft, a part `massmail:Preparing` in its error state | `massmail:author` | `createdBy` | `prepare_failed · <error_id>` |
+//! | `prepare_stalled` | draft, a part `massmail:Preparing` without a portion for 60 minutes | `massmail:author` | `createdBy` | `prepare_stalled · <prepareSince>` |
+//! | none | draft with a part `massmail:Preparing` being worked through | | | |
 //! | `check_needed` | draft, every row loaded (`loaded = rows > 0`), `renderedHash` empty | `massmail:author` | `createdBy` | `check_needed` |
 //! | `rows_failed` | draft, every row checked, `checkFailed > 0` | `massmail:author` | `createdBy` | `rows_failed · <checkFailed>/<rows>` |
 //! | `approve` | draft, every row checked, `checkFailed = 0` | `massmail:approver` | none | `approve · <rows>` (` · four-eyes`) |
@@ -67,9 +69,8 @@ pub const ROLE_AUTHOR: &str = "massmail:author";
 pub const ROLE_APPROVER: &str = "massmail:approver";
 /// `origin` of the module's tasks.
 pub const ORIGIN: &str = "massmail";
-/// The type of a part of the preparation, reserved for a later version of the module: no
-/// operation attaches it yet. A mailing that carries it wants no task and is not completely
-/// checked.
+/// The type of the part of the preparation (`crate::prepare`): while it hangs, the list of the
+/// mailing is read, loaded or checked, and the mailing is not completely checked.
 pub const PREPARING: &str = "massmail:Preparing";
 /// The most characters of a subject.
 pub const MAX_SUBJECT: usize = 200;
@@ -103,6 +104,8 @@ pub const TASK_ENDS: [&str; 4] = ["assignees", "escalateTo", "concerns", "editor
 /// A state of a mailing that wants a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
+    PrepareFailed,
+    PrepareStalled,
     CheckNeeded,
     RowsFailed,
     Approve,
@@ -114,6 +117,8 @@ impl State {
     /// The key of the state, as in `subject` and `taskDue`.
     pub fn key(self) -> &'static str {
         match self {
+            State::PrepareFailed => "prepare_failed",
+            State::PrepareStalled => "prepare_stalled",
             State::CheckNeeded => "check_needed",
             State::RowsFailed => "rows_failed",
             State::Approve => "approve",
@@ -124,7 +129,10 @@ impl State {
     /// The responsible role: the author prepares, the approver approves and hands over.
     pub fn role(self) -> &'static str {
         match self {
-            State::CheckNeeded | State::RowsFailed => ROLE_AUTHOR,
+            State::PrepareFailed
+            | State::PrepareStalled
+            | State::CheckNeeded
+            | State::RowsFailed => ROLE_AUTHOR,
             State::Approve | State::HandoverStopped | State::RowsNotHanded => ROLE_APPROVER,
         }
     }
@@ -198,17 +206,30 @@ fn want(state: State, details: &[String], assignees: Option<String>) -> Option<W
     })
 }
 
-/// The task the mailing as read (`view`) should have, or none: the first state of the table in
-/// the module's documentation that applies.
-pub fn wanted(view: &Value) -> Option<Wanted> {
+/// The task the mailing as read (`view`) should have at `now`, or none: the first state of the
+/// table in the module's documentation that applies.
+pub fn wanted(view: &Value, now: chrono::DateTime<chrono::Utc>) -> Option<Wanted> {
     let a = part(view, MAILING)?;
     match status_of(a).as_str() {
         "draft" | "rendering" => {
-            // while the list is being prepared, nobody has to act yet
-            if has_part(view, PREPARING) {
+            let author = attr_str(a, "createdBy");
+            // while the list is being prepared, nobody has to act, unless it failed or stalled
+            if let Some(p) = crate::prepare::preparing(view) {
+                if crate::prepare::failed(p) {
+                    let id = crate::prepare::error_id(p)
+                        .filter(|e| crate::prepare::error_id_ok(e))
+                        .unwrap_or_else(|| "massmail.unknown".into());
+                    return want(State::PrepareFailed, &[id], author);
+                }
+                if crate::prepare::stalled(p, now) {
+                    let since: Vec<String> = attr_str(p, "prepareSince")
+                        .map(|s| utc(&s))
+                        .into_iter()
+                        .collect();
+                    return want(State::PrepareStalled, &since, author);
+                }
                 return None;
             }
-            let author = attr_str(a, "createdBy");
             let rows = int(a, "rows").filter(|r| *r > 0)?;
             if int(a, "loaded").unwrap_or(rows) != rows {
                 return None;
@@ -402,7 +423,13 @@ fn due_op(id: &str, state: Option<State>) -> Value {
 /// step, and what they do. `attach` says whether the order attaches the task itself
 /// ([`ATTACH_IN_ORDER`]).
 pub fn plan(host: &dyn Host, id: &str, view: &Value, attach: bool) -> (Vec<Value>, Outcome) {
-    let want = wanted(view);
+    // the clock only where it counts: a preparation that may have stalled
+    let now = if has_part(view, PREPARING) {
+        host.now()
+    } else {
+        chrono::DateTime::UNIX_EPOCH
+    };
+    let want = wanted(view, now);
     let due = part(view, MAILING).and_then(|a| attr_str(a, "taskDue"));
     let mut ops = Vec::new();
     // a `taskDue` left over that nothing asks for any more
@@ -504,6 +531,30 @@ pub fn plan(host: &dyn Host, id: &str, view: &Value, attach: bool) -> (Vec<Value
     (ops, outcome)
 }
 
+/// [`plan`], and before it a part of the preparation detached that hangs at a mailing which is no
+/// draft any more (approved or cancelled): nobody works through it there.
+pub fn plan_with_part(
+    host: &dyn Host,
+    id: &str,
+    view: &Value,
+    attach: bool,
+) -> (Vec<Value>, Outcome) {
+    let stale = has_part(view, PREPARING)
+        && part(view, MAILING)
+            .is_some_and(|a| !matches!(status_of(a).as_str(), "draft" | "rendering"));
+    if !stale {
+        return plan(host, id, view, attach);
+    }
+    let mut after = view.clone();
+    if let Some(parts) = after.get_mut("parts").and_then(Value::as_array_mut) {
+        parts.retain(|p| p.get("type").and_then(Value::as_str) != Some(PREPARING));
+    }
+    let mut ops = vec![json!({ "op": "detach", "id": id, "type": PREPARING })];
+    let (t, outcome) = plan(host, id, &after, attach);
+    ops.extend(t);
+    (ops, outcome)
+}
+
 /// Reads mailing `id` afresh as the carrier and brings its task in step in a write of its own, at
 /// the version read ([`plan`]). A mailing that is gone has nothing to do. Call it after the write
 /// that changed the mailing.
@@ -530,7 +581,7 @@ pub fn sync_task_with(host: &dyn Host, id: &str, attach: bool) -> Result<Outcome
             json!({ "id": id, "hint": "give the id of a massmail:Mailing" }),
         ));
     }
-    let (ops, outcome) = plan(host, id, &view, attach);
+    let (ops, outcome) = plan_with_part(host, id, &view, attach);
     if !ops.is_empty() {
         order_expecting(host, id, &version_of(&view), ops)?;
     }

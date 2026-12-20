@@ -34,6 +34,11 @@
 //!    approval and builds every mail again, and nothing goes out that differs from what was
 //!    approved. With the last row it removes the generator.
 //!
+//! A list can also be prepared in portions: `prepare` attaches the part `massmail:Preparing` to
+//! the mailing, and `stepPrepare`, called by the operations drone of `i3cm-drones` or by hand,
+//! reads, loads and checks it portion by portion until it detaches the part; final errors of the
+//! list stay at the part (`prepare`).
+//!
 //! While a person has to act on a mailing (a loaded list waits for its check, rows of a draft
 //! failed, a checked draft waits for its approval, the hand-over stopped, rows failed at the
 //! hand-over), the module attaches a `tasks:Task` to it with the responsible role and detaches it
@@ -57,6 +62,7 @@
 pub mod dispatch;
 pub mod entry;
 pub mod mailing;
+pub mod prepare;
 pub mod recipients;
 pub mod task;
 pub mod watch;
@@ -68,6 +74,7 @@ pub use mailing::{
     acknowledge, approve, cancel, check_approval, check_mailing, check_row, create_mailing,
     load_recipients, note_change, preview, progress, render_batch,
 };
+pub use prepare::{check_preparing, fail_prepare, prepare, step_prepare};
 pub use task::sync_task;
 pub use watch::watch;
 
@@ -148,6 +155,7 @@ pub fn status(id: &str) -> u16 {
         | "massmail.loading"
         | "massmail.module_only"
         | "massmail.not_sender"
+        | "massmail.not_preparing"
         | "massmail.human_required" => 409,
         "massmail.not_a_mailing"
         | "massmail.not_dispatcher"
@@ -160,6 +168,8 @@ pub fn status(id: &str) -> u16 {
         | "massmail.render_failed"
         | "massmail.too_large"
         | "massmail.too_many_rows"
+        | "massmail.list_too_large"
+        | "massmail.unknown"
         | "massmail.no_sender"
         | "massmail.bad_address"
         | "massmail.no_recipient"

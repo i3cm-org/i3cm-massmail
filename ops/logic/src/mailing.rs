@@ -55,7 +55,7 @@ const TEMPLATE_ATTRS: &[(&str, &str)] = &[
     ("fourEyes", "bool"),
 ];
 
-fn not_a_mailing(id: &str) -> String {
+pub(crate) fn not_a_mailing(id: &str) -> String {
     error(
         "massmail.not_a_mailing",
         "the object is not a mailing you can read",
@@ -63,7 +63,7 @@ fn not_a_mailing(id: &str) -> String {
     )
 }
 
-fn denied(id: &str) -> String {
+pub(crate) fn denied(id: &str) -> String {
     error(
         "rights.denied",
         "you may not change this mailing",
@@ -221,7 +221,7 @@ pub(crate) fn template(m: &Loaded) -> Result<Template, String> {
     Ok(t)
 }
 
-fn fields(t: &Template) -> Result<Vec<String>, String> {
+pub(crate) fn fields(t: &Template) -> Result<Vec<String>, String> {
     t.fields().map_err(|e| {
         error(
             "massmail.bad_template",
@@ -440,10 +440,13 @@ pub(crate) struct ListOptions {
     pub bcc_columns: Vec<String>,
     pub skip_column: Option<String>,
     pub attachment_column: Option<String>,
+    /// The file name and media type the list was taken in with.
+    pub filename: Option<String>,
+    pub media_type: Option<String>,
 }
 
 impl ListOptions {
-    fn to_json(&self) -> String {
+    pub(crate) fn to_json(&self) -> String {
         json!({
             "format": self.format,
             "delimiter": self.delimiter.map(String::from),
@@ -453,11 +456,13 @@ impl ListOptions {
             "bccColumns": self.bcc_columns,
             "skipColumn": self.skip_column,
             "attachmentColumn": self.attachment_column,
+            "filename": self.filename,
+            "mediaType": self.media_type,
         })
         .to_string()
     }
 
-    fn from_json(s: &str) -> Option<Self> {
+    pub(crate) fn from_json(s: &str) -> Option<Self> {
         let v: Value = serde_json::from_str(s).ok()?;
         let o = v.as_object()?;
         Some(ListOptions {
@@ -469,6 +474,8 @@ impl ListOptions {
             bcc_columns: attr_list(o, "bccColumns"),
             skip_column: attr_str(o, "skipColumn"),
             attachment_column: attr_str(o, "attachmentColumn"),
+            filename: attr_str(o, "filename"),
+            media_type: attr_str(o, "mediaType"),
         })
     }
 }
@@ -485,17 +492,17 @@ const LIST_INPUTS: &[&str] = &[
 
 /// One row of a list as it is stored: its line, its values (sanitized) and the normalized name of
 /// the file it names in the attachment column.
-struct ListRow {
-    line: usize,
-    row: Row,
-    file: Option<String>,
+pub(crate) struct ListRow {
+    pub line: usize,
+    pub row: Row,
+    pub file: Option<String>,
 }
 
 /// The rows of a list in the order of `seq`: rows marked in the skip column left out, values
 /// sanitized, then ordered by the file they name (rows without a file first, then by its
 /// normalized name) and within that by line. With `fixed` (the first call) the addresses of every
 /// row are checked as well; an error names the lines.
-fn list_rows(
+pub(crate) fn list_rows(
     table: &recipients::Table,
     opts: &ListOptions,
     fixed: Option<&Map<String, Value>>,
@@ -627,7 +634,13 @@ fn fields_or_none(m: &Loaded) -> Vec<String> {
 }
 
 /// The create and link operations of the rows `from..to` (0-based) of `rows`, numbered by `seq`.
-fn row_ops(id: &str, room: &str, rows: &[ListRow], from: usize, to: usize) -> Vec<Value> {
+pub(crate) fn row_ops(
+    id: &str,
+    room: &str,
+    rows: &[ListRow],
+    from: usize,
+    to: usize,
+) -> Vec<Value> {
     let mut ops = Vec::with_capacity((to - from) * 2 + 1);
     for (i, r) in rows.iter().enumerate().take(to).skip(from) {
         let name = format!("d{i}");
@@ -647,7 +660,7 @@ fn row_ops(id: &str, room: &str, rows: &[ListRow], from: usize, to: usize) -> Ve
 /// when the view names one, else the module room. The kernel names only rooms the reader may read
 /// (read on `base:Room` there, or an assignment lying in the room), which the profiles of the
 /// module do not give; rows and approvals are parts of the mailing and take its rights anyway.
-fn room_of_mailing(host: &dyn Host, m: &Loaded) -> Result<String, String> {
+pub(crate) fn room_of_mailing(host: &dyn Host, m: &Loaded) -> Result<String, String> {
     if let Some(r) = room_of(&m.view) {
         return Ok(r);
     }
@@ -689,6 +702,8 @@ fn load_first(host: &dyn Host, params: &Value, m: &Loaded, handle: &str) -> Resu
         bcc_columns: attr_list(a, "bccColumns"),
         skip_column: attr_str(a, "skipColumn"),
         attachment_column: attr_str(a, "attachmentColumn"),
+        filename: Some(filename.clone()),
+        media_type: media.clone(),
     };
     let table = recipients::read_table(&bytes, &opts.format, opts.delimiter, opts.sheet.as_deref())
         .map_err(bad_list)?;
@@ -911,7 +926,7 @@ pub(crate) fn limit_param(params: &Value, default: usize, max: usize) -> Result<
 
 /// The attributes a check writes at a row, all of them, so that a row checked again carries
 /// nothing of the check before.
-fn checked(status: &str) -> Map<String, Value> {
+pub(crate) fn checked(status: &str) -> Map<String, Value> {
     [
         "renderError",
         "warnings",
@@ -1027,45 +1042,7 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         checked_seq,
         (checked_seq + limit as u64).min(rows),
     )?;
-    let mut ops = Vec::new();
-    let (mut ok, mut failed) = (0usize, 0usize);
-    for v in &next {
-        // the time budget; at least one row per call, so that every call makes progress
-        if ok + failed > 0 && (host.now() - start).num_milliseconds() >= RENDER_BUDGET_MS {
-            break;
-        }
-        let did = v
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let row = delivery_values(&part(v, DELIVERY).cloned().unwrap_or_default());
-        let mut u = checked("rendered");
-        match entry::build(host, &m, &t, &inp, &row, &did) {
-            Ok(e) => {
-                u.insert("subject".into(), json!(e.subject));
-                u.insert("bytes".into(), json!(e.size));
-                u.insert("partsHash".into(), json!(e.parts_hash));
-                u.insert("file".into(), json!(e.file));
-                if !e.warnings.is_empty() {
-                    u.insert("warnings".into(), json!(line(&e.warnings.join("; "), 2000)));
-                }
-                ok += 1;
-            }
-            Err(e) => {
-                let ev: Value = serde_json::from_str(&e).unwrap_or(Value::Null);
-                let msg = ev
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&e)
-                    .to_string();
-                u.insert("status".into(), json!("renderFailed"));
-                u.insert("renderError".into(), json!(line(&msg, 2000)));
-                failed += 1;
-            }
-        }
-        ops.push(json!({ "op": "update", "id": did, "types": { DELIVERY: u } }));
-    }
+    let (mut ops, ok, failed) = check_rows(host, &m, &t, &inp, &next, start);
     // the rows that failed up to the pointer: counted on from the last call, or from nothing at
     // the first row; a mailing checked in part before the count existed is counted at its end
     let before = if checked_seq == 0 {
@@ -1107,16 +1084,76 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+/// The check of `next` (rows as read, in the order of `seq`): the entry of each built as it would
+/// go to `mail`, and the update of each row with the result (`rendered` with subject, size,
+/// warnings, file and `partsHash`, or `renderFailed` with `renderError`). After
+/// [`RENDER_BUDGET_MS`] since `start` no further row is checked, but always one. Answers the
+/// updates and the numbers of rows rendered and failed.
+pub(crate) fn check_rows(
+    host: &dyn Host,
+    m: &Loaded,
+    t: &Template,
+    inp: &Inputs,
+    next: &[Value],
+    start: chrono::DateTime<chrono::Utc>,
+) -> (Vec<Value>, usize, usize) {
+    let mut ops = Vec::new();
+    let (mut ok, mut failed) = (0usize, 0usize);
+    for v in next {
+        // the time budget; at least one row per call, so that every call makes progress
+        if ok + failed > 0 && (host.now() - start).num_milliseconds() >= RENDER_BUDGET_MS {
+            break;
+        }
+        let did = v
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let row = delivery_values(&part(v, DELIVERY).cloned().unwrap_or_default());
+        let mut u = checked("rendered");
+        match entry::build(host, m, t, inp, &row, &did) {
+            Ok(e) => {
+                u.insert("subject".into(), json!(e.subject));
+                u.insert("bytes".into(), json!(e.size));
+                u.insert("partsHash".into(), json!(e.parts_hash));
+                u.insert("file".into(), json!(e.file));
+                if !e.warnings.is_empty() {
+                    u.insert("warnings".into(), json!(line(&e.warnings.join("; "), 2000)));
+                }
+                ok += 1;
+            }
+            Err(e) => {
+                let ev: Value = serde_json::from_str(&e).unwrap_or(Value::Null);
+                let msg = ev
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&e)
+                    .to_string();
+                u.insert("status".into(), json!("renderFailed"));
+                u.insert("renderError".into(), json!(line(&msg, 2000)));
+                failed += 1;
+            }
+        }
+        ops.push(json!({ "op": "update", "id": did, "types": { DELIVERY: u } }));
+    }
+    (ops, ok, failed)
+}
+
 /// How far the rows of a mailing are checked: every row with `seq` up to `checkedSeq` is checked
 /// (`rendered` or `renderFailed`, or `failed` at the hand-over), every row after it is `pending`.
-fn checked_of(a: &Map<String, Value>) -> u64 {
+pub(crate) fn checked_of(a: &Map<String, Value>) -> u64 {
     a.get("checkedSeq").and_then(Value::as_u64).unwrap_or(0)
 }
 
 /// The rows of a mailing with `seq` from `after + 1` to `to`, ordered by `seq`, read as the
 /// carrier; only these rows are read. Each number must be there exactly once (the rows are the
 /// module's, see `checkRow`), else `massmail.changed`.
-fn rows_in(host: &dyn Host, id: &str, after: u64, to: u64) -> Result<Vec<Value>, String> {
+pub(crate) fn rows_in(
+    host: &dyn Host,
+    id: &str,
+    after: u64,
+    to: u64,
+) -> Result<Vec<Value>, String> {
     if to <= after {
         return Ok(Vec::new());
     }
@@ -1240,10 +1277,12 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
             out[k] = json!(v);
         }
     }
-    // the task as the carrier sees it: the caller may not read tasks
-    if let Some(t) = host.get_as_system(&id).ok().and_then(|v| task::shown(&v)) {
+    // the task and the preparation as the carrier sees them: the caller may not read tasks
+    let seen = host.get_as_system(&id).ok();
+    if let Some(t) = seen.as_ref().and_then(task::shown) {
         out["task"] = t;
     }
+    out["prepare"] = crate::prepare::shown(seen.as_ref().unwrap_or(&m.view), host.now());
     if mails {
         let mut by = Map::new();
         for st in MAIL_STATES {
@@ -1381,6 +1420,17 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id, "status": st, "hint": "only a draft whose mails are all checked is approved, once" }),
         ));
     }
+    // the list is being prepared: read as the carrier, which sees the part
+    if host
+        .get_as_system(&id)
+        .is_ok_and(|v| crate::prepare::preparing(&v).is_some())
+    {
+        return Err(error(
+            "massmail.loading",
+            "the list of the mailing is being prepared",
+            json!({ "id": id, "hint": "wait until progress shows prepare.state none (or follow its error), then approve" }),
+        ));
+    }
     let auto_send = match params.get("autoSend") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => *b,
@@ -1467,7 +1517,7 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Err(error(
             "massmail.changed",
             "the mailing changed after its mails were checked, or they were never checked",
-            json!({ "id": id, "hint": "check the mails again (renderBatch until left is 0) and look at them" }),
+            json!({ "id": id, "hint": "check the mails again (prepare, or renderBatch until left is 0) and look at them" }),
         ));
     }
     let sender = sender(host, &m, false)?;
@@ -1478,7 +1528,7 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Err(error(
             "massmail.changed",
             "the mailing changed after its mails were checked",
-            json!({ "id": id, "hint": "check the mails again (renderBatch) and look at them" }),
+            json!({ "id": id, "hint": "check the mails again (prepare, or renderBatch until left is 0) and look at them" }),
         ));
     }
     if m.attrs.get("fourEyes").and_then(Value::as_bool) == Some(true) {
@@ -1952,14 +2002,15 @@ fn may_cancel(host: &dyn Host, m: &Loaded) -> Result<bool, String> {
 ///   back. From then on `sendBatch` hands nothing over and `mail` takes no further mail of the
 ///   mailing; mails already queued at `mail` keep going out until a further call cancels them.
 ///   Answers `{mailing, status, handedSeq, more}`; `more` is true when the pointer `handedSeq` has
-///   moved, the mailing names a generator, or a task of the module (or a part
-///   `massmail:Preparing`, a type reserved for a later version) hangs at it, or the mailing
-///   cannot be read again after the write: a further call removes them.
+///   moved, the mailing names a generator, or a task of the module or the part of the preparation
+///   (`massmail:Preparing`) hangs at it, or the mailing cannot be read again after the write: a
+///   further call removes them.
 /// - **Every further call** (the mailing is `cancelled`): exactly one `mail:cancelCampaign
 ///   {mailbox, campaign}` in the caller's identity, which cancels up to 50 queued mails of the
 ///   mailing; when `mail` has nothing left (`more` false), the mailing's generator is removed and
 ///   `generator` cleared (as the carrier), so that a generator resting after the stop does not
-///   stay behind. Then, read afresh, the task of the mailing is detached (as the carrier).
+///   stay behind. Then, read afresh, the part of the preparation and the task of the mailing are
+///   detached (as the carrier).
 ///   Answers `{mailing, status, cancelled, more, task?}`. Call it again while `more` is true. A
 ///   mailing that was never approved has no mails at `mail`: the call does not call `mail` and
 ///   answers `cancelled` 0 and `more` false.
@@ -2067,7 +2118,7 @@ fn invalidates(k: &str) -> bool {
 /// check invalid at once, so that the task `approve` gives way to `check_needed` for the author.
 ///
 /// - The carrier `system` passes (the module's own writes), and so do values under `tasks:Task`
-///   and `massmail:Preparing` (a type reserved for a later version), which are not the mailing's.
+///   and `massmail:Preparing`, which are not the mailing's.
 /// - Someone else changes a template or recipient attribute, the mailbox or the letterhead of a
 ///   draft (also `rendering`) whose `renderedHash` is set: in one order as the carrier, at the
 ///   version read right before, `renderedHash` is emptied (`rendering` becomes `draft`) and the
