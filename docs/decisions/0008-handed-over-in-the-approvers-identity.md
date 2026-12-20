@@ -5,14 +5,14 @@
 
 ## Context
 
-When the module becomes a layer over `mail` ([0005](0005-a-thin-layer-over-mail.md)), someone has to call `mail:sendRendered` for every package of an approved mailing. `mail` checks at each call that the mailing is approved, that the caller is the mailing's `dispatcher` and that the caller may create mails in the room of the mailbox. Version 0.1.0 had a profile `dispatcher` for a separate sending account, with a write right under a condition.
+When the module becomes a layer over `mail` ([0005](0005-a-thin-layer-over-mail.md)), someone has to call `mail:sendRendered` for every package of an approved mailing. `mail` checks at each call that the mailing is approved, that the caller is the mailing's `dispatcher` and that the caller may create mails at the mailbox. Version 0.1.0 had a profile `dispatcher` for a separate sending account, with a write right under a condition.
 
 ## Decision
 
 1. The dispatcher of a mailing is always the person who approved it. `approve` writes that account into `Mailing.dispatcher`; there is no parameter to name another one.
 2. `approve` creates a generator (a schedule of the kernel) in the approver's identity that calls `sendBatch` once a minute until every row is handed over. Each run has the rights the person has at that moment. With `autoSend: false` no generator is created and the person calls `sendBatch` directly.
 3. The module has no profile for an account that hands over. The profile `dispatcher` is removed.
-4. `approve` checks first that the approver may create mails in the room of the mailbox and refuses otherwise (`massmail.not_sender`), so that no mailing is approved that nobody can hand over.
+4. `approve` checks first that the approver may create mails at the mailbox (`mail:importer` or `mail:clerk`; from mail 0.13.6 on the profile may be assigned without a room) and refuses otherwise (`massmail.not_sender`), so that no mailing is approved that nobody can hand over.
 5. `sendBatch` does not replace the approval: it checks the mailing and its approval itself, and `mail` checks status and dispatcher again.
 
 ## Alternatives considered

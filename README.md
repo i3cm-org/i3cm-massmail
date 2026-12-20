@@ -20,9 +20,7 @@ Due to limitations in my Claude plan, work on the next milestone is paused: this
 
 **This repository** is the `massmail` module of [i3cm](https://github.com/i3cm-org/i3cm-base). Modules bring the business functions, such as tasks, documents and mail. The kernel provides objects, versions, rights and the interfaces for people and agents.
 
-Mail merge module for [i3cm](https://github.com/i3cm-org/i3cm-base), namespace `massmail:`.
-
-A mailing combines a template, a letterhead and a list of recipients into one mail per row of the
+It is a mail merge, namespace `massmail:`: a mailing combines a template, a letterhead and a list of recipients into one mail per row of the
 list. The module checks the list, checks every mail as the `mail` module will take it, shows
 previews, and lets a person approve the mailing; nothing is handed over for sending before that
 approval, and an agent or drone account cannot give it (an agent using a person's credentials
@@ -34,8 +32,8 @@ sending queue of its own. The list is loaded in portions of 40 rows, and its row
 by the module only. The approval creates a generator that hands the mails to `mail:sendRendered`
 once a minute in packages, in the identity of the person who approved, each mail checked again
 against the approval; that person may also hand over by hand. A mailing is stopped in two steps:
-the first `cancel` stops it at once, further calls (or the generator) cancel the mails already
-queued at `mail`. `progress` shows the rows, the generator and the mails at `mail` by state.
+the first `cancel` stops the hand-over at once; mails already queued at `mail` keep going out
+until further calls (or the generator) cancel them there. `progress` shows the rows, the generator and the mails at `mail` by state.
 Module version `0.2.0` (`0.1.0` had its own sending queue and recorded the SES events), for
 kernel 0.12 and `mail` 0.13.6 or later; see
 [the breaking changes](docs/developer/operations.md#breaking-changes-against-010). Events of the

@@ -1,8 +1,8 @@
 # Templates and lists
 
 How the subject, the body and the letterhead of a mailing are written, and what the recipient list
-must look like. This describes what is built; the notes at the end name what the next
-milestone still changes.
+must look like. This describes what is built; the notes at the end name what changed against
+version 0.1.0.
 
 ## Placeholders
 
@@ -16,9 +16,10 @@ list. A name must be a valid MiniJinja identifier (letters, digits and `_`, not 
 | `{% if funktion %} … {% endif %}` | The part in between only for rows where the column is not empty |
 | `{% if a %} … {% else %} … {% endif %}` | One of two parts |
 
-- **Every column a template names must exist in the list.** `createMailing` returns the names it
-  found as `fields`; `loadRecipients` refuses a list that lacks one (`massmail.missing_columns`).
-  An empty cell is fine, a missing column is not.
+- **Every column a template names must exist in the list**, also one that appears only in a
+  condition (`{% if funktion %}`). `createMailing` returns the names it found as `fields`; use
+  them as the header line of the list. `loadRecipients` refuses a list that lacks one
+  (`massmail.missing_columns`). An empty cell is fine, a missing column is not.
 - **A value never brings markup of its own.** In a Markdown body every punctuation character of a
   value is escaped, in an HTML body and in the letterhead `<`, `>`, `&` and quotes are. A cell
   `*Stern*` or `<b>Meier</b>` appears in the mail exactly as typed. The subject and the text part

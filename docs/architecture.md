@@ -58,25 +58,25 @@ createMailing ──► draft ──loadRecipients … (40 rows per call)──�
    list with a bad row is refused as a whole; the error names the lines.
 3. **Check.** `renderBatch` checks the rows in `seq` order, at most 25 per call, and moves the
    pointer `checkedSeq` behind them: it reads only those rows, builds each as one entry for `mail`
-   (subject, recipients, HTML and text part, inline images, attachments, headers), checks it
-   against the rules of `mail` and keeps the subject, the size and a hash of the parts
-   (`partsHash`) at the row. It stores **no message**: the message will be written by `mail`. A
-   row that `mail` would refuse fails at its row (`renderFailed`). While rows are left to check
-   the mailing is `rendering`, then `draft` again. The mailing keeps a fingerprint
-   (`renderedHash`) of everything the mails are built from, the sender address included; when any
-   of it changes, the next calls first set the checked rows back to `pending`, at most 50 per
-   call from the pointer down, before they check again.
+   (subject, recipients, HTML and text part, inline images, attachments, headers), checks it against
+   the rules of `mail` and keeps the subject, the size and a hash of the parts (`partsHash`) at the
+   row. It stores **no message**: `mail` writes the message when the row is handed over. A row that
+   `mail` would refuse fails at its row (`renderFailed`). While rows are left to check the mailing
+   is `rendering`, then `draft` again. The mailing keeps a fingerprint (`renderedHash`) of
+   everything the mails are built from, the sender address included; when any of it changes, the
+   next calls first set the checked rows back to `pending`, at most 50 per call from the pointer
+   down, before they check again.
 4. **Preview.** `preview` builds the entry of one row and returns its parts and size without
    storing anything.
 5. **Approve.** `approve` is given by a person, never by an agent or a drone. It is accepted only
    when the list is loaded, every row is there and checked, none failed, nothing changed since and
-   the caller names the number of mails; the caller must also be allowed to create mails in the
-   room of the mailbox (`massmail.not_sender`). It stores a `massmail:Approval` in the caller's
-   identity, with the fingerprint of the mailing and one hash per block of 20 rows (`rowHashes`),
-   and sets the mailing to `approved`, with the caller as `dispatcher` and the sender address of
-   the moment. With `fourEyes` on, the author of the mailing may not approve it (the account in
-   `createdBy` and the account the kernel records as its creator), and a mailing that names no
-   author is not approved. Unless `autoSend` is `false`, it also creates a generator of the
+   the caller names the number of mails; the caller must also be allowed to create mails at the
+   mailbox (`mail:importer` or `mail:clerk`; `massmail.not_sender`). It stores a `massmail:Approval`
+   in the caller's identity, with the fingerprint of the mailing and one hash per block of 20 rows
+   (`rowHashes`), and sets the mailing to `approved`, with the caller as `dispatcher` and the sender
+   address of the moment. With `fourEyes` on, the author of the mailing may not approve it (the
+   account in `createdBy` and the account the kernel records as its creator), and a mailing that
+   names no author is not approved. Unless `autoSend` is `false`, it also creates a generator of the
    kernel in the caller's identity that calls `sendBatch` once a minute. Nothing is queued yet.
 6. **Hand over.** The generator calls `sendBatch` once a minute, in the identity and with the
    rights of the person who approved, until `more` is false, and then removes itself; the person
@@ -94,14 +94,14 @@ createMailing ──► draft ──loadRecipients … (40 rows per call)──�
    [decisions/0018](decisions/0018-a-generator-hands-over.md).
 7. **Cancel.** `cancel` stops a mailing at any time, in two steps; the author and the person who
    approved may call it. The first call writes only the status of the mailing and does not call
-   `mail`, so it always succeeds: nothing more is handed over. Mails already queued at `mail`
-   keep going out until they are cancelled: every further call (and every run of the generator)
-   cancels up to 50 of them with `mail:cancelCampaign`, until `more` is false, so the caller
-   calls `cancel` again at once. With `mail` 0.13 only the dispatcher can make these further
-   calls, with `mail` 0.15 and later anyone who may send from the mailbox and read the mailing.
-   The call that gets `more: false` removes the generator, also a resting one. A mailing that
-   names a generator is not deleted.
-   See [decisions/0019](decisions/0019-stopping-in-two-steps.md).
+   `mail`, so no refusal of `mail` can undo it (repeat it on `version.changed`): nothing more is
+   handed over. Mails already queued at `mail` keep going out until they are cancelled: every
+   further call (and every run of the generator) cancels up to 50 of them with
+   `mail:cancelCampaign`, until `more` is false, so the caller calls `cancel` again at once. With
+   `mail` before 0.15 only the dispatcher can make these further calls, with `mail` 0.15 and later
+   anyone who may send from the mailbox and read the mailing. The call that gets `more: false`
+   removes the generator, also a resting one. A mailing that names a generator is not deleted. See
+   [decisions/0019](decisions/0019-stopping-in-two-steps.md).
 
 [developer/walkthrough.md](developer/walkthrough.md) shows these steps as HTTP calls.
 
@@ -196,8 +196,8 @@ but the row and the result of its check, with `partsHash`; the module freezes no
 ([0012](decisions/0012-no-svg-images.md)); the list is loaded in portions and its rows are fixed
 ([0014](decisions/0014-rows-are-fixed-once-loaded.md)); the SES events left the module
 ([0006](decisions/0006-provider-events-in-their-own-module.md)).
-The header `X-SES-MESSAGE-TAGS` is built into every mail (with `sesConfigurationSet`), and
-`X-SES-CONFIGURATION-SET` goes with each package.
+With `sesConfigurationSet`, every mail handed to `mail` carries the header `X-SES-MESSAGE-TAGS`,
+and each package the header `X-SES-CONFIGURATION-SET`.
 
 ## Events of the provider
 

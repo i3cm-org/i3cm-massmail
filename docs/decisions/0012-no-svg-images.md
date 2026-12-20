@@ -5,12 +5,12 @@
 
 ## Context
 
-Version 0.1.0 converted SVG images to PNG when it builds a mail. The `mail` module, which writes the message since version 0.2.0, builds without SVG support and refuses an SVG in a letterhead and as an image part of a mail.
+Version 0.1.0 converted SVG images to PNG when it built a mail. The `mail` module, which writes the message since version 0.2.0, builds without SVG support and refuses an SVG in a letterhead and as an image part of a mail.
 
 ## Decision
 
-1. The module builds without SVG support, like `mail`.
-2. An SVG image, by media type or by the file ending `.svg`, makes its row fail when the mails are built (`renderFailed`). It therefore blocks the approval instead of failing when the mail is handed over.
+1. The module checks the mails without SVG support, like `mail`.
+2. An SVG image, by media type or by the file ending `.svg`, makes its row fail when the mails are checked (`renderFailed`). It therefore blocks the approval instead of failing when the mail is handed over.
 
 ## Alternatives considered
 
@@ -18,4 +18,4 @@ Version 0.1.0 converted SVG images to PNG when it builds a mail. The `mail` modu
 
 ## Consequences
 
-Logos and other graphics have to be provided as PNG or another raster format; the sample uses PNG. A mailing that works today with an SVG image stops building after the update, with an error at every row that names the image.
+Logos and other graphics have to be provided as PNG or another raster format; the sample uses PNG. A mailing of version 0.1.0 with an SVG image fails, since 0.2.0, at every row that names the image.

@@ -5,7 +5,7 @@
 
 ## Context
 
-A mailing passes from draft over built to approved and sent. If authors could write `status`, `renderedHash` or `approvedBy`, the checks of the operations could be skipped by writing the attributes directly.
+A mailing passes from draft over checked to approved, and its mails are handed over; it may be cancelled at any time. If authors could write `status`, `renderedHash` or `approvedBy`, the checks of the operations could be skipped by writing the attributes directly.
 
 ## Decision
 

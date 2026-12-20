@@ -24,11 +24,11 @@ cd examples/club-invitation
 AUTH="Authorization: Bearer $TOKEN"
 JSON="Content-Type: application/json"
 op()     { curl -sS -X POST -H "$AUTH" -H "$JSON" -d "$2" "$SERVER/v1/modules/massmail/ops/$1"; }
-# a file through an upload token of the kernel; prints the pickup ticket (tk_…)
+# a file through an upload token of the kernel; prints the pickup ticket (tk_…), fails on an error
 upload() {
-  t=$(curl -sS -X POST -H "$AUTH" "$SERVER/v1/upload-tokens")
-  curl -sS -X POST -H "Authorization: Upload $(echo "$t" | jq -r .token)" -H "X-Filename: $(basename "$1")" \
-    --data-binary @"$1" "$(echo "$t" | jq -r .url)?single=1&mediaType=$2" | jq -r .ticket
+  t=$(curl -fsS -X POST -H "$AUTH" "$SERVER/v1/upload-tokens") || return 1
+  curl -fsS -X POST -H "Authorization: Upload $(echo "$t" | jq -r .token)" -H "X-Filename: $(basename "$1")" \
+    --data-binary @"$1" "$(echo "$t" | jq -r .url)?single=1&mediaType=$2" | jq -er .ticket
 }
 ```
 
@@ -82,11 +82,34 @@ MAILING=$(jq -n --arg mailbox "$MAILBOX" --arg lh "$LETTERHEAD" --rawfile body m
 {"mailing": "<mailing id>", "fields": ["datum", "funktion", "nachname", "vorname"]}
 ```
 
-`fields` are the columns the list must have. `toColumns` (or `to`) is required.
+`fields` are the columns the list must have, also a column that appears only in a condition
+(`funktion` in `{% if funktion %}`); its cells may be empty. Use `fields` as the header line of a
+list of your own. `toColumns` (or `to`) is required.
 
 To try the hand-over (step 7) without reaching the made-up recipients of the sample, add
 `redirectTo: "<an address of your own>"` here: every mail then goes to that address only, its
 subject marked `[TEST to …]`. It cannot be added after the approval.
+
+### Attachment for every mail
+
+The sample has none. A file attached to every mail is an asset of the mailing with `role`
+`attachment`, created in one order: the asset names the mailing in `ownerId`, gets the file as
+content and is linked to the mailing. The recipient sees the file name of the content. Add it
+while the mailing is a draft, before step 5 (a later change sets the checked rows back):
+
+```sh
+AGENDA=$(upload /path/to/agenda.pdf application/pdf)
+jq -n --arg room "$ROOM" --arg m "$MAILING" --arg t "$AGENDA" '
+  {ops: [
+    {op: "create", ref: "att", room: $room, types: {"massmail:Asset": {ownerId: $m, name: "agenda.pdf", role: "attachment"}}},
+    {op: "content", id: "att", ticket: $t},
+    {op: "link", reference: "massmail:Asset.mailing", from: "att", to: $m}
+  ]}' | curl -sS -X POST -H "$AUTH" -H "$JSON" -d @- "$SERVER/v1/orders"
+```
+
+Every mail then carries the file; it counts towards the size of each mail, so fewer mails fit into
+a package (with 120 KB, 12 of 20). A file per recipient is an asset of `role` `file` named in the
+`attachmentColumn` ([templates](templates.md)).
 
 ## 3. `loadRecipients`
 
@@ -204,6 +227,10 @@ pop progress "{\"id\": \"$MAILING\", \"mails\": true}"
  "mails": {"queued": 1, "sent": 1, "failed": 0, "cancelled": 0}}
 ```
 
+The first run of the generator comes up to a minute after `approve`. The hand-over is done when
+`handedSeq` equals `rows`, `mails.queued` is 0 and `progress` shows no `generator` any more.
+`mails.sent` means handed to the SMTP server of the mailbox, not delivered to the recipient.
+
 The person who approved may also hand the rows over without waiting, at most 20 per call, until
 `more` is false; the generator may keep running beside it. Without a generator
 (`autoSend: false`) this loop is the way:
@@ -212,8 +239,11 @@ The person who approved may also hand the rows over without waiting, at most 20 
 send() { curl -sS -X POST -H "$PERSON" -H "$JSON" -d "{\"id\": \"$MAILING\"}" "$SERVER/v1/modules/massmail/ops/sendBatch"; }
 while :; do
   r=$(send); echo "$r" >&2
-  echo "$r" | jq -e .error_id >/dev/null && break   # stop on an error, see below
-  [ "$(echo "$r" | jq -r .more)" = false ] && break
+  case "$(echo "$r" | jq -r '.error_id // empty')" in
+    version.changed|lock.held|order.retry|tenant.busy) continue ;;   # repeat the same call
+    "") [ "$(echo "$r" | jq -r .more)" = false ] && break ;;
+    *) break ;;   # do not repeat; see below
+  esac
 done
 ```
 
@@ -276,10 +306,11 @@ mails at `mail`:
 ```sh
 while :; do
   r=$(pop cancel "{\"id\": \"$MAILING\"}"); echo "$r" >&2
-  e=$(echo "$r" | jq -r '.error_id // empty')
-  [ "$e" = version.changed ] && continue   # a mail was reported meanwhile: call again
-  [ -n "$e" ] && break
-  [ "$(echo "$r" | jq -r .more)" = false ] && break
+  case "$(echo "$r" | jq -r '.error_id // empty')" in
+    version.changed|lock.held|order.retry|tenant.busy) continue ;;   # call again
+    "") [ "$(echo "$r" | jq -r .more)" = false ] && break ;;
+    *) break ;;   # any other error: stop and read it
+  esac
 done
 ```
 
@@ -289,8 +320,27 @@ done
 
 A further `cancel` needs, at `mail`, the right to create mails at the mailbox (`mail:importer` or
 `mail:clerk`), the person who approved included; without it `mail` answers `mail.not_sender`, and
-the stop itself stands. With `mail` 0.13 only the person who approved (the dispatcher) can cancel
-there, and an author gets `mail.not_campaign_dispatcher`; with `mail` 0.15 and later anyone who
-may send from the mailbox and read the mailing ([known limits](operations.md#known-limits)). The call that gets `more: false` also removes the
-generator, even a resting one. A mailing is deleted only after that: while it names a generator, deleting it is
-refused (`massmail.mailing_fixed`); `progress` then shows no `generator`.
+the stop itself stands. With `mail` before 0.15 only the person who approved (the dispatcher) can
+cancel there, and an author gets `mail.not_campaign_dispatcher`; with `mail` 0.15 and later anyone
+who may send from the mailbox and read the mailing ([known limits](operations.md#known-limits)). The
+call that gets `more: false` also removes the generator, even a resting one.
+
+What to expect: a stop holds back only what has not gone out yet. When the mailbox sends without
+throttling, a whole package (up to 20 mails) may be sent before the stop reaches it. To be able to
+hold back more, approve with `"autoSend": false` and hand over by hand with a small `limit`.
+
+## 9. Delete
+
+A mailing is deleted with the kernel's `DELETE`, by an account with `massmail:author`, once it
+names no generator: after the last row is handed over, or after a stop once `cancel` answered
+`more: false` (`progress` shows no `generator`). While it names one, deleting it is refused with
+`massmail.mailing_fixed`.
+
+```sh
+curl -sS -X DELETE -H "$AUTH" "$SERVER/v1/objects/$MAILING"
+```
+
+Its rows and its assets go with it (they are parts of the mailing). The approval stays as a
+record (it names the mailing in `mailingId`), and so do the mails at `mail`, which name the
+mailing in `campaign`.
+

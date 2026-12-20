@@ -20,26 +20,26 @@
 //! 5. `approve` is the confirmation of a person: only when the list is loaded, every row was
 //!    checked and none failed, with the number of mails the approver saw, by a person allowed to
 //!    approve (profile `approver`; with `fourEyes` not the author, and only a mailing that names
-//!    its author) who may create mails in the
-//!    mailbox's room at `mail`. It records the fingerprints of the rows in blocks of 20
-//!    (`rowHashes`) at the approval and makes the approver the mailing's `dispatcher`. The state
-//!    of a mailing (`status`, `createdBy`, `renderedHash`, `approvedBy`, …) is written by the
-//!    module only: the hook `checkMailing` refuses it to everyone else, and a mailing past
-//!    `rendering` cannot be changed at all. The hook `checkApproval` lets an approval stand only
-//!    together with the state `approve` writes. Unless `autoSend` is false, `approve` also creates
-//!    a generator in the approver's identity that calls `sendBatch` once a minute.
+//!    its author) who may create mails at the mailbox (`mail:importer` or `mail:clerk`). It records
+//!    the fingerprints of the rows in blocks of 20 (`rowHashes`) at the approval and makes the
+//!    approver the mailing's `dispatcher`. The state of a mailing (`status`, `createdBy`,
+//!    `renderedHash`, `approvedBy`, …) is written by the module only: the hook `checkMailing`
+//!    refuses it to everyone else, and a mailing past `rendering` cannot be changed at all. The
+//!    hook `checkApproval` lets an approval stand only together with the state `approve` writes.
+//!    Unless `autoSend` is false, `approve` also creates a generator in the approver's identity
+//!    that calls `sendBatch` once a minute.
 //! 6. `sendBatch` (`dispatch`), called by the generator or by the person who approved, hands the
 //!    next rows over to `mail:sendRendered` in one package and moves the pointer `handedSeq`
 //!    behind them, in the same order of the kernel; before that it checks the rows against the
 //!    approval and builds every mail again, and nothing goes out that differs from what was
 //!    approved. With the last row it removes the generator.
 //!
-//! The module never sends itself. `cancel` stops a mailing in two steps: the first call writes
-//! only its status, every further call (and every `sendBatch` of the stopped mailing) cancels the
-//! mails queued at `mail` with `mail:cancelCampaign` (which `mail` 0.13 takes from the
+//! The module never sends itself. `cancel` stops a mailing in two steps: the first call writes only
+//! its status, every further call (and every `sendBatch` of the stopped mailing) cancels the mails
+//! queued at `mail` with `mail:cancelCampaign` (which `mail` before 0.15 takes from the
 //! `dispatcher` only) and, when nothing is left there, removes the generator; until then queued
-//! mails keep going out. `progress` counts its
-//! rows by state, shows the state of its generator and, on request, counts the mails at `mail`.
+//! mails keep going out. `progress` counts its rows by state, shows the state of its generator and,
+//! on request, counts the mails at `mail`.
 //!
 //! Errors are JSON strings made by `error`, with an HTTP `status`; errors of the kernel and of
 //! `mail` are passed on unchanged.

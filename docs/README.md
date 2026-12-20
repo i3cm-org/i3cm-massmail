@@ -28,8 +28,9 @@ merge (`i3cm-text`, feature `merge`), without storing a message; previews; appro
 bound to what was checked and to the rows; handing the approved mails to the `mail` module
 (`mail:sendRendered`) in packages, in the identity of the person who approved, each mail checked
 again against the approval, by a generator that runs once a minute or by hand; stopping in two
-steps, the second cancelling the mails already queued at `mail`; the state of the generator and
-of the mails in `progress`.
+steps: the first `cancel` stops only the hand-over, and mails already queued at `mail` keep going
+out until further calls (or the generator) cancel them there; the state of the generator and of
+the mails in `progress`.
 
 Events of the provider (SES) are not this module's: a separate module, `mail-ses`, records them,
 and `massmail` neither requires nor calls it.

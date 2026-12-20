@@ -1,6 +1,6 @@
 # 0007 — The module holds no credentials and opens no connection
 
-- Status: accepted
+- Status: accepted (since 0.2.0 the module has no drones of its own)
 - Date: 2026-12-04
 
 ## Context
@@ -9,7 +9,7 @@ Sending mail needs SMTP or API credentials; reading provider events needs cloud 
 
 ## Decision
 
-1. The module only builds, checks and records. Sending is done by a drone that holds the mailbox's access; events are read by a drone that holds a key for the queue.
+1. The module only builds, checks and records, and has no drones of its own since 0.2.0. Sending is done by the drone of the `mail` module, which holds the mailbox's access; provider events are read by the drone of the module `mail-ses`, which holds a key for the queue.
 2. Drones get their own accounts with only the profiles they need, and read their secrets from files or the environment of their own process.
 
 ## Alternatives considered

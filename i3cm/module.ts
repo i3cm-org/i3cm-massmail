@@ -87,12 +87,12 @@ export const filters: Record<string, FilterDef> = {
  *   the mailing at `mail` by `sendStatus`, counted in the caller's identity;
  * - `approve {id, count, autoSend?}`: only when the list is loaded, all rows are checked, none
  *   failed, nothing changed, `fromName` and `replyTo` are values `mail` takes, `count` is their
- *   number, the mailbox has a sender address and the caller may create mails in its room at
- *   `mail`; with `fourEyes` the mailing names its author and neither `createdBy` nor the creator
- *   the kernel records approves; creates the approval with the fingerprints of the rows (caller)
- *   and, unless `autoSend` is false, a generator in the caller's identity that calls
- *   `sendBatch {id}` once a minute, and sets the mailing to `approved` with the caller as
- *   `dispatcher` and the generator in `generator` (system); queues nothing;
+ *   number, the mailbox has a sender address and the caller may create mails at the mailbox
+ *   (`mail:importer` or `mail:clerk`); with `fourEyes` the mailing names its author and neither
+ *   `createdBy` nor the creator the kernel records approves; creates the approval with the
+ *   fingerprints of the rows (caller) and, unless `autoSend` is false, a generator in the caller's
+ *   identity that calls `sendBatch {id}` once a minute, and sets the mailing to `approved` with the
+ *   caller as `dispatcher` and the generator in `generator` (system); queues nothing;
  * - `sendBatch {id, limit?, giveUp?, resume?}`: by the `dispatcher` only; at a cancelled
  *   mailing it only calls `mail:cancelCampaign` once and removes the generator when nothing is
  *   left; otherwise it checks the next rows (at most `limit`,
@@ -102,12 +102,12 @@ export const filters: Record<string, FilterDef> = {
  *   `mail` refused `failed` (system); call until `more` is false; with the last row the
  *   generator is removed; `giveUp` marks the next row `failed` and moves past it without handing
  *   anything over; `resume` sets a resting generator going again;
- * - `cancel {id}`: by a writer of the mailing or its `dispatcher`; the first call sets the
- *   mailing to `cancelled` (system), writes no rows and does not call `mail`; every further call
- *   calls `mail:cancelCampaign` once (caller) and answers its `cancelled` and `more`; when
- *   `more` is false it removes the generator (system). `mail` 0.13 takes that call from the
- *   `dispatcher` only, `mail` 0.15 and later from anyone who may send from the mailbox and read
- *   the mailing. The first call does not hold back mails queued at `mail`: call again at once;
+ * - `cancel {id}`: by a writer of the mailing or its `dispatcher`; the first call sets the mailing
+ *   to `cancelled` (system), writes no rows and does not call `mail`; every further call calls
+ *   `mail:cancelCampaign` once (caller) and answers its `cancelled` and `more`; when `more` is
+ *   false it removes the generator (system). `mail` before 0.15 takes that call from the
+ *   `dispatcher` only, `mail` 0.15 and later from anyone who may send from the mailbox and read the
+ *   mailing. The first call does not hold back mails queued at `mail`: call again at once;
  * - `checkMailing` (hook only): for everyone but the carrier, and for values under any type key
  *   of the operation (the kernel files them under the type that defines them), a new mailing is a
  *   `draft` that names the caller in `createdBy`; a type attached to an object that is a mailing

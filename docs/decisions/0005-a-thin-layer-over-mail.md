@@ -10,8 +10,8 @@ Version 0.1.0 queued its own deliveries for a sending drone and kept the built m
 ## Decision
 
 1. `massmail` keeps what is particular to a mail merge: the recipient list, building and checking every row, the approval.
-2. Every mail of an approved mailing becomes a `mail:Mail` of the mailbox, handed over through `mail:sendRendered` in packages of at most 50 mails and 2 MiB; `mail` sends it and keeps it.
-3. The mailing is the campaign of these mails: `mail` checks at every package that it is approved, and cancelling it cancels the mails not yet sent.
+2. Every mail of an approved mailing becomes a `mail:Mail` of the mailbox, handed over through `mail:sendRendered` in packages; `mail` takes at most 50 mails and 2 MiB per call, and this module hands over at most 20 rows per package ([0017](0017-handing-over-moves-by-a-pointer.md)). `mail` sends it and keeps it.
+3. The mailing is the campaign of these mails: `mail` checks at every package that it is approved. Mails queued but not yet sent are cancelled through `mail:cancelCampaign` ([0019](0019-stopping-in-two-steps.md)).
 4. The own queue (`sendJob`, `sent`, the profile `dispatcher`) goes away. Who hands over instead is decided in [0008](0008-handed-over-in-the-approvers-identity.md).
 
 ## Alternatives considered

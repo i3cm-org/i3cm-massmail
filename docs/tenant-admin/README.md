@@ -3,8 +3,11 @@
 ## Profiles
 
 Give the profiles to groups or accounts as with any module (see the kernel's
-[profiles and rights](https://github.com/i3cm-org/i3cm-base/tree/main/docs/tenant-admin)). All
-rights apply in the room `massmail` and below.
+[profiles and rights](https://github.com/i3cm-org/i3cm-base/tree/main/docs/tenant-admin)). The
+profiles act in the room where they are assigned, normally the module's room `massmail`. For
+mailings in a room of their own (`room` of `createMailing`), assign them there as well. Which
+profiles an account holds the kernel lists with `GET /v1/assignments` (see its profiles and rights
+documentation).
 
 | Profile | For | May |
 |---|---|---|
@@ -13,12 +16,13 @@ rights apply in the room `massmail` and below.
 | `massmail:approver` | persons who release mailings | Everything of `reader`; approve; hand over and cancel the mailings they approved |
 | `massmail:keeper` | nobody | Held by the module's carrier `system` only |
 
-Each profile says whom it is for (`assign`): `reader`, `author` and `approver` are given to
-persons, `keeper` to an account. An author also needs read on the mailbox a mailing is sent from
-(`mail:mailboxUser`). The state of a mailing and its rows is written by the module's operations
-only. For the rows that takes a hook (`checkRow`): a row is a part of its mailing, and the rights
-on the mailing reach it, so `author` alone would let a person change rows. Rows are fixed once
-loaded; a mistake in the list needs a new mailing. Deleting a mailing deletes its rows.
+Each profile says whom it is for (`assign`): `reader`, `author` and `approver` are given to persons,
+`keeper` to an account. An author also needs read on the mailbox a mailing is sent from
+(`mail:mailboxUser`, assigned as the documentation of `mail` describes). The state of a mailing and
+its rows is written by the module's operations only. For the rows that takes a hook (`checkRow`): a
+row is a part of its mailing, and the rights on the mailing reach it, so `author` alone would let a
+person change rows. Rows are fixed once loaded; a mistake in the list needs a new mailing. Deleting
+a mailing deletes its rows.
 
 ## The approval
 
@@ -32,9 +36,15 @@ Nothing is handed over for sending until a person approves the mailing:
 - **The approval is bound to what was checked.** It names the number of mails and the fingerprint
   of template, letterhead, assets, list and the sender address of the mailbox. A change after
   checking makes `approve` refuse until the mails are checked again.
-- **Four eyes.** With `fourEyes` on a mailing its author may not approve it; once on, it stays on.
-  The author is recorded when the mailing is created, and a mailing without a recorded author is
-  not approved with four eyes.
+- **Four eyes.** A person who holds both `author` and `approver` can approve their own mailings.
+  Only `fourEyes: true` on the mailing prevents that: then its author may not approve it; once
+  on, it stays on. The author is recorded when the mailing is created, and a mailing without a
+  recorded author is not approved with four eyes. Set it when the mailing is created, for
+  example `createMailing {"name": "Invitation", "mailbox": "<id>", "subject": "…", "body": "…",
+  "toColumns": ["to"], "fourEyes": true}`; `approve` by its author then answers
+  `massmail.four_eyes`.
+- **Without `approver`.** `approve` by a person who may not create a `massmail:Approval` answers
+  the kernel's `rights.denied` (status 400), with the hint to ask for `massmail:approver`.
 - **What is fixed after approval.** An approved or cancelled mailing, and which mailbox and
   letterhead it uses, cannot change. The content of the letterhead, its assets and the mailing's
   assets are not frozen: anyone with `author` can still change them, but then the mailing stops
@@ -65,25 +75,28 @@ Nothing is handed over for sending until a person approves the mailing:
   (`GET /v1/generators/notices` of the kernel) and may resume it there; you cannot remove it.
 - **Failed rows.** A row `mail` refused at the hand-over is `failed` (filter `handFailed`) and is
   not sent later; its recipients are reached only by a new mailing.
-- **Cancelling.** The author (`author`) and the person who approved the mailing may call
-  `cancel`. The first call stops the hand-over at once: nothing more is handed over. **It does
-  not hold back the mails already handed to `mail`:** they keep going out at the send rate of the
-  mailbox until a further `cancel` cancels them there, up to 50 per call; so call `cancel` again
-  at once and repeat it while `more` is true. A running generator does this by itself at its next
-  run, within a minute, and then removes itself; without a generator (`autoSend: false`) only the
-  further calls by hand stop them. A further `cancel` needs, at `mail`, `mail:importer` or
-  `mail:clerk`, also for the person who approved; and with `mail` 0.13 only the person who
-  approved can make it (an author gets `mail.not_campaign_dispatcher`), with `mail` 0.15 and
-  later anyone who may send from the mailbox and read the mailing.
+- **Cancelling.** The author (`author`) and the person who approved the mailing may call `cancel`.
+  The first call stops the hand-over at once: nothing more is handed over. **It does not hold back
+  the mails already handed to `mail`:** they keep going out at the send rate of the mailbox until a
+  further `cancel` cancels them there, up to 50 per call; so call `cancel` again at once and repeat
+  it while `more` is true. A running generator does this by itself at its next run, within a minute,
+  and then removes itself; without a generator (`autoSend: false`) only the further calls by hand
+  stop them. A further `cancel` needs, at `mail`, `mail:importer` or `mail:clerk`, also for the
+  person who approved; and with `mail` before 0.15 only the person who approved can make it (an
+  author gets `mail.not_campaign_dispatcher`), with `mail` 0.15 and later anyone who may send from
+  the mailbox and read the mailing. A stop holds back only what has not gone out yet: when the
+  mailbox sends without throttling, a whole package (up to 20 mails) may be sent before the stop
+  reaches it. Where more must be held back, approve with `autoSend: false` and hand over by hand
+  with a small `limit`.
 - **Deleting.** A generator of the module can be removed only by the module, not by the person it
   runs as and not by you. So a mailing that names a generator cannot be deleted
   (`massmail.mailing_fixed`). Stop it, and call `cancel` again until `more` is false: that removes
   the generator, also a resting one (`progress` then shows no `generator`). Then delete it. The
-  further `cancel` is what removes the generator, made with the right to create mails at the
-  mailbox (`mail:importer` or `mail:clerk`); with `mail` 0.13 only by the person who approved
-  (or by the generator, running in that person's identity, once you resume it). If, with `mail`
-  0.13, that person is not there and the generator rests, the generator stays and the mailing
-  cannot be deleted, though nothing more is handed over.
+  further `cancel` is what removes the generator, made with the right to create mails at the mailbox
+  (`mail:importer` or `mail:clerk`); with `mail` before 0.15 only by the person who approved (or by
+  the generator, running in that person's identity, once you resume it). If, with `mail` 0.13, that
+  person is not there and the generator rests, the generator stays and the mailing cannot be
+  deleted, though nothing more is handed over.
 
 ## A first mailing
 

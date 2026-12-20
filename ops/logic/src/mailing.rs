@@ -1302,15 +1302,15 @@ fn approver(host: &dyn Host, id: &str) -> Result<String, String> {
 /// `rows`, each once), nothing changed since (template, letterhead, assets, list, mailbox and its
 /// sender address), `fromName` and `replyTo` are values `mail` takes, `count` is the number of
 /// mails, the mailbox has a sender address, and the caller is a person who may approve (profile
-/// `approver`) and may create mails in the room of the mailbox at `mail`. With `fourEyes` the
-/// mailing must name its author (`createdBy`), and neither that account nor the account the
-/// kernel records as its creator may approve. In one order: creates the approval in the caller's
-/// identity (`count`, `fingerprint`, `at`, `rowHashes`); with `autoSend` (default true) a
-/// generator in the caller's identity that calls `sendBatch {id}` once a minute
-/// (`FREQ=MINUTELY`); and, as the carrier at the version read, sets the mailing to `approved`
-/// with `approvedBy`, `approvedAt`, `dispatcher` (the caller), `sender`, `handedSeq` 0 and
-/// `generator`. It queues nothing; the generator, or the caller, hands the rows over with
-/// `sendBatch`. Answers `{mailing, approved, dispatcher, generator?}`.
+/// `approver`) and may create mails at the mailbox (`mail:importer` or `mail:clerk`). With
+/// `fourEyes` the mailing must name its author (`createdBy`), and neither that account nor the
+/// account the kernel records as its creator may approve. In one order: creates the approval in the
+/// caller's identity (`count`, `fingerprint`, `at`, `rowHashes`); with `autoSend` (default true) a
+/// generator in the caller's identity that calls `sendBatch {id}` once a minute (`FREQ=MINUTELY`);
+/// and, as the carrier at the version read, sets the mailing to `approved` with `approvedBy`,
+/// `approvedAt`, `dispatcher` (the caller), `sender`, `handedSeq` 0 and `generator`. It queues
+/// nothing; the generator, or the caller, hands the rows over with `sendBatch`. Answers `{mailing,
+/// approved, dispatcher, generator?}`.
 pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     // an agent or drone is told so first: it may not read the mailbox, and the kernel hides the
@@ -1450,7 +1450,7 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !host.may(&m.mailbox, "create@mail:Mail")? {
         return Err(error(
             "massmail.not_sender",
-            "you may not create mails in the room of the mailbox",
+            "you may not create mails at the mailbox",
             json!({ "id": id, "mailbox": m.mailbox, "hint": "ask for the profile mail:importer or mail:clerk at the mailbox, then approve" }),
         ));
     }
@@ -1870,12 +1870,12 @@ fn may_cancel(host: &dyn Host, m: &Loaded) -> Result<bool, String> {
 
 /// `cancel {id}`: stops a mailing, in two steps.
 ///
-/// - **First call** (the mailing is not `cancelled`): only the mailing is written
-///   (`status = cancelled`), as the carrier at the version read (`version.changed` when a
-///   `sendBatch` wrote it meanwhile: call it again); its rows stay as they are, and the module
-///   `mail` is not called: the stop must always succeed, and a failed call would take it back.
-///   From then on `sendBatch` hands nothing over and `mail` takes no further mail of the mailing;
-///   mails already queued at `mail` keep going out until a further call cancels them. Answers `{mailing, status, handedSeq,
+/// - **First call** (the mailing is not `cancelled`): only the mailing is written (`status =
+///   cancelled`), as the carrier at the version read (`version.changed` when a `sendBatch` wrote it
+///   meanwhile: call it again); its rows stay as they are, and the module `mail` is not called: the
+///   stop must always succeed, and a failed call would take it back. From then on `sendBatch` hands
+///   nothing over and `mail` takes no further mail of the mailing; mails already queued at `mail`
+///   keep going out until a further call cancels them. Answers `{mailing, status, handedSeq,
 ///   more}`; `more` is true when the pointer `handedSeq` has moved or the mailing names a
 ///   generator, which a further call removes.
 /// - **Every further call** (the mailing is `cancelled`): exactly one `mail:cancelCampaign
