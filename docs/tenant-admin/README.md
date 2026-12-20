@@ -10,7 +10,7 @@ rights apply in the room `massmail` and below.
 |---|---|---|
 | `massmail:reader` | persons who should see mailings | Read mailings, letterheads, assets, rows and approvals |
 | `massmail:author` | persons who prepare mailings | Everything of `reader`; create, change and delete mailings, letterheads and assets; load lists, check, preview, cancel. **Not** approve |
-| `massmail:approver` | persons who release mailings | Everything of `reader`; approve |
+| `massmail:approver` | persons who release mailings | Everything of `reader`; approve; hand over and cancel the mailings they approved |
 | `massmail:keeper` | nobody | Held by the module's carrier `system` only |
 
 Each profile says whom it is for (`assign`): `reader`, `author` and `approver` are given to
@@ -47,20 +47,31 @@ Nothing is handed over for sending until a person approves the mailing:
   its subject marked `[TEST to …]`; use it with a copy of the mailing before the real one.
 - **The person who approves also hands over.** `approve` records the approver as the mailing's
   `dispatcher`, and only that person can hand its mails to `mail` (`sendBatch`), in their own
-  identity. An approver therefore needs, besides `massmail:approver`, read on the mailbox
+  identity. By default `approve` creates a generator (a schedule of the kernel) in that person's
+  identity, which hands the mails over once a minute, 20 at a time, and removes itself when all
+  are handed over; with `autoSend: false` the person calls `sendBatch` alone. An approver therefore needs, besides `massmail:approver`, read on the mailbox
   (`mail:mailboxUser`) and the right to create mails in its room (`mail:importer` or
   `mail:clerk`), assigned at the room of the mailbox: `mail` reads that room in the approver's
   identity and refuses the hand-over with `mail.not_a_mailbox` when the approver cannot see it.
   Without the right `approve` refuses with `massmail.not_sender`. If that person loses
-  these rights or the account is deactivated while a mailing is going out, the hand-over stops;
-  what should happen then (another approver takes over, or cancel and start again) is not decided
-  yet. For now: cancel (with `author`) and create a new mailing.
+  these rights or the account is deactivated while a mailing is going out, the hand-over stops
+  and the generator rests; no other account can continue it. Cancel the mailing and create a new
+  one.
+- **A resting generator.** After three failed runs in a row the kernel lets a generator rest, for
+  example when something was changed after the approval. The person who approved then calls
+  `sendBatch` by hand and sets it going again with `resume: true`, or cancels the mailing.
 - **Failed rows.** A row `mail` refused at the hand-over is `failed` (filter `handFailed`) and is
   not sent later; its recipients are reached only by a new mailing.
-- **Cancelling.** `cancel` stops a mailing; mails already handed to `mail` stay queued there and
-  no longer move into the send window. To cancel them at `mail`, someone who may create mails at
-  the mailbox (`mail:importer` or `mail:clerk`) calls `mail:cancelCampaign` with the mailbox and
-  the mailing's id as `campaign`, repeated while `more` is true.
+- **Cancelling.** The author (`author`) and the person who approved the mailing may call
+  `cancel`. The first call stops the mailing at once: nothing more is handed over, and mails
+  already handed to `mail` stay queued there and no longer move into the send window. Every
+  further `cancel` cancels up to 50 of those mails at `mail`; repeat it while `more` is true. A
+  running generator does this by itself within minutes and then removes itself. A further
+  `cancel` needs, at `mail`, to be the person who approved or to hold `mail:importer` or
+  `mail:clerk` at the mailbox.
+- **Deleting.** Cancel a mailing that is going out before deleting it, and wait until its
+  generator has removed itself (`progress` shows no `generator`); otherwise the generator keeps
+  failing until it rests, and only its owner can remove it.
 
 ## A first mailing
 
@@ -73,9 +84,10 @@ With the sample in [`examples/club-invitation`](../../examples/club-invitation):
    `toColumns: ["to"]`, `ccColumns: ["cc"]`.
 3. Upload `recipients.csv` and call `loadRecipients` until `left` is 0 (40 rows per call).
 4. `preview` a line, then `renderBatch` until `left` is 0, then `progress`.
-5. A person with `approver` calls `approve` with the number of checked mails, then `sendBatch`
-   until `more` is false. Every call hands a package of mails to `mail`, which sends them: set
-   `redirectTo` on the mailing first to keep the sample from reaching its addresses.
+5. A person with `approver` calls `approve` with the number of checked mails. Its generator hands
+   a package of mails to `mail` once a minute, which sends them; `progress` with `mails: true`
+   shows how far it got. Set `redirectTo` on the mailing first to keep the sample from reaching
+   its addresses.
 
 [developer/walkthrough.md](../developer/walkthrough.md) has every step as a `curl` call,
 [developer/templates.md](../developer/templates.md) explains templates, letterheads and lists.
@@ -85,9 +97,6 @@ With the sample in [`examples/club-invitation`](../../examples/club-invitation):
 **Planned (next milestone)**, not built yet
 ([architecture](../architecture.md#next-milestone)):
 
-- **A schedule hands over.** The approval creates a schedule in the approver's identity that
-  hands the mails over once a minute, so the approver no longer calls `sendBatch` by hand.
-- **Cancelling reaches `mail`.** A second `cancel` also cancels the mails already queued at `mail`.
 - The sending drone needs only its access at `mail`; events are recorded by the new module
   `mail-ses` with profiles of its own. (The profiles `massmail:dispatcher` and
   `massmail:eventSink` are removed already.)

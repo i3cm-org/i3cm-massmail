@@ -9,7 +9,7 @@ component from [`ops/`](../../ops). It requires the modules `base` and `mail`.
 |---|---|
 | Module `massmail` | `0.2.0`, not released yet; pin a commit (`0.1.0` was the version with its own sending queue) |
 | Kernel it is built against | 0.12, not tagged yet: CI pins a commit. The profiles name whom they are for (`assign`), which earlier kernels do not know |
-| Module `mail` | of the 0.12 line, providing `sendRendered`; **planned (next milestone):** also `cancelCampaign` |
+| Module `mail` | of the 0.12 line, providing `sendRendered`, `cancelCampaign` and the mailbox attribute `sendFrom` |
 
 Install it into a tenant like any other module (see the kernel's
 [operator documentation](https://github.com/i3cm-org/i3cm-base/tree/main/docs/operator)); it creates

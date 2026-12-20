@@ -1,10 +1,11 @@
 # A mailing, call by call
 
 The sample in [`examples/club-invitation`](../../examples/club-invitation) from the first upload to
-the hand-over to the `mail` module, with `curl` and [`jq`](https://jqlang.github.io/jq/). It uses
-what is built: the person who approved hands the mails over by calling `sendBatch` in a loop.
-**Step 7 queues real mails at `mail`**, which sends them; to try it, create the mailing with
-`"redirectTo"` set to an address of your own (step 2), so that no mail reaches `example.org`.
+the hand-over to the `mail` module, with `curl` and [`jq`](https://jqlang.github.io/jq/). The
+approval creates a generator that hands the mails over once a minute in the approver's identity;
+step 7 also shows the loop by hand. **From step 6 on real mails are queued at `mail`**, which
+sends them; to try it, create the mailing with `"redirectTo"` set to an address of your own
+(step 2), so that no mail reaches `example.org`.
 
 You need:
 
@@ -172,23 +173,42 @@ curl -sS -X POST -H "Authorization: Bearer $TOKEN_PERSON" -H "$JSON" \
 ```
 
 ```json
-{"mailing": "<mailing id>", "approved": 2, "dispatcher": "<account of the person>"}
+{"mailing": "<mailing id>", "approved": 2, "dispatcher": "<account of the person>",
+ "generator": "<generator id>"}
 ```
 
 The call is made once. An agent or drone gets `massmail.human_required`; a wrong number
 `massmail.count_mismatch`; a change since checking `massmail.changed`; a person who may not create
-mails at the mailbox `massmail.not_sender`; with `fourEyes` the author `massmail.four_eyes`.
-`autoSend: true` is refused, as nothing hands the mails over by itself yet. The approval queues
-nothing. It makes the person the
-mailing's `dispatcher`, the only account that hands it over, and records the fingerprints of the
-rows, against which every package is checked.
+mails at the mailbox `massmail.not_sender`; with `fourEyes` the author `massmail.four_eyes`. The
+approval queues nothing. It makes the person the mailing's `dispatcher`, the only account that
+hands it over, records the fingerprints of the rows, against which every package is checked, and
+creates a generator in the person's identity that calls `sendBatch` once a minute. With
+`"autoSend": false` there is no generator, and the person calls `sendBatch` alone (step 7).
 
 ## 7. `sendBatch`
 
-The person who approved hands the rows over, at most 20 per call, until `more` is false:
+The generator hands over up to 20 rows a minute, in the person's identity, until every row is
+handed over, and then removes itself. `progress` with `mails: true` shows how far it got and what
+`mail` has sent; the mails count as far as the caller may read them, so the person asks:
 
 ```sh
 PERSON="Authorization: Bearer $TOKEN_PERSON"
+pop() { curl -sS -X POST -H "$PERSON" -H "$JSON" -d "$2" "$SERVER/v1/modules/massmail/ops/$1"; }
+pop progress "{\"id\": \"$MAILING\", \"mails\": true}"
+```
+
+```json
+{"mailing": "<mailing id>", "status": "approved", "rows": 2, "loaded": 2, "checked": 2,
+ "handedSeq": 2, "handed": 2, "dispatcher": "<account of the person>",
+ "deliveries": {"pending": 0, "rendered": 2, "renderFailed": 0, "failed": 0},
+ "mails": {"queued": 1, "sent": 1, "failed": 0, "cancelled": 0}}
+```
+
+The person who approved may also hand the rows over without waiting, at most 20 per call, until
+`more` is false; the generator may keep running beside it. Without a generator
+(`autoSend: false`) this loop is the way:
+
+```sh
 send() { curl -sS -X POST -H "$PERSON" -H "$JSON" -d "{\"id\": \"$MAILING\"}" "$SERVER/v1/modules/massmail/ops/sendBatch"; }
 while :; do
   r=$(send); echo "$r" >&2
@@ -213,35 +233,48 @@ again; a change after the approval (also of a letterhead or an asset) stops it w
 [operations](operations.md#rules-for-the-caller). A row `mail` refused is `failed`, with the
 reason in `error`, and is found with the filter `handFailed`.
 
-## 8. `cancel`
+When the generator fails three times in a row, the kernel lets it rest and `progress` stops
+moving. The person calls `sendBatch` by hand (with a smaller `limit`, or `"giveUp": true` for a
+row that fails even alone) and then sets the generator going again:
 
 ```sh
-op cancel "{\"id\": \"$MAILING\"}"
+send_resume() { curl -sS -X POST -H "$PERSON" -H "$JSON" -d "{\"id\": \"$MAILING\", \"resume\": true}" "$SERVER/v1/modules/massmail/ops/sendBatch"; }
+send_resume   # answers "resumed": true while rows are left and the mailing has a generator
+```
+
+## 8. `cancel`
+
+The author, or the person who approved, stops the mailing; here the person who approved, who
+can also cancel the mails at `mail`:
+
+```sh
+pop cancel "{\"id\": \"$MAILING\"}"
 ```
 
 ```json
 {"mailing": "<mailing id>", "status": "cancelled", "handedSeq": 2, "more": true}
 ```
 
-`cancel` writes only the status of the mailing; the rows keep theirs. Nothing more is handed
-over, and mails of the mailing still waiting at `mail` no longer move into its send window. If a
-`sendBatch` runs at the same moment, `cancel` fails with `version.changed`; call it again. `more`
-is no request to call `cancel` again: it says that rows were handed over already, and their mails
-stay `queued` at `mail`. To cancel them there, the person who approved (or anyone who may create
-mails at the mailbox) calls `mail:cancelCampaign` until its `more` is false:
+The first `cancel` writes only the status of the mailing; the rows keep theirs. Nothing more is
+handed over, and mails of the mailing still waiting at `mail` no longer move into its send window.
+If a `sendBatch` runs at the same moment, `cancel` fails with `version.changed`; call it again.
+`more` says that rows were handed over already: their mails are still `queued` at `mail`. While
+the generator runs, its next run cancels them at `mail` and then removes it. Without waiting,
+call `cancel` again until `more` is false; each further call cancels up to 50 mails at `mail`:
 
 ```sh
-mailop() { curl -sS -X POST -H "$PERSON" -H "$JSON" -d "$2" "$SERVER/v1/modules/mail/ops/$1"; }
 while :; do
-  r=$(mailop cancelCampaign "{\"mailbox\": \"$MAILBOX\", \"campaign\": \"$MAILING\"}"); echo "$r" >&2
-  echo "$r" | jq -e .error_id >/dev/null && break
+  r=$(pop cancel "{\"id\": \"$MAILING\"}"); echo "$r" >&2
+  echo "$r" | jq -e .error_id >/dev/null && break   # version.changed: call again
   [ "$(echo "$r" | jq -r .more)" = false ] && break
 done
 ```
 
-## Next milestone
+```json
+{"mailing": "<mailing id>", "status": "cancelled", "cancelled": 1, "more": false}
+```
 
-**Planned (next milestone):** the flow stays, with these changes: `approve` creates a generator
-in the approver's identity that calls `sendBatch` once a minute, so step 7 is no longer needed by
-hand (it stays possible), and `cancel` is repeated while `more` is true to cancel the mails already
-handed over ([operations](operations.md#planned-interface-next-milestone)).
+A further `cancel` needs, at `mail`, to be the mailing's dispatcher or to be allowed to create
+mails at the mailbox; the stop itself stands either way. A mailing that is being handed over is
+cancelled first and deleted only after its generator has removed itself (`progress` shows no
+`generator`).

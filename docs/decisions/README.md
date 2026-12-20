@@ -18,7 +18,7 @@ New records start from [the template](0000-template.md).
 | [0005](0005-a-thin-layer-over-mail.md) | A thin layer over the mail module | accepted (partly built) |
 | [0006](0006-provider-events-in-their-own-module.md) | Provider events in a module of their own | accepted (partly built) |
 | [0007](0007-no-credentials-in-the-module.md) | The module holds no credentials and opens no connection | accepted |
-| [0008](0008-handed-over-in-the-approvers-identity.md) | Mails are handed over in the identity of the person who approved | accepted (partly built) |
+| [0008](0008-handed-over-in-the-approvers-identity.md) | Mails are handed over in the identity of the person who approved | accepted |
 | [0009](0009-the-letterhead-is-an-object-of-the-base.md) | The letterhead is an object of the base | proposed (later milestone) |
 | [0010](0010-cross-check-at-hand-over.md) | A mail is checked against the approved state when it is handed over | accepted |
 | [0011](0011-the-module-freezes-nothing.md) | The module freezes nothing | accepted |
@@ -28,3 +28,5 @@ New records start from [the template](0000-template.md).
 | [0015](0015-checking-moves-by-a-pointer.md) | Checking moves by a pointer | accepted |
 | [0016](0016-the-approval-fingerprints-the-rows.md) | The approval fingerprints the rows | accepted |
 | [0017](0017-handing-over-moves-by-a-pointer.md) | Handing over moves by a pointer | accepted |
+| [0018](0018-a-generator-hands-over.md) | A generator hands over, and removes itself | accepted |
+| [0019](0019-stopping-in-two-steps.md) | A mailing is stopped in two steps, also by its dispatcher | accepted |

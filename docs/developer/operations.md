@@ -8,12 +8,11 @@ the file with an upload token (`POST /v1/upload-tokens`), then pass the ticket (
 `upload` to `loadRecipients` and as `ticket` to the kernel's `content` operation. [walkthrough.md](walkthrough.md) shows every
 call with `curl`.
 
-The first part of this page is what is built. The module builds and sends no message itself: the
-person who approved a mailing hands its mails over to the `mail` module with `sendBatch`, and
-`mail` queues, sends and keeps them. For now `sendBatch` is called by hand; the generator that
-calls it once a minute, cancelling the mails already queued at `mail`, and counting them in
-`progress` are still to come, in [Planned interface](#planned-interface-next-milestone) at the
-end.
+The module builds and sends no message itself: the person who approved a mailing hands its mails
+over to the `mail` module with `sendBatch`, and `mail` queues, sends and keeps them. By default
+`approve` creates a [generator](#the-generator) that calls `sendBatch` once a minute in that
+person's identity; the person may also call it by hand. A mailing is stopped
+[in two steps](#stopping-in-two-steps) with `cancel`.
 
 ## Operations
 
@@ -23,10 +22,10 @@ end.
 | `loadRecipients` | first call: `id`, `upload`; optional `filename` (default `recipients.csv`), `mediaType`, `format` (`csv`, `xlsx`, `ods`, `json`; else from name and type), `delimiter`, `sheet`. Following calls: `id` only | `{mailing, rows, loaded, left, skipped, columns, fields}`; creates at most 40 rows per call *(system)*, call until `left` is 0 |
 | `preview` | `id`; optional `line` (of the list) or `row` (an object of column → value). With neither, the first row of the loaded list | `{subject, html, text, images, to, cc, bcc, attachments, size, warnings}`; nothing is stored |
 | `renderBatch` | `id`; optional `limit` (default and at most 25) | `{mailing, rendered, failed, left}`; call until `left` is 0 *(system)*. After a change: `{mailing, restarted: true, reset, left}` |
-| `progress` | `id` | `{mailing, status, rows, loaded, checked, handedSeq, handed, dispatcher, deliveries}`: rows loaded, rows checked (`checkedSeq`), the hand-over pointer, the rows handed over (`handedSeq` less the rows `mail` refused), the dispatcher, and the number of rows per status (`pending`, `rendered`, `renderFailed`, `failed`) |
-| `approve` | `id`, `count` (the number of checked mails the caller looked at); optional `autoSend`, only `false` | `{mailing, approved, dispatcher}`: creates the approval in the caller's identity and sets the mailing to `approved` with the caller as `dispatcher` *(system)*; queues nothing |
-| `sendBatch` | `id`; optional `limit` (default and at most 20); `giveUp` and `resume` only `false` | `{mailing, status, handed, existing, failed, handedSeq, rows, more, results}`: hands the next rows to `mail:sendRendered` in one package (caller), then moves `handedSeq` behind them *(system)*; call until `more` is false |
-| `cancel` | `id` | `{mailing, status: "cancelled", handedSeq, more}`; writes only the status of the mailing *(system)*; `more` is true when rows were handed over already, whose mails stay queued at `mail` (see the note) |
+| `progress` | `id`; optional `mails` (`true` or `false`, default `false`) | `{mailing, status, rows, loaded, checked, handedSeq, handed, dispatcher, generator?, deliveries, mails?}`: rows loaded, rows checked (`checkedSeq`), the hand-over pointer, the rows handed over (`handedSeq` less the rows that failed at the hand-over), the dispatcher, the generator while there is one, and the number of rows per status (`pending`, `rendered`, `renderFailed`, `failed`); with `mails: true` also `mails: {queued, sent, failed, cancelled}`, the mails of the mailing at `mail` by sending state |
+| `approve` | `id`, `count` (the number of checked mails the caller looked at); optional `autoSend` (`true` or `false`, default `true`) | `{mailing, approved, dispatcher, generator?}`: creates the approval in the caller's identity, with `autoSend` a generator in the caller's identity, and sets the mailing to `approved` with the caller as `dispatcher` *(system)*; queues nothing |
+| `sendBatch` | `id`; optional `limit` (default and at most 20), `giveUp`, `resume` (`true` or `false`, default `false`) | `{mailing, status, handed, existing, failed, handedSeq, rows, more, results, resumed?}`: hands the next rows to `mail:sendRendered` in one package (caller), then moves `handedSeq` behind them *(system)*; call until `more` is false. At a cancelled mailing: `{mailing, status: "cancelled", cancelled, more}`, see [stopping](#stopping-in-two-steps) |
+| `cancel` | `id` | first call: `{mailing, status: "cancelled", handedSeq, more}`, writes only the status of the mailing *(system)*; every further call: `{mailing, status: "cancelled", cancelled, more}`, cancels up to 50 mails at `mail` (caller); see [stopping](#stopping-in-two-steps) |
 
 Notes:
 
@@ -109,45 +108,53 @@ Notes:
   the approval in the caller's identity, with the fingerprints of the rows in blocks of 20
   (`rowHashes`, see [types](types.md#massmailapproval)), and sets the mailing to `approved` with
   `approvedBy` and `dispatcher` the caller, `sender` the mailbox's sender address and
-  `handedSeq` 0. It is the one operation that reads every row of a mailing. It does not create a
-  generator yet: `autoSend: true` is refused (`massmail.bad_params`), `false` or none is taken,
-  and the approver calls `sendBatch` directly.
+  `handedSeq` 0. It is the one operation that reads every row of a mailing. Unless `autoSend` is
+  `false` it also creates the [generator](#the-generator), in the caller's identity, and records
+  its id in `generator`; all of it is one order, so a failed approval leaves no generator behind.
+  With `autoSend: false` there is none, and the approver calls `sendBatch` directly.
 - **`sendBatch`** is described in [Handing over](#handing-over-sendbatch) below.
-- **`cancel`** stops a mailing in any state; the rows keep their state, and `mail` is not called,
-  so the stop always succeeds. From then on `sendBatch` hands nothing over
-  (`massmail.not_approved`), `mail` takes no further mail of the mailing, and mails of the mailing
-  already queued at `mail` no longer move into its send window; mails `mail` has taken for
-  sending already can still go out. A `cancel` that meets a `sendBatch` writing the mailing at the
-  same time fails with `version.changed`: repeat it. `more` does not ask for another call of
-  `cancel`: it says that rows were handed over already. Their mails **stay `queued` at `mail`**;
-  this module does not cancel them yet. Once the mailing is cancelled, anyone who may create mails
-  in the room of the mailbox (`mail:importer` or `mail:clerk`), the dispatcher included, can
-  cancel them at `mail` with `mail:cancelCampaign {mailbox, campaign}` (`campaign` is the id of
-  the mailing), repeated while its `more` is true.
+- **`cancel`** stops a mailing in any state, in [two steps](#stopping-in-two-steps). It may be
+  called by anyone who may write the mailing (`massmail:author`) and by the mailing's
+  `dispatcher`, the person who approved it, who holds only read on it with `massmail:approver`
+  and would otherwise have no way to stop a generator running in their name. Anyone else gets
+  `rights.denied`.
 - **`progress`** reads only the rows that failed: the counts of `pending` and `rendered` come from
-  `loaded` and `checkedSeq`.
+  `loaded` and `checkedSeq`. With `mails: true` it also counts the mails of the mailing at `mail`
+  (`mail:Mail` with `campaign` the id of the mailing) by `sendStatus`, in the caller's identity:
+  a mail the caller may not read does not count. The kernel has no count, so this reads the mails
+  in pages of 500, four times; leave it off when only the rows matter.
 
 ## Handing over: `sendBatch`
 
 1. **Who.** Only the account in `Mailing.dispatcher` may call it, and that is always the person
    who approved (`massmail.not_dispatcher`, 404, for anyone else). The call runs in that
-   person's identity, with the rights the person has at the time. `mail` checks again at every
-   package that the mailing is approved and that the caller is its dispatcher.
-2. **What is checked first.** The mailing must be `approved`, with exactly one approval whose
+   person's identity, with the rights the person has at the time, whether the generator calls it
+   or the person. `mail` checks again at every package that the mailing is approved and that the
+   caller is its dispatcher. The parameters are checked before anything else
+   (`massmail.bad_params`).
+2. **A cancelled mailing** is only cancelled at `mail`: one `mail:cancelCampaign {mailbox,
+   campaign}` in the caller's identity, answered `{mailing, status: "cancelled", cancelled,
+   more}`. When `more` is false, the generator is removed. Nothing is handed over.
+3. **What is checked first.** The mailing must be `approved`, with exactly one approval whose
    fingerprint is the mailing's and which holds the fingerprints of the rows
    (`massmail.not_approved`). The caller must be able to read the mailbox
    (`massmail.not_readable`), and its sender address must still be the one at the approval
-   (`massmail.changed`). `giveUp` and `resume` are refused unless `false`.
-3. **The rows.** The next rows are those after the pointer `handedSeq`, at most `limit`. The call
+   (`massmail.changed`).
+4. **The rows.** The next rows are those after the pointer `handedSeq`, at most `limit`. The call
    reads, as the carrier, the blocks of 20 rows they lie in (at most two blocks, 40 rows): these
    must be exactly the rows numbered there, each once, and their fingerprints must equal the
    approval's (`rowHashes`); the next rows must be `rendered`. Otherwise nothing is handed over
    and the call fails with `massmail.changed`, naming `seq` or `block`: a row was deleted, added,
    replaced or changed after the approval.
-4. **A package.** The next row, then the following ones as long as they name the same per-row
+5. **Giving up a row.** With `giveUp: true` the next row becomes `failed` with `error`
+   `massmail.given_up: given up by the dispatcher`, the pointer moves past it, and nothing is
+   handed over; the answer has this one row in `results`, with `error`. This is for a row that
+   fails even alone (see the rules below); it does not help when the rows of a block no longer
+   match.
+6. **A package.** The next row, then the following ones as long as they name the same per-row
    file (or none), their sizes (`bytes`) stay within 2 097 152 bytes together, and the package
    within `limit`. When every row names a file of its own, every package is one mail.
-5. **Built again.** Template, letterhead, assets, list, mailbox and sender address are read again
+7. **Built again.** Template, letterhead, assets, list, mailbox and sender address are read again
    and must give the fingerprint of the approval (`massmail.changed`); template or assets that can
    no longer be used are `massmail.render_failed` without `delivery`. Every mail of the package is
    built again from them and the row: its hash must equal the `partsHash` checked before the
@@ -155,7 +162,7 @@ Notes:
    first mail of the package (`massmail.changed`, with `delivery` and `line`); a row that can no
    longer be built is `massmail.render_failed` (422). Either way nothing is handed over. After
    about two seconds the package ends with the mails built so far, at least one.
-6. **The call.** One `mail:sendRendered` in the caller's identity with the mailbox, `campaign`
+8. **The call.** One `mail:sendRendered` in the caller's identity with the mailbox, `campaign`
    (the id of the mailing), `fromName`, `replyTo`, the header `X-SES-CONFIGURATION-SET` when
    `sesConfigurationSet` is set, `attachments` (the mailing's attachments sorted by name, then
    the package's file) and one item per row with `key` the id of the row. `mail` then holds one
@@ -166,11 +173,12 @@ Notes:
    check relies on the kernel's database running at the isolation level READ COMMITTED (the
    default of PostgreSQL, and the kernel sets no other): every read of the order sees what other
    orders committed until then, so a file replaced while `mail` reads it shows as a new version.
-7. **All or nothing.** The call and the module's own bookkeeping are one order of the kernel:
+9. **All or nothing.** The call and the module's own bookkeeping are one order of the kernel:
    either the mails are queued at `mail` and the pointer (`handedSeq`, with `handedAt`) stands
    behind them, or nothing happened. A handed-over row is not written; it stays `rendered`. A
-   call writes the mailing and the rows `mail` refused, nothing else.
-8. **Results.** An entry `mail` refuses (`{error}`, for example `mail.item_too_large`) makes its
+   call writes the mailing and the rows `mail` refused, nothing else. With the last row the
+   generator is removed and `generator` cleared in the same order.
+10. **Results.** An entry `mail` refuses (`{error}`, for example `mail.item_too_large`) makes its
    row `failed` with `error` (`<error_id>: <description>`); the other rows of the package are
    handed over and the pointer moves over the whole package. A failed row is not tried again; the
    filter `handFailed` finds it; it is not sent later, only a new mailing reaches its recipient.
@@ -178,22 +186,25 @@ Notes:
    that mail since; its result names the mail queued first and its `sendStatus` (`queued`,
    `sent`, `failed` or `cancelled`). An answer without one result per entry is
    `massmail.bad_answer` (422) and aborts the order.
-9. **The answer.** `handed` counts the rows whose mail is now queued at `mail` (`existing` of them
+11. **The answer.** `handed` counts the rows whose mail is now queued at `mail` (`existing` of them
    were queued before), `failed` the rows refused; `results` holds `{delivery, line, seq}` per row
    with `mail` and `messageId` (and `sendStatus` for an existing one) or `error`. `more` is true
    while `handedSeq` is below `rows`; a call after the last row hands nothing over and does not
-   call `mail`.
+   call `mail` (it only removes a generator still named). With `resume: true` and `more` true
+   the call sets a resting generator of the mailing going again and answers `resumed: true`;
+   `resumed` is false when the mailing has no generator.
 
 ### Rules for the caller
 
 | Case | Effect | What to do |
 |---|---|---|
 | `module.timeout`, an error of the kernel, a 5xx | the order is aborted; nothing was written, neither at `mail` nor here | repeat the same call; after two failures halve `limit` (from 20 down) |
+| `limit: 1` fails twice | as above | `sendBatch {id, giveUp: true}`, then go on |
 | `version.changed`, `order.retry`, `tenant.busy`, `mail.duplicate`, `integrity.not_unique` | a second call ran at the same time, or the kernel was busy | repeat the same call |
 | `mail.campaign_not_released` (409) | the mailing is cancelled, or the caller may not read it | do not repeat; check its state and the rights |
 | `mail.not_sender` (404) | the caller lost the right to create mails in the room of the mailbox | do not repeat; give `mail:importer` or `mail:clerk` |
 | `mail.too_many_items` | should not happen (a package stays within the limits of `mail`) | halve `limit` |
-| `massmail.changed`, `massmail.render_failed` | something changed after the approval | do not repeat; put it back, or cancel the mailing. When the rows of a block no longer match (`seq`, `block`), cancel |
+| `massmail.changed`, `massmail.render_failed` | something changed after the approval | do not repeat; put it back, or cancel the mailing; a single row that can no longer be built, with `giveUp`. When the rows of a block no longer match (`seq`, `block`), `giveUp` does not help: cancel |
 | `massmail.not_readable` | the caller cannot read the mailbox (the kernel answered `rights.denied` or `object.not_found`; any other error of the kernel passes unchanged) | do not repeat; give read on the mailbox (`mail:mailboxUser`) |
 | `massmail.bad_answer` (422) | the answer of `mail` does not fit the request; the order is aborted | do not repeat; check the version of `mail` |
 | `{error}` of an entry | that row is `failed`, the others are handed over | nothing; the row is in `handFailed` |
@@ -201,18 +212,85 @@ Notes:
 
 Repeating is safe: a repeated call picks the same rows with the same keys, and `mail` never
 queues a key twice. Two loops side by side cannot hand a row over twice either: the later order
-fails at the key at `mail` or at the version of the mailing and is discarded as a whole. With one
-file per recipient every package is one mail, and a loop by hand hands over one mail per call.
+fails at the key at `mail` or at the version of the mailing and is discarded as a whole; so the
+generator and a loop by hand may run at the same time. With one file per recipient every package
+is one mail, and a loop by hand hands over one mail per call.
+
+Only a caller who chooses the parameters can halve `limit` or give a row up: a failed call aborts
+the order, and `sendBatch` can keep nothing from it. The generator calls with fixed parameters
+(`{id}` alone, so `limit` 20); after three failed runs in a row the kernel lets it rest. The
+person who approved then calls `sendBatch` by hand, with a smaller `limit` or `giveUp`, and sets
+the generator going again with `resume: true`.
+
+### The generator
+
+`approve` (unless `autoSend` is `false`) creates a generator of the kernel in the approver's
+identity: `{"action": "create", "rrule": "FREQ=MINUTELY", "target": {"op": "massmail:sendBatch",
+"params": {"id": <mailing>}}, "name": "massmail <mailing>"}`. Its id is in `Mailing.generator` and
+in the answers of `approve` and `progress`.
+
+- **It runs as the person who approved**, with that person's rights at the time of each run, once
+  a minute (the finest rule the kernel has), one package of up to 20 rows per run: 20 rows a
+  minute, 2000 rows in 100 minutes. A run is a `sendBatch` like any other and follows the same
+  checks; it never hands over what was not approved.
+- **It removes itself.** The `sendBatch` that hands over the last row removes it and clears
+  `generator` in the same order; so does a `sendBatch` at a cancelled mailing once `mail` has
+  nothing left to cancel (`more` false), and any `sendBatch` after the last row that still finds
+  one.
+- **It rests** after three failed runs in a row (a rule of the kernel), for example when something
+  changed after the approval (`massmail.changed`), the person lost a right, or the mailing was
+  deleted. A resting generator does nothing. The person calls `sendBatch` by hand (see the rules
+  above) and sets it going again with `resume: true`; or cancels the mailing.
+- **Deleting a mailing** does not remove its generator: its runs fail with
+  `massmail.not_a_mailing` until it rests. Cancel a mailing that is being handed over first, let
+  the generator remove itself (`progress` shows no `generator`), then delete it.
+- **One file per recipient.** A package ends where the per-row file changes; when every row names
+  its own file, every run hands over one mail, one per minute. For such mailings call `sendBatch`
+  in a loop by hand (about 0.5 s per call); the generator may run beside it.
+
+With `autoSend: false` there is no generator, and the approver calls `sendBatch` in a loop until
+`more` is false.
+
+### Stopping in two steps
+
+1. **The first `cancel`** (the mailing is not `cancelled` yet) writes only the mailing's status,
+   as the carrier, and does not call `mail`: a failed call would take the stop back, and the stop
+   must always succeed. It acts at once: `sendBatch` hands nothing over, `mail` takes no further
+   mail of the mailing (`sendRendered` answers `mail.campaign_not_released`), and mails of the
+   mailing already queued at `mail` no longer move into its send window. Mails `mail` has taken
+   for sending already can still go out. The rows keep their state. The answer is `{mailing,
+   status: "cancelled", handedSeq, more}`; `more` is true when rows were handed over already. A
+   first `cancel` that meets a `sendBatch` writing the mailing at the same time fails with
+   `version.changed`: repeat it.
+2. **Every further `cancel`** (the mailing is `cancelled`) calls `mail:cancelCampaign {mailbox,
+   campaign}` once, in the caller's identity: up to 50 mails of the mailing still queued at
+   `mail` become `cancelled`. The answer is `{mailing, status: "cancelled", cancelled, more}`;
+   call it again while `more` is true, and on `version.changed` (a mail was reported meanwhile).
+   It writes nothing in this module. At `mail` the caller needs to be the mailing's dispatcher or
+   to be allowed to create mails in the room of the mailbox (`mail:importer` or `mail:clerk`);
+   otherwise the error of `mail` is passed on, and the stop of step 1 stands. A mailing that was
+   never approved has no mails at `mail`: the call answers `cancelled: 0, more: false` without
+   calling `mail`.
+
+While the generator runs, nobody needs to do step 2: its next run is a `sendBatch` at a cancelled
+mailing, which cancels at `mail` in the same way, once a minute, until `more` is false, and then
+removes the generator. Both ways may run side by side.
+
+Who may stop: anyone who may write the mailing (`massmail:author`) and the mailing's
+`dispatcher`, the person who approved it. The dispatcher holds only read on the mailing with
+`massmail:approver`, and a generator runs in that person's name; so the person who hands a
+mailing over can always stop it.
 
 ### Rights the approver needs
 
 | Where | Profile | Why |
 |---|---|---|
-| `massmail` | `massmail:approver` | to approve; the hand-over reads the mailing as `reader`, which `approver` includes |
+| `massmail` | `massmail:approver` | to approve; the hand-over reads the mailing as `reader`, which `approver` includes; as the dispatcher, also to `cancel` |
 | `mail` | read on the mailbox (`mail:mailboxUser`) | the sender address |
 | `mail` | `mail:importer` or `mail:clerk`, **assigned at the room of the mailbox** | to create mails in the room of the mailbox; `approve` checks the right first (`massmail.not_sender`) |
 
-`mail` reads the mailing and the attachments in the approver's identity. It also reads the room of
+The generator runs in the approver's identity and needs nothing more. `mail` reads the mailing
+and the attachments in the approver's identity. It also reads the room of
 the mailbox in that identity, and the kernel names a room only to an account that holds an
 assignment lying in it (or may read the room itself). Assigned without a room, `mail:importer`
 lets `approve` pass, but every `sendBatch` then fails with `mail.not_a_mailbox` ("the mailbox has
@@ -321,46 +399,16 @@ one of them.
 kernel's `rights.denied`. Errors of the kernel and of `mail` are passed on unchanged, among them
 `module.timeout` (the call ran longer than 10 seconds and wrote nothing),
 `module.content_too_large` (a list or asset above 16 MiB), `mail.not_sender` (the caller lost the
-right to create mails at the mailbox) and `mail.campaign_not_released` (the mailing is not
-approved, or the caller is not its dispatcher).
+right to create mails at the mailbox), `mail.campaign_not_released` (the mailing is not
+approved, or the caller is not its dispatcher) and `mail.not_campaign_dispatcher` (a further
+`cancel` by someone who may neither dispatch the mailing nor create mails at the mailbox). Errors
+of the kernel's generators (`generator.…`) pass unchanged as well; `massmail.bad_answer` also
+names an answer of `mail:cancelCampaign` without `cancelled` and `more`.
 
-## Planned interface (next milestone)
-
-**Planned (next milestone):** everything in this section is specified and not built. Names and
-numbers can still change until it is. The reasons are in
-[architecture](../architecture.md#next-milestone) and in the
-[decisions](../decisions/README.md).
-
-### Operations
-
-| Operation | Parameters | Result | Against what is built |
-|---|---|---|---|
-| `approve` | `id`, `count`; optional `autoSend` (default true) | `{mailing, approved, dispatcher, generator?}`; also creates the generator | changed (today `autoSend: true` is refused) |
-| `sendBatch` | `id`; optional `limit`, `giveUp`, `resume` | as built; at a cancelled mailing it cancels up to 50 mails at `mail` instead: `{mailing, status, cancelled, more}` | changed |
-| `cancel` | `id` | first call as built; every further call cancels up to 50 mails at `mail` (`mail:cancelCampaign`): `{mailing, status, cancelled, more}` | changed |
-| `progress` | `id`; optional `mails` | as built, plus `generator?`; with `mails: true` also the mails at `mail` by sending state | changed |
-
-### The generator
-
-`approve` creates a generator of the kernel in the approver's identity that calls `sendBatch {id}`
-once a minute and removes itself when every row is handed over or the mailing is cancelled. With
-`autoSend: false` there is none and the approver calls `sendBatch` in a loop, as now; both may run
-side by side. After three failed runs in a row the kernel lets a generator rest: the approver then
-calls `sendBatch` by hand and wakes it with `resume: true`. When `limit: 1` fails twice,
-`giveUp: true` marks that one row as `failed` and moves the pointer on. Until then `giveUp` and
-`resume` are refused unless `false` (`massmail.bad_params`).
-
-### Stopping in two steps
-
-The first `cancel` stays as built. Every further `cancel`, and `sendBatch` at a cancelled mailing
-(the generator), cancels up to 50 mails still queued at `mail` per call; the caller repeats while
-`more` is true, and on `version.changed` repeats the same call.
-
-### Breaking changes against 0.1.0
+## Breaking changes against 0.1.0
 
 This state of the module is `0.2.0`; `0.1.0` was the version with its own sending queue. A client
-or drone written against `0.1.0` breaks at these points. All are built already except the second
-half of 7.
+or drone written against `0.1.0` breaks at these points.
 
 1. `sendJob` and `sent` are gone, with the filters `needsSend` and `readyToSend` and the profile
    `massmail:dispatcher`. A sending drone needs only the access the `mail` module gives it.
@@ -376,8 +424,9 @@ half of 7.
 6. `preview` returns no `eml` and no `rcpt`; recipients come as `to`, `cc`, `bcc`; an image
    reports `bytes` (its length), the mail its `size`.
 7. `cancel` answers `{mailing, status, handedSeq, more}` instead of `{mailing, cancelled, left}`
-   and writes no rows; once cancelling at `mail` is built it must be repeated while `more` is
-   true to cancel the mails already handed over.
+   and writes no rows; it must be called again while `more` is true to cancel the mails already
+   handed over (further calls answer `{mailing, status, cancelled, more}`), unless the generator
+   does it.
 8. `massmail:Delivery` has no content, no `rcpt` and no sending state: the statuses `queued`,
    `sent` and `cancelled` and the attributes `messageId`, `queuedAt`, `retryAfter`,
    `sendAttempts`, `sendError`, `smtpResponse` and `sentAt` are gone. The mail and its state are
@@ -402,8 +451,8 @@ half of 7.
     `massmail.not_event_sink` are gone; `massmail.loading`, `massmail.module_only`,
     `massmail.not_sender` and `massmail.bad_answer` are new. `massmail.human_required` has the
     status 409 and `massmail.too_many_parts` 422.
-19. A mailing created past `createMailing` must name its author in `createdBy`; `fromName` and
+18. A mailing created past `createMailing` must name its author in `createdBy`; `fromName` and
     `replyTo` are checked as `mail` takes them; the assets of a mailing and its letterhead hold at
     most 8 MiB together.
-18. There is no migration of data: mailings of version 0.1.0 are cancelled or deleted before the
+19. There is no migration of data: mailings of version 0.1.0 are cancelled or deleted before the
     update.

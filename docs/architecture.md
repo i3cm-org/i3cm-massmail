@@ -2,7 +2,7 @@
 
 This page describes what is built first. The module is a thin layer over the `mail` module: it
 does not write or send messages itself, it hands the approved mails to `mail` in packages, and
-`mail` queues and sends them. What is specified and still to come is in
+`mail` queues and sends them. What is specified and still to come (the module `mail-ses`) is in
 [Next milestone](#next-milestone), what comes after that in
 [Later milestones](#later-milestones).
 
@@ -34,9 +34,15 @@ createMailing ──► draft ──loadRecipients … (40 rows per call)──�
                     │
                     └─ renderBatch … ──► every row checked (rendered or renderFailed); status rendering until then
                                              │
-                    approve (a person) ──────┘  creates the Approval, mailing approved,
-                                             │  dispatcher = the approver
-                    sendBatch … (the approver) ──► mail:sendRendered (a package) ──► mail queues and sends
+                    approve (a person) ──────┘  creates the Approval and a generator,
+                                             │  mailing approved, dispatcher = the approver
+                    generator, once a minute, as the approver (or the approver by hand):
+                    sendBatch … ──► mail:sendRendered (a package) ──► mail queues and sends
+                                             │
+                    with the last row the generator removes itself
+
+                    cancel (author or dispatcher) ──► cancelled; further cancel or the generator:
+                                                      mail:cancelCampaign … until more is false
 ```
 
 1. **Create.** `createMailing` stores the template (subject, body in Markdown, HTML or text,
@@ -72,21 +78,28 @@ createMailing ──► draft ──loadRecipients … (40 rows per call)──�
    and sets the mailing to `approved`, with the caller as `dispatcher` and the sender address of
    the moment. With `fourEyes` on, the author of the mailing may not approve it (the account in
    `createdBy` and the account the kernel records as its creator), and a mailing that names no
-   author is not approved. Nothing is queued yet.
-6. **Hand over.** The person who approved calls `sendBatch` until `more` is false. Each call
+   author is not approved. Unless `autoSend` is `false`, it also creates a generator of the
+   kernel in the caller's identity that calls `sendBatch` once a minute. Nothing is queued yet.
+6. **Hand over.** The generator calls `sendBatch` once a minute, in the identity and with the
+   rights of the person who approved, until `more` is false, and then removes itself; the person
+   may also call it by hand, and must when there is no generator. Each call
    checks the mailing, the approval and the blocks of rows it reads against the approval,
    computes the fingerprint of the mailing again, builds the next mails again, compares each with
    its `partsHash`, and hands them to
    `mail:sendRendered` as one package of at most 20 mails and 2 MiB; then it moves the pointer
    `handedSeq` behind them. `mail` reads the attachments by id during the call; if one changed
    since it was hashed, the order is aborted with the mails. `mail` queues the mails and sends
-   them. See
-   [developer/operations.md](developer/operations.md#handing-over-sendbatch).
-7. **Cancel.** `cancel` stops a mailing at any time; it writes only the status of the mailing, and
-   nothing more is handed over. Mails already queued at `mail` stay `queued` there and no longer
-   move into its send window; this module does not cancel them yet
-   ([Next milestone](#next-milestone)), but anyone who may create mails at the mailbox can, with
-   `mail:cancelCampaign`.
+   them. After three failed runs in a row the kernel lets the generator rest; the person calls
+   `sendBatch` by hand (with a smaller `limit`, or `giveUp` for one row) and sets it going again
+   with `resume`. See
+   [developer/operations.md](developer/operations.md#handing-over-sendbatch) and
+   [decisions/0018](decisions/0018-a-generator-hands-over.md).
+7. **Cancel.** `cancel` stops a mailing at any time, in two steps; the author and the person who
+   approved may call it. The first call writes only the status of the mailing and does not call
+   `mail`, so it always succeeds: nothing more is handed over, and mails already queued at `mail`
+   no longer move into its send window. Every further call (and every run of the generator)
+   cancels up to 50 of those mails at `mail` with `mail:cancelCampaign`, until `more` is false.
+   See [decisions/0019](decisions/0019-stopping-in-two-steps.md).
 
 [developer/walkthrough.md](developer/walkthrough.md) shows these steps as HTTP calls.
 
@@ -129,6 +142,8 @@ approval. An approval made by hand is refused. See
 | Rows checked per `renderBatch` | default and at most 25, at least 1; the call stops after about 2 seconds |
 | Rows reset per call after a change | 50 |
 | Rows handed over per `sendBatch` | default and at most 20, at least 1; at most 2 MiB, one per-row file per package; the call stops building after about 2 seconds |
+| Runs of the generator | one per minute, one package each: 20 rows a minute; one mail a minute when every row names its own file |
+| Mails cancelled at `mail` per further `cancel` | 50 |
 | Size of one mail (`maxMailSizeKb`) | default and at most 2 MiB, counted as `mail` counts it: the base64 length of HTML, text, images and attachments |
 | Recipients, images, attachments of one mail | 100, 100, 50 |
 | Size of one asset | 16 MiB |
@@ -144,45 +159,26 @@ approval. An approval made by hand is refused. See
   again, at most 8 MiB, and the per-row file of its package, at most one mail's size; so the work
   before the first mail of a call is bounded, and every call builds at least one.
 
-## Next milestone
+## Decisions behind this state
 
-**Planned (next milestone):** specified, not built. It can still change until it is. The full
-list of planned operations and parameters is in
-[developer/operations.md](developer/operations.md#planned-interface-next-milestone).
-
-```text
-approve (a person) ─► creates a generator in the approver's identity
-                         │
-                         ▼
-generator, once a minute: sendBatch ─► mail:sendRendered (a package)
-```
-
-- **A generator hands over.** `approve` creates a generator (a schedule of the kernel) in the
-  approver's identity, which calls `sendBatch` once a minute until every row is handed over;
-  `autoSend: false` leaves it out. Until then the approver calls `sendBatch` in a loop, and
-  `approve` refuses `autoSend: true` and takes `false`. `giveUp` and `resume` for a stuck row or a
-  resting generator come with it; until then only `false` is taken. See [decisions/0008](decisions/0008-handed-over-in-the-approvers-identity.md).
-- **Cancelling in two steps.** The first `cancel` stays as built; further calls of `cancel` (or
-  the generator) cancel the mails already queued at `mail` through `mail:cancelCampaign`.
-- **Progress of the mails.** `progress` with `mails: true` also counts the mails at `mail` by
-  their sending state.
-- **Kernel and `mail`.** Cancelling needs a `mail` module that provides `cancelCampaign`.
-
-Built already on the way to it (described above and in the developer pages): the own sending
-queue is gone, and the approved mails are handed to `mail:sendRendered` in packages
-([0005](decisions/0005-a-thin-layer-over-mail.md)), in the identity of the person who approved
-([0008](decisions/0008-handed-over-in-the-approvers-identity.md)), each checked against the
+The own sending queue is gone, and the approved mails are handed to `mail:sendRendered` in
+packages ([0005](decisions/0005-a-thin-layer-over-mail.md)), in the identity of the person who
+approved ([0008](decisions/0008-handed-over-in-the-approvers-identity.md)), by a generator in
+that identity ([0018](decisions/0018-a-generator-hands-over.md)), each checked against the
 approval when it is handed over ([0010](decisions/0010-cross-check-at-hand-over.md),
 [0016](decisions/0016-the-approval-fingerprints-the-rows.md)) and moved by a pointer
-([0017](decisions/0017-handing-over-moves-by-a-pointer.md)); the mails are built with the
-kernel's mail merge ([0001](decisions/0001-one-function-builds-every-mail.md)); a row is no
-longer a delivery but the row and the result of its check, with `partsHash`; the module freezes
-nothing ([0011](decisions/0011-the-module-freezes-nothing.md)) and refuses SVG images
+([0017](decisions/0017-handing-over-moves-by-a-pointer.md)); a mailing is stopped in two steps
+([0019](decisions/0019-stopping-in-two-steps.md)); the mails are built with the kernel's mail
+merge ([0001](decisions/0001-one-function-builds-every-mail.md)); a row is no longer a delivery
+but the row and the result of its check, with `partsHash`; the module freezes nothing
+([0011](decisions/0011-the-module-freezes-nothing.md)) and refuses SVG images
 ([0012](decisions/0012-no-svg-images.md)); the list is loaded in portions and its rows are fixed
 ([0014](decisions/0014-rows-are-fixed-once-loaded.md)); the SES events left the module, only the
 reader is still in this repository ([0006](decisions/0006-provider-events-in-their-own-module.md)).
 The header `X-SES-MESSAGE-TAGS` is built into every mail (with `sesConfigurationSet`), and
 `X-SES-CONFIGURATION-SET` goes with each package.
+
+## Next milestone
 
 ### The module `mail-ses`
 

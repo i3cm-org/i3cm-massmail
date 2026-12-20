@@ -1,6 +1,6 @@
 # 0008 — Mails are handed over in the identity of the person who approved
 
-- Status: accepted (partly built: points 1, 3, 4 and 5 are built; the generator of point 2 is planned; until it is built `approve` refuses `autoSend: true` and takes `false`, so the person calls `sendBatch`)
+- Status: accepted (the generator of point 2 in detail: [0018](0018-a-generator-hands-over.md))
 - Date: 2026-12-06
 
 ## Context

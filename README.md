@@ -31,13 +31,15 @@ counts as that person).
 **Work in progress.** The module is a thin layer over the `mail` module. Built: the mails are
 checked with the kernel's mail merge (`i3cm-text`, feature `merge`), the module stores no message,
 and its own sending queue and the SES events are gone; the list is loaded in portions of 40 rows,
-and its rows can be written by the module only; the person who approved hands the mails to
-`mail:sendRendered` in packages, each mail checked again against the approval. **Not built
-yet:** a schedule that hands over by itself, and cancelling mails already queued at `mail`.
+and its rows can be written by the module only; the approval creates a generator that hands the
+mails to `mail:sendRendered` once a minute in packages, in the identity of the person who
+approved, each mail checked again against the approval; that person may also hand over by hand.
+A mailing is stopped in two steps: the first `cancel` stops it at once, further calls (or the
+generator) cancel the mails already queued at `mail`; the author and the person who approved may
+stop it. `progress` also counts the mails at `mail` by state.
 Module version `0.2.0` (`0.1.0` had its own sending queue), built
 against kernel 0.12, not released yet. For the SES events a new module, `mail-ses`, is planned; the old event reader in
-`crates/ses-events` is kept only as its starting point. See [docs/architecture.md](docs/architecture.md#next-milestone) and the
-[planned interface](docs/developer/operations.md#planned-interface-next-milestone). The letterhead
+`crates/ses-events` is kept only as its starting point. See [docs/architecture.md](docs/architecture.md#next-milestone). The letterhead
 becomes an object shared with single mails in a later milestone.
 
 | You want to | Read |

@@ -6,9 +6,8 @@ Attributes marked *(module)* are written only by the module's operations; the ho
 refuses them from anyone else. Rows (`massmail:Delivery`) are written by the module only; the hook
 `checkRow` refuses every create, change and delete of a row by anyone else.
 
-The tables describe what is built. **Planned (next milestone)** notes name what is declared or
-specified and not used yet; the whole planned interface is in
-[operations.md](operations.md#planned-interface-next-milestone).
+The tables describe what is built. **Planned** notes name what is declared or specified and not
+used yet.
 
 ## `massmail:Mailing`
 
@@ -46,7 +45,7 @@ One template sent to every row of a recipient list. Its content is the recipient
 | `dispatcher` | string? *(module)* | Set by `approve`: the account of the person who approved, the only one that may hand the mails over (`sendBatch`); `mail:sendRendered` checks it |
 | `sender` | string? *(module)* | Set by `approve`: the sender address of the mailbox at the approval; `sendBatch` hands nothing over while the mailbox gives another one |
 | `handedSeq`, `handedAt` | int?, datetime? *(module)* | Every row up to `handedSeq` is handed over or failed (0 after `approve`); when the last package went. All rows are handed over when `handedSeq` is `rows` |
-| `generator` | string? *(module)* | Declared, not written yet. **Planned (next milestone):** the generator that hands over |
+| `generator` | string? *(module)* | Set by `approve` unless `autoSend` is `false`: the id of the generator that calls `sendBatch` once a minute in the approver's identity; cleared when the generator is removed (with the last row, or after a cancelled mailing has nothing left at `mail`) |
 | `mailbox` | reference to `mail:Mailbox` | The mailbox the mailing is sent from; the first of its `sendFrom`, `smtpAccount` and `account` that is set is the sender address, as `mail` takes it |
 | `letterhead` | reference to `massmail:Letterhead`? | The frame of every mail |
 
