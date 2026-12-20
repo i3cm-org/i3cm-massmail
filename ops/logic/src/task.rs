@@ -48,8 +48,8 @@
 //!
 //! **Where the task is attached.** With [`ATTACH_IN_ORDER`] true the operation attaches the task
 //! itself, as the carrier. With it false no operation writes a `role`: where a task would be
-//! attached, the mailing gets `taskDue` with the wanted state instead, for the hourly check to
-//! attach.
+//! attached, the mailing gets `taskDue` with the wanted state instead, for a later run to attach.
+//! The module as built here attaches in the operation; nothing runs later yet.
 
 use serde_json::{Map, Value, json};
 
@@ -64,12 +64,14 @@ pub const ROLE_AUTHOR: &str = "massmail:author";
 pub const ROLE_APPROVER: &str = "massmail:approver";
 /// `origin` of the module's tasks.
 pub const ORIGIN: &str = "massmail";
-/// The type a part of the preparation has; a mailing that carries it is not completely checked.
+/// The type of a part of the preparation, reserved for a later version of the module: no
+/// operation attaches it yet. A mailing that carries it wants no task and is not completely
+/// checked.
 pub const PREPARING: &str = "massmail:Preparing";
 /// The most characters of a subject.
 pub const MAX_SUBJECT: usize = 200;
-/// Whether operations attach the task themselves (true), or leave it to the hourly check by
-/// writing `taskDue` (false).
+/// Whether operations attach the task themselves (true), or only write `taskDue` for a later run to
+/// attach (false). The module is built with true.
 pub const ATTACH_IN_ORDER: bool = true;
 
 /// The statuses that close a task; the module's task found closed is opened again.
@@ -314,7 +316,7 @@ pub enum Outcome {
     Detached,
     /// A change of role: the old task detached, the new one attached.
     Replaced,
-    /// The task is due: `taskDue` written for the hourly check (attaching not in the order).
+    /// The task is due: `taskDue` written for a later run to attach (attaching not in the operation).
     Due,
     /// Someone else's task part: left, none attached beside it.
     Foreign,
@@ -498,9 +500,14 @@ pub fn plan(host: &dyn Host, id: &str, view: &Value, attach: bool) -> (Vec<Value
     (ops, outcome)
 }
 
-/// Reads mailing `id` afresh as the carrier and brings its task in step in an order of its own,
-/// at the version read ([`plan`]). A mailing that is gone has nothing to do. Call it after the
-/// order that changed the mailing.
+/// Reads mailing `id` afresh as the carrier and brings its task in step in a write of its own, at
+/// the version read ([`plan`]). A mailing that is gone has nothing to do. Call it after the write
+/// that changed the mailing.
+///
+/// The operation and its sync run in one order of the kernel. A sync that loses a race
+/// (`version.changed`, or `order.retry` on kernel 0.12.8) fails, and the callers pass that error
+/// on on purpose: the whole call is rolled back, `mail:sendRendered` included, nothing is written,
+/// and the caller repeats the call.
 pub fn sync_task(host: &dyn Host, id: &str) -> Result<Outcome, String> {
     sync_task_with(host, id, ATTACH_IN_ORDER)
 }

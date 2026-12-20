@@ -4717,7 +4717,7 @@ fn fake_tasks_rules() {
     let attach = |role: Value| json!([{ "op": "attach", "id": id, "type": TASK, "values": { "subject": "s", "status": "open", "role": role } }]);
     // the role of a module whose type the object does not carry
     let e = h
-        .job(|h| h.order_as_system(&attach(json!("dms:x"))))
+        .job(|h| h.order_as_system(&attach(json!("other:x"))))
         .unwrap_err();
     assert_eq!(err_id(&e), "tasks.role_invalid");
     // set by someone other than the module's carrier
@@ -4741,6 +4741,24 @@ fn fake_tasks_rules() {
         })
         .unwrap_err();
     assert_eq!(err_id(&e), "tasks.status_reserved");
+    // `role: null` is a write of the role as well: by a person refused, by the carrier not
+    let e = h
+        .job(|h| {
+            h.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "role": null } } }]))
+        })
+        .unwrap_err();
+    assert_eq!(err_id(&e), "tasks.role_reserved");
+    // a task with a role in a series (`current`) is refused at its next write
+    h.order(&json!([{ "op": "link", "reference": "tasks:Task.current", "from": id, "to": "mb1" }]))
+        .unwrap();
+    let e = h
+        .job(|h| {
+            h.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "status": "in_progress" } } }]))
+        })
+        .unwrap_err();
+    assert_eq!(err_id(&e), "tasks.role_not_allowed");
+    h.order(&json!([{ "op": "unlink", "id": id, "end": "current" }]))
+        .unwrap();
     // in progress is fine; a target-less unlink of an empty end is no error
     h.job(|h| {
         h.order(&json!([
@@ -5383,4 +5401,104 @@ fn the_declaration_has_acknowledge_and_note_change() {
         let e = hook(&h, "update", &id, json!({ k: "2026-12-04T12:00:00Z" })).unwrap_err();
         assert_eq!(err_id(&e), "massmail.mailing_fixed", "{k}");
     }
+}
+
+// checkFailed: counted over several portions, 0 when checking starts over, counted at the end
+// for a mailing checked in part before the count existed; a draft with failed rows gets
+// rows_failed for the author, not approve.
+#[test]
+fn check_failed_counts_the_rows_that_failed() {
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["subject"] = json!("{{ funktion }}");
+    let mut csv = format!("{HEADER}\n");
+    for i in 0..30 {
+        let f = if i % 3 == 0 { "" } else { "F" };
+        csv.push_str(&format!("r{i}@example.org;;R{i};N;{f};1\n"));
+    }
+    let id = with_list(&h, &p, &csv);
+    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(
+        (r["failed"].as_u64(), r["left"].as_u64()),
+        (Some(9), Some(5)),
+        "{r}"
+    );
+    assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 9);
+    assert!(task_of(&h, &id).is_none());
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 10);
+    let t = task_of(&h, &id).unwrap();
+    assert_eq!(
+        (t["role"].as_str(), t["subject"].as_str()),
+        (Some("massmail:author"), Some("rows_failed · 10/30"))
+    );
+    assert_eq!(ends(&h, &id, "assignees"), ["acct-author"]);
+    // a restart sets the count to 0
+    set_attr(&h, &id, MAILING, "preheader", json!("neu"));
+    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(r["restarted"], true, "{r}");
+    assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 0);
+    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 10);
+    // checked in part before the count existed: no count on the way, counted at the end
+    let h = Fake::new();
+    let id = with_list(&h, &p, &csv);
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    del_attr(&h, &id, MAILING, "checkFailed");
+    assert!(task::wanted(&h.get_as_system(&id).unwrap()).is_none());
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 10);
+    assert_eq!(task_of(&h, &id).unwrap()["subject"], "rows_failed · 10/30");
+}
+
+// A change of role through plan(), in both places of attaching: with the order the old task is
+// detached and the new one attached in one write; without it the old one is detached and taskDue
+// written, no role. A task of the module that hangs while taskDue is set: both go in one write.
+#[test]
+fn a_change_of_role_in_both_places_of_attaching() {
+    let h = Fake::new();
+    let id = with_list(&h, &mailing_params(), &list_of(2));
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(task_of(&h, &id).unwrap()["role"], "massmail:approver");
+    del_attr(&h, &id, MAILING, "renderedHash");
+    let view = h.get_as_system(&id).unwrap();
+    let kinds = |ops: &[Value]| -> Vec<String> {
+        ops.iter()
+            .map(|o| o["op"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (ops, out) = task::plan(&h, &id, &view, true);
+    assert_eq!(out, Outcome::Replaced);
+    assert_eq!(
+        kinds(&ops),
+        [
+            "unlink", "unlink", "unlink", "unlink", "detach", "attach", "link"
+        ]
+    );
+    assert_eq!(ops[5]["values"]["role"], "massmail:author");
+    let (ops, out) = task::plan(&h, &id, &view, false);
+    assert_eq!(out, Outcome::Due);
+    assert_eq!(
+        kinds(&ops),
+        ["unlink", "unlink", "unlink", "unlink", "detach", "update"]
+    );
+    assert_eq!(ops[5]["types"][MAILING]["taskDue"], "check_needed");
+    assert!(!Value::Array(ops.clone()).to_string().contains("\"role\""));
+    h.job(|h| task::sync_task_with(h, &id, false).map(|o| json!(o.as_str())))
+        .unwrap();
+    assert!(task_of(&h, &id).is_none());
+    assert_eq!(h.attrs(&id, MAILING)["taskDue"], "check_needed");
+    // a task of the module and taskDue together, then nothing wanted: one write takes both
+    task::sync_task_with(&h, &id, true).unwrap();
+    set_attr(&h, &id, MAILING, "taskDue", json!("check_needed"));
+    assert!(task_of(&h, &id).is_some());
+    set_attr(&h, &id, MAILING, "status", json!("cancelled"));
+    let n = h.k.borrow().orders.len();
+    assert_eq!(
+        task::sync_task_with(&h, &id, false).unwrap(),
+        Outcome::Detached
+    );
+    assert_eq!(h.k.borrow().orders.len(), n + 1);
+    assert!(task_of(&h, &id).is_none());
+    assert!(h.attrs(&id, MAILING).get("taskDue").is_none());
 }

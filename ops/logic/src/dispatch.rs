@@ -350,6 +350,7 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
             order_expecting(host, &id, &version_of(&m.view), clear)?;
         }
         let mut out = answer(handed, Vec::new(), 0, 0)?;
+        // an error of the sync (a lost race) fails the whole call on purpose; see `task::sync_task`
         task::answer(&mut out, task::sync_task(host, &id)?);
         return Ok(out);
     }
@@ -416,6 +417,7 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         let res = json!({ "delivery": did, "line": row_attrs(v).get("line"), "seq": s,
             "error": { "error_id": "massmail.given_up", "description": "given up by the dispatcher" } });
         let mut out = answer(s, vec![res], 0, 1)?;
+        // an error of the sync (a lost race) fails the whole call on purpose; see `task::sync_task`
         task::answer(&mut out, task::sync_task(host, &id)?);
         return Ok(out);
     }
@@ -558,6 +560,7 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     ops.push(pointer(last, failed)?);
     order_expecting(host, &id, &version_of(&m.view), ops)?;
     let mut out = answer(last, out, existing, failed)?;
+    // an error of the sync (a lost race) fails the whole call on purpose; see `task::sync_task`
     task::answer(&mut out, task::sync_task(host, &id)?);
     Ok(out)
 }

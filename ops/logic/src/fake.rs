@@ -697,6 +697,37 @@ impl Fake {
                 continue;
             };
             let role = t.get("role").and_then(Value::as_str).unwrap_or_default();
+            // as `tasks`: whoever writes `role` (also `null`) at an object of another module must
+            // be that module's carrier, and a role set must be of the carrier's own module; a role
+            // set is checked against the object's types first (`tasks.role_invalid` below)
+            let writer_ok = || {
+                let owners: BTreeSet<&str> = o
+                    .parts
+                    .keys()
+                    .filter_map(|t| t.split_once(':').map(|(ns, _)| ns))
+                    .filter(|ns| *ns != "tasks" && *ns != "base")
+                    .collect();
+                let writer = who.strip_suffix(":system");
+                let allowed = match (writer, values["role"].as_str()) {
+                    (Some(w), Some(r)) => {
+                        r.split_once(':').map(|(ns, _)| ns) == Some(w) && owners.contains(w)
+                    }
+                    (Some(w), None) => owners.contains(w),
+                    (None, _) => false,
+                };
+                if owners.is_empty() || allowed {
+                    Ok(())
+                } else {
+                    Err(tasks_error(
+                        "tasks.role_reserved",
+                        "only the carrier of the role's module sets it",
+                        json!({ "id": id, "role": values["role"] }),
+                    ))
+                }
+            };
+            if values.get("role").is_some_and(Value::is_null) {
+                writer_ok()?;
+            }
             if let Some(st) = values["status"].as_str()
                 && !role.is_empty()
                 && matches!(st, "done" | "cancelled")
@@ -732,20 +763,21 @@ impl Fake {
                 ));
             }
             if values.get("role").is_some_and(|r| !r.is_null()) {
-                if !is_carrier_of(&who, role) {
-                    return Err(tasks_error(
-                        "tasks.role_reserved",
-                        "only the carrier of the role's module sets it",
-                        json!({ "id": id, "role": role }),
-                    ));
-                }
+                writer_ok()?;
                 self.role_writes
                     .borrow_mut()
                     .push((id.to_string(), role.to_string()));
             }
-            let structured = ["parent", "subtasks", "series", "occurrences"]
-                .iter()
-                .any(|e| o.refs.get(*e).is_some_and(|a| !a.is_empty()))
+            let structured = [
+                "parent",
+                "subtasks",
+                "series",
+                "occurrences",
+                "current",
+                "currentOf",
+            ]
+            .iter()
+            .any(|e| o.refs.get(*e).is_some_and(|a| !a.is_empty()))
                 || t.get("recurrence").is_some_and(|r| !r.is_null());
             if structured {
                 return Err(tasks_error(

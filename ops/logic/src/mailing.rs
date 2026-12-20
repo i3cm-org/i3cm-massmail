@@ -1017,6 +1017,7 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         order_expecting(host, &id, &version, ops)?;
         let mut out =
             json!({ "mailing": id, "restarted": true, "reset": reset.len(), "left": rows - low });
+        // an error of the sync (a lost race) fails the whole call on purpose; see `task::sync_task`
         task::answer(&mut out, task::sync_task(host, &id)?);
         return Ok(out);
     }
@@ -1100,6 +1101,7 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // with the last row the task follows; before it, while a task of the module hangs (one that
     // asked for a check gives way as soon as the check runs)
     if left == 0 || task::holds_own(&m.view) {
+        // an error of the sync (a lost race) fails the whole call on purpose; see `task::sync_task`
         task::answer(&mut out, task::sync_task(host, &id)?);
     }
     Ok(out)
@@ -1557,6 +1559,7 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if let Some(g) = generator {
         out["generator"] = json!(g);
     }
+    // an error of the sync (a lost race) fails the whole call on purpose; see `task::sync_task`
     task::answer(&mut out, task::sync_task(host, &id)?);
     Ok(out)
 }
@@ -1973,6 +1976,7 @@ pub fn cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
         if attr_str(&m.attrs, "dispatcher").is_none() {
             let mut out =
                 json!({ "mailing": id, "status": "cancelled", "cancelled": 0, "more": false });
+            // an error of the sync (a lost race) fails the whole call on purpose; see `task::sync_task`
             task::answer(&mut out, task::sync_task(host, &id)?);
             return Ok(out);
         }
@@ -2040,6 +2044,7 @@ pub fn acknowledge(host: &dyn Host, params: &Value) -> Result<Value, String> {
     ];
     order_expecting(host, &id, &version_of(&view), ops)?;
     let mut out = json!({ "mailing": id, "acknowledged": true });
+    // an error of the sync (a lost race) fails the whole call on purpose; see `task::sync_task`
     task::answer(&mut out, task::sync_task(host, &id)?);
     Ok(out)
 }
@@ -2106,6 +2111,7 @@ pub fn note_change(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !relevant || attr_str(a, "renderedHash").is_none() {
         // nothing checked to invalidate: the task follows the values as they are
         let mut out = json!({});
+        // an error of the sync (a lost race) fails the whole call on purpose; see `task::sync_task`
         task::answer(&mut out, task::sync_task(host, &id)?);
         return Ok(out);
     }
@@ -2180,6 +2186,7 @@ pub(crate) fn cancel_at_mail(host: &dyn Host, m: &Loaded) -> Result<Value, Strin
         ];
         order_expecting(host, &m.id, &version_of(&now), clear)?;
     }
+    // an error of the sync (a lost race) fails the whole call on purpose; see `task::sync_task`
     task::answer(&mut out, task::sync_task(host, &m.id)?);
     Ok(out)
 }
