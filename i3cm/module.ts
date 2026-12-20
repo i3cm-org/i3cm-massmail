@@ -34,8 +34,9 @@ export const profiles: Profile[] = [
    * Approves mailings (`approve` creates a `massmail:Approval` in the approver's identity). Only
    * accounts of persons approve (`massmail.human_required` for agents and drones). With
    * `fourEyes` on a mailing its author may not approve it, even with this profile. The person
-   * who approves also hands the mails over (`sendBatch`) and needs, at `mail`, read on the
-   * mailbox and the right to create mails in its room (`mail:importer` or `mail:clerk`).
+   * who approves also hands the mails over (`sendBatch`, by a generator in their identity or by
+   * hand) and may cancel the mailings they approved; they need, at `mail`, read on the mailbox
+   * and the right to create mails in its room (`mail:importer` or `mail:clerk`).
    */
   { name: "approver", assign: "person", includes: ["massmail:reader"], rights: [
     { sign: "+", art: ["create"], types: ["massmail:Approval"], room: "massmail" } ] },
@@ -79,22 +80,29 @@ export const filters: Record<string, FilterDef> = {
  *   the most), and records the result at each, no message (system); call until `left` is 0;
  *   after a change of the mailing a call first only sets up to 50 checked rows back to `pending`
  *   (`restarted`, `left` the rows still to check);
- * - `progress {id}`: rows by status, `loaded`, `checked`, `handedSeq`, `handed`, `dispatcher`;
+ * - `progress {id, mails?}`: rows by status, `loaded`, `checked`, `handedSeq`, `handed`,
+ *   `dispatcher`, `generator`; with `mails: true` also the mails of the mailing at `mail` by
+ *   `sendStatus`, counted in the caller's identity;
  * - `approve {id, count, autoSend?}`: only when the list is loaded, all rows are checked, none
  *   failed, nothing changed, `fromName` and `replyTo` are values `mail` takes, `count` is their
  *   number, the mailbox has a sender address and the caller may create mails in its room at
  *   `mail`; with `fourEyes` the mailing names its author and neither `createdBy` nor the creator
  *   the kernel records approves; creates the approval with the fingerprints of the rows (caller)
- *   and sets the mailing to `approved` with the caller as `dispatcher` (system); queues nothing;
- *   `autoSend` only `false`;
- * - `sendBatch {id, limit?}`: by the `dispatcher` only; checks the next rows (at most `limit`,
+ *   and, unless `autoSend` is false, a generator in the caller's identity that calls
+ *   `sendBatch {id}` once a minute, and sets the mailing to `approved` with the caller as
+ *   `dispatcher` and the generator in `generator` (system); queues nothing;
+ * - `sendBatch {id, limit?, giveUp?, resume?}`: by the `dispatcher` only; at a cancelled
+ *   mailing it only calls `mail:cancelCampaign` once and removes the generator when nothing is
+ *   left; otherwise it checks the next rows (at most `limit`,
  *   20, also the most) and the fingerprint of the mailing against the approval, builds their
  *   mails again and hands them to `mail:sendRendered` in one package (caller), checks that the
  *   attachments did not change meanwhile, then moves `handedSeq` behind them and marks the rows
- *   `mail` refused `failed` (system); call until `more` is false; `giveUp` and `resume` only
- *   `false`;
- * - `cancel {id}`: sets the mailing to `cancelled` (system); rows are not written, `mail` is not
- *   called: mails handed over stay queued at `mail` (`mail:cancelCampaign` cancels them);
+ *   `mail` refused `failed` (system); call until `more` is false; with the last row the
+ *   generator is removed; `giveUp` marks the next row `failed` and moves past it without handing
+ *   anything over; `resume` sets a resting generator going again;
+ * - `cancel {id}`: by a writer of the mailing or its `dispatcher`; the first call sets the
+ *   mailing to `cancelled` (system), writes no rows and does not call `mail`; every further call
+ *   calls `mail:cancelCampaign` once (caller) and answers its `cancelled` and `more`;
  * - `checkMailing` (hook only): for everyone but the carrier, and for values under any type key
  *   of the operation (the kernel files them under the type that defines them), a new mailing is a
  *   `draft` that names the caller in `createdBy`; a type attached to an object that is a mailing

@@ -1521,9 +1521,18 @@ fn cancel_writes_only_the_mailing() {
             .all(|d| h.attrs(d, DELIVERY)["status"] == "rendered")
     );
     assert!(h.calls.borrow().is_empty());
-    // again: nothing more to write
-    h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    // again: one call of mail:cancelCampaign, nothing written
+    let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
     assert_eq!(*h.last_writes.borrow(), 0);
+    assert_eq!(
+        h.calls_of("mail:cancelCampaign"),
+        vec![json!({ "mailbox": "mb1", "campaign": id })]
+    );
+    assert_eq!(
+        (r["cancelled"].as_u64(), r["more"].as_bool()),
+        (Some(0), Some(false)),
+        "{r}"
+    );
     let p = progress(&h, &json!({ "id": id })).unwrap();
     assert_eq!(
         (
@@ -1534,6 +1543,8 @@ fn cancel_writes_only_the_mailing() {
         (Some("cancelled"), Some(2), Some(0)),
         "{p}"
     );
+    // neither writer nor dispatcher: refused
+    *h.me.borrow_mut() = "acct-other".into();
     h.deny("write@massmail:Mailing");
     assert_eq!(
         err_id(&cancel(&h, &json!({ "id": id })).unwrap_err()),
@@ -2057,6 +2068,16 @@ fn approve_sets_dispatcher_and_sender_and_fingerprints_the_rows() {
         (Some(2), Some("acct-author")),
         "{r}"
     );
+    // the generator: once a minute, sendBatch of this mailing, in the approver's identity
+    let g = r["generator"].as_str().unwrap().to_string();
+    assert_eq!(
+        *h.generator_requests.borrow(),
+        vec![
+            json!({ "action": "create", "rrule": "FREQ=MINUTELY", "target": { "op": "massmail:sendBatch", "params": { "id": id } }, "name": format!("massmail {id}") })
+        ]
+    );
+    assert_eq!(h.k.borrow().generators[&g]["identity"], "acct-author");
+    assert_eq!(h.attrs(&id, MAILING)["generator"], json!(g));
     // the approval and the mailing: two objects (the link is the approval's)
     assert_eq!(*h.last_writes.borrow(), 2);
     let m = h.attrs(&id, MAILING);
@@ -2078,9 +2099,8 @@ fn approve_sets_dispatcher_and_sender_and_fingerprints_the_rows() {
         ap["rowHashes"],
         json!([sha256_hex(Value::Array(rows).to_string().as_bytes())])
     );
-    // nothing queued, no generator, no row written
+    // nothing queued, no row written
     assert!(h.calls.borrow().is_empty());
-    assert!(h.generator_requests.borrow().is_empty());
     assert_eq!(by_status(&h, "rendered").len(), 2);
     assert_eq!(
         err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
@@ -2350,7 +2370,7 @@ fn send_batch_limits_its_package() {
         );
     }
     for k in ["giveUp", "resume"] {
-        for v in [json!(true), json!("false")] {
+        for v in [json!("true"), json!(1)] {
             assert_eq!(
                 err_id(&batch(&h, &id, json!({ k: v })).unwrap_err()),
                 "massmail.bad_params"
@@ -2952,16 +2972,138 @@ fn after_cancel_nothing_is_handed_over() {
         "{r}"
     );
     assert_eq!(*h.last_writes.borrow(), 1);
-    let calls = h.calls.borrow().len();
-    let e = batch(&h, &id, json!({})).unwrap_err();
-    assert_eq!(err_id(&e), "massmail.not_approved");
-    assert_eq!(h.calls.borrow().len(), calls);
+    // the first call did not call mail; the generator is still there
+    assert!(h.calls_of("mail:cancelCampaign").is_empty());
+    assert!(h.attrs(&id, MAILING)["generator"].is_string());
+    // sendBatch of a cancelled mailing only cancels at mail, and never hands over
+    let sent = h.calls_of("mail:sendRendered").len();
+    let r = batch(&h, &id, json!({})).unwrap();
+    assert_eq!(
+        (
+            r["status"].as_str(),
+            r["cancelled"].as_u64(),
+            r["more"].as_bool()
+        ),
+        (Some("cancelled"), Some(20), Some(false)),
+        "{r}"
+    );
+    assert_eq!(h.calls_of("mail:sendRendered").len(), sent);
+    assert_eq!(h.calls_of("mail:cancelCampaign").len(), 1);
+    assert!(
+        h.k.borrow()
+            .mails
+            .values()
+            .all(|m| m.send_status == "cancelled")
+    );
     assert_eq!(h.attrs(&id, MAILING)["handedSeq"], 20);
+    // nothing left at mail: the generator is gone, and the attribute cleared
+    assert!(h.k.borrow().generators.is_empty());
+    assert!(
+        h.attrs(&id, MAILING)
+            .get("generator")
+            .is_none_or(Value::is_null)
+    );
+    assert_eq!(*h.last_writes.borrow(), 1);
     // before any hand-over: nothing more to cancel at mail
     let h = Fake::new();
     let id = approved_n(&h, 2);
     let r = cancel(&h, &json!({ "id": id })).unwrap();
     assert_eq!(r["more"], false);
+}
+
+// The stop in two steps: the first call writes only the mailing, every further one cancels at
+// mail once and passes `more` on, until nothing is left.
+#[test]
+fn cancel_cancels_at_mail_on_every_further_call() {
+    let h = Fake::new();
+    let id = approved_n(&h, 120);
+    for _ in 0..6 {
+        batch(&h, &id, json!({})).unwrap();
+    }
+    assert_eq!(h.k.borrow().mails.len(), 120);
+    let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(
+        (r["handedSeq"].as_u64(), r["more"].as_bool()),
+        (Some(120), Some(true))
+    );
+    assert!(h.calls_of("mail:cancelCampaign").is_empty());
+    let mut answers = vec![];
+    loop {
+        let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+        assert_eq!(*h.last_writes.borrow(), 0);
+        answers.push((
+            r["cancelled"].as_u64().unwrap(),
+            r["more"].as_bool().unwrap(),
+        ));
+        if r["more"] == false {
+            break;
+        }
+    }
+    assert_eq!(answers, vec![(50, true), (50, true), (20, false)]);
+    assert_eq!(h.calls_of("mail:cancelCampaign").len(), 3);
+    assert!(
+        h.calls_of("mail:cancelCampaign")
+            .iter()
+            .all(|c| *c == json!({ "mailbox": "mb1", "campaign": id }))
+    );
+    assert!(
+        h.k.borrow()
+            .mails
+            .values()
+            .all(|m| m.send_status == "cancelled")
+    );
+    // further calls change nothing and keep answering
+    let r = cancel(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(
+        (r["cancelled"].as_u64(), r["more"].as_bool()),
+        (Some(0), Some(false))
+    );
+    // an error of mail passes on; the stop stands
+    *h.me.borrow_mut() = "acct-other".into();
+    h.deny("mb1:create@mail:Mail");
+    let e = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap_err();
+    assert_eq!(err_id(&e), "mail.not_campaign_dispatcher");
+    assert_eq!(h.attrs(&id, MAILING)["status"], "cancelled");
+    // an answer of mail out of contract
+    *h.me.borrow_mut() = "acct-author".into();
+    h.answer("mail:cancelCampaign", Ok(json!({ "cancelled": 1 })));
+    let e = cancel(&h, &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.bad_answer");
+    // a mailing never approved has nothing at mail: no call
+    let h = Fake::new();
+    let id = rendered(&h);
+    cancel(&h, &json!({ "id": id })).unwrap();
+    let r = cancel(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(
+        (r["cancelled"].as_u64(), r["more"].as_bool()),
+        (Some(0), Some(false))
+    );
+    assert!(h.calls.borrow().is_empty());
+}
+
+// The dispatcher may stop the mailing it hands over, also without write on it.
+#[test]
+fn the_dispatcher_may_cancel() {
+    let h = Fake::new();
+    let id = rendered(&h);
+    // another person approves: dispatcher, with read on the mailing only
+    *h.me.borrow_mut() = "acct-other".into();
+    approve(&h, &json!({ "id": id, "count": 2 })).unwrap();
+    batch(&h, &id, json!({})).unwrap();
+    h.deny("write@massmail:Mailing");
+    let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(r["status"], "cancelled");
+    let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(
+        (r["cancelled"].as_u64(), r["more"].as_bool()),
+        (Some(2), Some(false))
+    );
+    // anyone else without write is refused
+    *h.me.borrow_mut() = "acct-author".into();
+    assert_eq!(
+        err_id(&cancel(&h, &json!({ "id": id })).unwrap_err()),
+        "rights.denied"
+    );
 }
 
 fn approval_hook(h: &Fake, on: &str, id: &str) -> Result<Value, String> {
@@ -3248,18 +3390,42 @@ fn sender_name_and_reply_addresses_are_checked_before_the_approval() {
     assert!(h.of_type(APPROVAL).is_empty());
 }
 
-// approve takes autoSend false only: nothing hands the mails over by itself yet.
+// approve with autoSend false makes no generator; autoSend takes only a boolean.
 #[test]
-fn approve_refuses_auto_send() {
+fn approve_without_auto_send_makes_no_generator() {
     let h = Fake::new();
     let id = rendered(&h);
-    for v in [json!(true), json!("false")] {
+    for v in [json!("false"), json!(1)] {
         let e = approve(&h, &json!({ "id": id, "count": 2, "autoSend": v })).unwrap_err();
         assert_eq!(err_id(&e), "massmail.bad_params", "{v}");
     }
     assert!(h.of_type(APPROVAL).is_empty());
-    approve(&h, &json!({ "id": id, "count": 2, "autoSend": false })).unwrap();
+    let r = approve(&h, &json!({ "id": id, "count": 2, "autoSend": false })).unwrap();
+    assert!(r.get("generator").is_none(), "{r}");
     assert!(h.generator_requests.borrow().is_empty());
+    assert!(h.attrs(&id, MAILING).get("generator").is_none());
+    let p = progress(&h, &json!({ "id": id })).unwrap();
+    assert!(p.get("generator").is_none(), "{p}");
+}
+
+// A failed approval takes its generator with it.
+#[test]
+fn a_failed_approval_leaves_no_generator() {
+    let h = Fake::new();
+    let id = rendered(&h);
+    // a write of the mailing meanwhile: the approval's order fails at its version
+    let m = id.clone();
+    h.during_call("generator", move |h| {
+        h.k.borrow_mut().objects.get_mut(&m).unwrap().version += 1;
+    });
+    let e = h
+        .job(|h| approve(h, &json!({ "id": id, "count": 2 })))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "version.changed", "{e}");
+    assert_eq!(h.generator_requests.borrow().len(), 1);
+    assert!(h.k.borrow().generators.is_empty());
+    assert!(h.of_type(APPROVAL).is_empty());
+    assert_eq!(h.attrs(&id, MAILING)["status"], "draft");
 }
 
 // The media type of an attachment is part of the fingerprint of a mail.
@@ -3544,4 +3710,244 @@ fn a_hidden_mailbox_reference_is_not_readable() {
     assert_eq!(err_id(&e), "massmail.not_readable", "{e}");
     h.hidden.borrow_mut().clear();
     approve(&h, &json!({ "id": id, "count": 2 })).unwrap();
+}
+
+// Giving up a row: exactly the next row fails, the pointer moves by one, mail is not called.
+#[test]
+fn give_up_fails_the_next_row_and_hands_nothing_over() {
+    let h = Fake::new();
+    let id = approved_n(&h, 3);
+    batch(&h, &id, json!({ "limit": 1 })).unwrap();
+    let sent = h.calls_of("mail:sendRendered").len();
+    let row = row_at(&h, &id, 2);
+    let r = batch(&h, &id, json!({ "giveUp": true })).unwrap();
+    assert_eq!(
+        (
+            r["handedSeq"].as_u64(),
+            r["handed"].as_u64(),
+            r["failed"].as_u64(),
+            r["more"].as_bool()
+        ),
+        (Some(2), Some(0), Some(1), Some(true)),
+        "{r}"
+    );
+    assert_eq!(r["results"][0]["delivery"], json!(row));
+    assert_eq!(r["results"][0]["seq"], 2);
+    assert_eq!(r["results"][0]["error"]["error_id"], "massmail.given_up");
+    // the row and the mailing: two objects
+    assert_eq!(*h.last_writes.borrow(), 2);
+    assert_eq!(h.calls_of("mail:sendRendered").len(), sent);
+    let a = h.attrs(&row, DELIVERY);
+    assert_eq!(a["status"], "failed");
+    assert_eq!(a["error"], "massmail.given_up: given up by the dispatcher");
+    assert_eq!(by_status(&h, "failed").len(), 1);
+    // the pointer is past it: the next call hands the third row over
+    let r = batch(&h, &id, json!({})).unwrap();
+    assert_eq!(keys_sent(&h).last().unwrap(), &vec![row_at(&h, &id, 3)]);
+    assert_eq!(
+        (r["handedSeq"].as_u64(), r["more"].as_bool()),
+        (Some(3), Some(false))
+    );
+    let p = progress(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(
+        (p["handed"].as_u64(), p["deliveries"]["failed"].as_u64()),
+        (Some(2), Some(1)),
+        "{p}"
+    );
+    // only the dispatcher gives up
+    let h = Fake::new();
+    let id = approved_n(&h, 3);
+    *h.me.borrow_mut() = "acct-other".into();
+    assert_eq!(
+        err_id(&batch(&h, &id, json!({ "giveUp": true })).unwrap_err()),
+        "massmail.not_dispatcher"
+    );
+    // giving up the last row ends the hand-over and removes the generator
+    let h = Fake::new();
+    let id = approved_n(&h, 1);
+    let r = batch(&h, &id, json!({ "giveUp": true })).unwrap();
+    assert_eq!(
+        (r["handedSeq"].as_u64(), r["more"].as_bool()),
+        (Some(1), Some(false))
+    );
+    assert!(h.k.borrow().generators.is_empty());
+    assert!(
+        h.attrs(&id, MAILING)
+            .get("generator")
+            .is_none_or(Value::is_null)
+    );
+    assert!(h.calls.borrow().is_empty());
+}
+
+// The end: with the last row the generator goes; a further call hands nothing over; a resting
+// generator is set going again with `resume`.
+#[test]
+fn the_generator_goes_with_the_last_row_and_resumes_on_request() {
+    let h = Fake::new();
+    let id = approved_n(&h, 45);
+    let g = h.attrs(&id, MAILING)["generator"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // the generator runs sendBatch with the id alone
+    let target = h.k.borrow().generators[&g]["target"].clone();
+    assert_eq!(
+        target,
+        json!({ "op": "massmail:sendBatch", "params": { "id": id } })
+    );
+    let r = h.job(|h| send_batch(h, &target["params"])).unwrap();
+    assert_eq!(r["handedSeq"], 20);
+    assert!(h.k.borrow().generators.contains_key(&g));
+    // after three failures the kernel lets it rest; the person resumes it with a call by hand
+    h.k.borrow_mut().generators.get_mut(&g).unwrap()["state"] = json!("resting");
+    let r = batch(&h, &id, json!({ "limit": 5, "resume": true })).unwrap();
+    assert_eq!(
+        (r["more"].as_bool(), r["resumed"].as_bool()),
+        (Some(true), Some(true)),
+        "{r}"
+    );
+    assert_eq!(h.k.borrow().generators[&g]["state"], "active");
+    assert_eq!(
+        h.generator_requests.borrow().last().unwrap(),
+        &json!({ "action": "update", "id": g, "state": "active" })
+    );
+    // without resume nothing is asked of the generator
+    let requests = h.generator_requests.borrow().len();
+    batch(&h, &id, json!({ "limit": 10 })).unwrap();
+    assert_eq!(h.generator_requests.borrow().len(), requests);
+    // the last package: the generator is removed and `generator` cleared in the same write
+    let r = batch(&h, &id, json!({ "resume": true })).unwrap();
+    assert_eq!(
+        (
+            r["handedSeq"].as_u64(),
+            r["more"].as_bool(),
+            r["resumed"].as_bool()
+        ),
+        (Some(45), Some(false), Some(false)),
+        "{r}"
+    );
+    assert_eq!(*h.last_writes.borrow(), 1);
+    assert!(h.k.borrow().generators.is_empty());
+    assert!(
+        h.attrs(&id, MAILING)
+            .get("generator")
+            .is_none_or(Value::is_null)
+    );
+    assert!(
+        progress(&h, &json!({ "id": id }))
+            .unwrap()
+            .get("generator")
+            .is_none()
+    );
+    // a further call: more false, mail not called, nothing written
+    let calls = h.calls.borrow().len();
+    let r = batch(&h, &id, json!({})).unwrap();
+    assert_eq!(
+        (r["more"].as_bool(), r["results"].as_array().map(Vec::len)),
+        (Some(false), Some(0))
+    );
+    assert_eq!(h.calls.borrow().len(), calls);
+    assert_eq!(*h.last_writes.borrow(), 0);
+    // a generator still named after the last row goes with the next call
+    h.k.borrow_mut()
+        .generators
+        .insert("gen-left".into(), json!({ "state": "active" }));
+    set_attr(&h, &id, MAILING, "generator", json!("gen-left"));
+    batch(&h, &id, json!({})).unwrap();
+    assert!(h.k.borrow().generators.is_empty());
+    assert!(
+        h.attrs(&id, MAILING)
+            .get("generator")
+            .is_none_or(Value::is_null)
+    );
+    assert_eq!(*h.last_writes.borrow(), 1);
+    // one already gone counts as removed
+    set_attr(&h, &id, MAILING, "generator", json!("gen-gone"));
+    batch(&h, &id, json!({})).unwrap();
+    assert!(
+        h.attrs(&id, MAILING)
+            .get("generator")
+            .is_none_or(Value::is_null)
+    );
+    // with autoSend false there is no generator to resume
+    let h = Fake::new();
+    let id = rendered(&h);
+    approve(&h, &json!({ "id": id, "count": 2, "autoSend": false })).unwrap();
+    let r = batch(&h, &id, json!({ "limit": 1, "resume": true })).unwrap();
+    assert_eq!(r["resumed"], false);
+    assert!(h.generator_requests.borrow().is_empty());
+}
+
+// progress with `mails`: the mails of the mailing at mail by state, as the caller reads them.
+#[test]
+fn progress_counts_the_mails_at_mail() {
+    let h = Fake::new();
+    let id = approved_n(&h, 30);
+    let p = progress(&h, &json!({ "id": id })).unwrap();
+    assert!(p.get("mails").is_none(), "{p}");
+    assert!(p["generator"].is_string(), "{p}");
+    assert_eq!(
+        err_id(&progress(&h, &json!({ "id": id, "mails": "yes" })).unwrap_err()),
+        "massmail.bad_params"
+    );
+    let p = progress(&h, &json!({ "id": id, "mails": true })).unwrap();
+    assert_eq!(
+        p["mails"],
+        json!({ "queued": 0, "sent": 0, "failed": 0, "cancelled": 0 })
+    );
+    batch(&h, &id, json!({})).unwrap();
+    batch(&h, &id, json!({})).unwrap();
+    // mail reports some: sent and failed; another campaign does not count
+    {
+        let mut k = h.k.borrow_mut();
+        let mut ms: Vec<_> = k.mails.values_mut().collect();
+        for m in ms.iter_mut().take(5) {
+            m.send_status = "sent".into();
+        }
+        ms[5].send_status = "failed".into();
+        k.mails.insert(
+            "other|x".into(),
+            FakeMail {
+                id: "mail-other".into(),
+                message_id: "o@example.org".into(),
+                campaign: "other".into(),
+                send_status: "queued".into(),
+            },
+        );
+    }
+    let p = progress(&h, &json!({ "id": id, "mails": true })).unwrap();
+    assert_eq!(
+        p["mails"],
+        json!({ "queued": 24, "sent": 5, "failed": 1, "cancelled": 0 }),
+        "{p}"
+    );
+    assert_eq!(
+        (p["handedSeq"].as_u64(), p["handed"].as_u64()),
+        (Some(30), Some(30))
+    );
+    // a mail the caller may not read does not count
+    let hidden =
+        h.k.borrow()
+            .mails
+            .values()
+            .find(|m| m.send_status == "failed")
+            .unwrap()
+            .id
+            .clone();
+    h.hidden.borrow_mut().insert(hidden);
+    let p = progress(&h, &json!({ "id": id, "mails": true })).unwrap();
+    assert_eq!(p["mails"]["failed"], 0);
+    // after the stop and its cancelling at mail
+    h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    let p = progress(&h, &json!({ "id": id, "mails": true })).unwrap();
+    assert_eq!(
+        (
+            p["status"].as_str(),
+            p["mails"]["queued"].as_u64(),
+            p["mails"]["cancelled"].as_u64()
+        ),
+        (Some("cancelled"), Some(0), Some(24)),
+        "{p}"
+    );
 }

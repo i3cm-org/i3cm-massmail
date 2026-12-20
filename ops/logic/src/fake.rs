@@ -1,7 +1,11 @@
 //! A fake kernel for the tests: applies orders, answers queries and plays the module `mail` for
 //! `call`.
 //!
-//! - **Recording:** every `call` and every `generator` request is kept, failed ones too.
+//! - **Recording:** every `call` and every `generator` request is kept, failed ones too. A failed
+//!   `call` aborts the job; a refused `generator` request does not (the kernel writes nothing
+//!   for it), so the module may go on.
+//! - **Mails:** the mails the fake `mail` queued answer a `query` of `mail:Mail` (`campaign`,
+//!   `campaignKey`, `sendStatus`); [`Fake::hidden`] hides one from the caller by its id.
 //! - **Contract of `mail:sendRendered`:** a call is checked as the module `mail` checks it (at
 //!   most 50 items, the size rule, required fields, keys, headers without control characters, no
 //!   SVG images, a released campaign, the right to create mails); a table of keys to mails answers
@@ -336,7 +340,8 @@ impl Fake {
             .push_back(answer);
     }
 
-    /// Before the next `call` of `op`, change the kernel with `f`.
+    /// Before the next `call` of `op`, change the kernel with `f` (`op` `generator`: before the
+    /// next `generator` request).
     pub fn during_call(&self, op: &str, f: impl Fn(&Fake) + 'static) {
         self.during
             .borrow_mut()
@@ -682,8 +687,28 @@ impl Fake {
         let limit = filter["limit"].as_u64().unwrap_or(50) as usize;
         let after = filter["after"].as_str();
         let k = self.k.borrow();
-        let hits: Vec<Value> = k
-            .objects
+        // the mails `mail` queued, as objects of `mail:Mail` in the room of the mailbox
+        let mails: BTreeMap<String, Obj> = if t == "mail:Mail" {
+            k.mails
+                .iter()
+                .map(|(slot, m)| {
+                    let (_, key) = slot.split_once('|').unwrap_or_default();
+                    let mut o = Obj {
+                        room: "r-mail".into(),
+                        version: 1,
+                        ..Default::default()
+                    };
+                    let a = json!({ "campaign": m.campaign, "campaignKey": key, "sendStatus": m.send_status });
+                    o.parts
+                        .insert(t.into(), a.as_object().unwrap().clone());
+                    (m.id.clone(), o)
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        let source = if t == "mail:Mail" { &mails } else { &k.objects };
+        let hits: Vec<Value> = source
             .iter()
             .filter(|(id, o)| {
                 o.parts.get(t).is_some_and(|a| matches(w, a))
@@ -847,11 +872,30 @@ impl Fake {
         Ok(json!({ "results": results }))
     }
 
-    /// `mail:cancelCampaign`: queued mails of the campaign become `cancelled`, 50 per call.
+    /// `mail:cancelCampaign`: queued mails of the campaign become `cancelled`, 50 per call. As
+    /// `mail`: the mailing's `dispatcher` may at any status, anyone who may create mails at the
+    /// mailbox once the mailing is `cancelled`; else `mail.not_campaign_dispatcher` (404).
     fn cancel_campaign(&self, p: &Value) -> Result<Value, String> {
         let campaign = p["campaign"]
             .as_str()
             .ok_or_else(|| mail_bad("campaign is required", json!({})))?;
+        let mailbox = p["mailbox"].as_str().unwrap_or_default();
+        let m = self
+            .view(campaign)
+            .ok()
+            .and_then(|v| part(&v, MAILING).cloned())
+            .unwrap_or_default();
+        let dispatcher = attr_str(&m, "dispatcher") == Some(self.me());
+        let stopped = attr_str(&m, "status").as_deref() == Some("cancelled")
+            && self.may(mailbox, "create@mail:Mail")?;
+        if !dispatcher && !stopped {
+            return Err(mail_error(
+                "mail.not_campaign_dispatcher",
+                404,
+                "you may not cancel this campaign",
+                json!({ "campaign": campaign }),
+            ));
+        }
         let mut k = self.k.borrow_mut();
         let mut n = 0;
         for m in k
@@ -1176,6 +1220,15 @@ impl Host for Fake {
     }
     fn generator(&self, request: &Value) -> Result<Value, String> {
         self.generator_requests.borrow_mut().push(request.clone());
+        // a change of the kernel meanwhile, as `during_call` for the operation `generator`
+        let effect = self
+            .during
+            .borrow_mut()
+            .get_mut("generator")
+            .and_then(VecDeque::pop_front);
+        if let Some(f) = effect {
+            f(self);
+        }
         let mut k = self.k.borrow_mut();
         match request["action"].as_str().unwrap_or_default() {
             "create" => {
@@ -1221,7 +1274,7 @@ impl Host for Fake {
                 json!({ "action": other }),
             )),
         }
-        .map_err(|e| self.fail(e))
+        // as in the kernel, a refused request leaves the order intact: the module may go on
     }
     fn me(&self) -> String {
         self.me.borrow().clone()

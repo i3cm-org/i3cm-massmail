@@ -17,8 +17,8 @@ use serde_json::{Map, Value, json};
 
 use crate::entry::{self, Entry, HEADER_SES_CONFIGURATION_SET, MAX_ENTRY_BYTES};
 use crate::mailing::{
-    self, BLOCK, block_hash, delivery_values, first_misfit, handed_of, limit_param,
-    order_expecting, rows_where, seq_of, status_of, version_of,
+    self, BLOCK, block_hash, cancelled_answer, delivery_values, first_misfit, handed_of,
+    limit_param, order_expecting, rows_where, seq_of, status_of, version_of,
 };
 use crate::*;
 
@@ -132,6 +132,54 @@ fn is_unreadable(e: &str) -> bool {
     )
 }
 
+/// The text a row given up by the dispatcher keeps in `error`.
+pub const GIVEN_UP: &str = "massmail.given_up: given up by the dispatcher";
+
+/// A flag of `sendBatch`: absent or `false` is no request; anything but a boolean is
+/// `massmail.bad_params`.
+fn flag(params: &Value, k: &str, hint: &str) -> Result<bool, String> {
+    match params.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(bad(k, &format!("{k} is true or false"), hint)),
+    }
+}
+
+fn error_id_of(e: &str) -> Option<String> {
+    serde_json::from_str::<Value>(e)
+        .ok()?
+        .get("error_id")?
+        .as_str()
+        .map(String::from)
+}
+
+/// Removes the mailing's generator, if it has one; true if the mailing names one, whose
+/// attribute `generator` the caller then clears in its write of the mailing. A generator already
+/// gone (`generator.not_found`) counts as removed.
+fn remove_generator(host: &dyn Host, a: &Map<String, Value>) -> Result<bool, String> {
+    let Some(g) = attr_str(a, "generator") else {
+        return Ok(false);
+    };
+    match host.generator(&json!({ "action": "remove", "id": g })) {
+        Ok(_) => Ok(true),
+        Err(e) if error_id_of(&e).as_deref() == Some("generator.not_found") => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Sets a resting generator of the mailing going again; false if the mailing names none, or it is
+/// gone.
+fn resume_generator(host: &dyn Host, a: &Map<String, Value>) -> Result<bool, String> {
+    let Some(g) = attr_str(a, "generator") else {
+        return Ok(false);
+    };
+    match host.generator(&json!({ "action": "update", "id": g, "state": "active" })) {
+        Ok(_) => Ok(true),
+        Err(e) if error_id_of(&e).as_deref() == Some("generator.not_found") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn bad_answer(id: &str, what: &str) -> String {
     error(
         "massmail.bad_answer",
@@ -140,18 +188,22 @@ fn bad_answer(id: &str, what: &str) -> String {
     )
 }
 
-/// `sendBatch {id, limit?}`: hands the next rows of an approved mailing over to `mail`, at most
-/// `limit` (20, also the most), in one call of `mail:sendRendered` in the caller's identity.
-/// `giveUp` and `resume` are refused unless `false`.
+/// `sendBatch {id, limit?, giveUp?, resume?}`: hands the next rows of an approved mailing over to
+/// `mail`, at most `limit` (20, also the most), in one call of `mail:sendRendered` in the
+/// caller's identity. The mailing's generator calls it once a minute with `{id}` alone.
 ///
 /// 1. The mailing is read in the caller's identity; the caller must be its `dispatcher`, the
-///    person who approved it (`massmail.not_dispatcher`).
+///    person who approved it (`massmail.not_dispatcher`). A `cancelled` mailing is only cancelled
+///    at `mail`: one `mail:cancelCampaign {mailbox, campaign}`, answered `{mailing, status,
+///    cancelled, more}`; when `more` is false the generator is removed.
 /// 2. It must be `approved` with exactly one approval of its fingerprint (`massmail.not_approved`).
 ///    The caller must be able to read its mailbox (`massmail.not_readable`), and the sender
 ///    address of the mailbox must still be the one at the approval (`massmail.changed`).
 /// 3. The rows of the blocks of 20 the next rows lie in are read as the carrier: they must be
 ///    exactly the rows numbered there, each once, match the approval's block fingerprints, and the
 ///    next rows must be `rendered` (`massmail.changed` with `seq` or `block`).
+///    With `giveUp` the next row becomes `failed` (`error` "massmail.given_up: …") and the pointer
+///    moves past it; nothing is handed over.
 /// 4. The package: the next row, then the following ones while they name the same file (or none),
 ///    their sizes stay within 2 097 152 bytes together and the package within `limit`.
 /// 5. Template, letterhead, assets, list, mailbox and sender address are read as the carrier and
@@ -168,9 +220,13 @@ fn bad_answer(id: &str, what: &str) -> String {
 /// 8. Every attachment of the call must still be at the version it was hashed at, else
 ///    `massmail.changed` aborts the order with the mails `mail` queued in it.
 /// 9. As the carrier, at the version of the mailing read: `handedSeq` behind the package and
-///    `handedAt`; a row whose entry `mail` refused becomes `failed` with `error`.
+///    `handedAt`; a row whose entry `mail` refused becomes `failed` with `error`. With the last
+///    row the generator is removed and `generator` cleared; a call after the last row removes a
+///    generator still named and hands nothing over.
+/// 10. With `resume` and `more` true, a resting generator of the mailing is set going again
+///     (`resumed`).
 ///
-/// Answers `{mailing, status, handed, existing, failed, handedSeq, rows, more, results}`; `handed`
+/// Answers `{mailing, status, handed, existing, failed, handedSeq, rows, more, results, resumed?}`; `handed`
 /// counts the rows whose mail is queued at `mail` (`existing` of them were queued before),
 /// `results` has `{delivery, line, seq}` with `mail`, `messageId` and `sendStatus` (if existing)
 /// or `error` per row. Call it again while `more` is true.
@@ -178,18 +234,16 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let start = host.now();
     let id = id_param(params, "give the id of the mailing")?;
     let limit = limit_param(params, SEND_BATCH, SEND_BATCH)?;
-    for k in ["giveUp", "resume"] {
-        match params.get(k) {
-            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-            Some(_) => {
-                return Err(bad(
-                    k,
-                    &format!("{k} is not supported by this version"),
-                    "leave it out, or give false",
-                ));
-            }
-        }
-    }
+    let give_up = flag(
+        params,
+        "giveUp",
+        "give true to mark the next row failed without handing it over",
+    )?;
+    let resume = flag(
+        params,
+        "resume",
+        "give true to set a resting generator of the mailing going again",
+    )?;
     // the caller must be able to read the mailing and be its dispatcher
     let seen = mailing::load(host, &id, false)?;
     let id = seen.id.clone();
@@ -200,6 +254,21 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "only the person who approved the mailing hands it over",
             json!({ "id": id, "hint": "the person who approved the mailing calls sendBatch" }),
         ));
+    }
+    // a stopped mailing: only cancelling at `mail`, until nothing is left; then the generator goes
+    if status_of(&seen.attrs) == "cancelled" {
+        let r = host.call(
+            "mail:cancelCampaign",
+            &json!({ "mailbox": seen.mailbox, "campaign": id }),
+        )?;
+        let out = cancelled_answer(&id, &r)?;
+        if out["more"] == json!(false) && remove_generator(host, &seen.attrs)? {
+            let clear = vec![
+                json!({ "op": "update", "id": id, "types": { MAILING: { "generator": null } } }),
+            ];
+            order_expecting(host, &id, &version_of(&seen.view), clear)?;
+        }
+        return Ok(out);
     }
     // from here on read as the carrier
     let m = mailing::load(host, &id, true)?;
@@ -272,15 +341,37 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     };
     let handed = handed_of(a);
+    // the answer; with `resume` a resting generator goes on when there is more to hand over
     let answer = |handed_seq: u64, results: Vec<Value>, existing: u64, failed: u64| {
-        json!({
+        let more = handed_seq < rows;
+        let mut out = json!({
             "mailing": id, "status": "approved", "handed": results.len() as u64 - failed,
             "existing": existing, "failed": failed, "handedSeq": handed_seq, "rows": rows,
-            "more": handed_seq < rows, "results": results,
-        })
+            "more": more, "results": results,
+        });
+        if resume {
+            let resumed = more && resume_generator(host, a)?;
+            out["resumed"] = json!(resumed);
+        }
+        Ok::<Value, String>(out)
+    };
+    // the mailing's write: the pointer behind `last`, the generator gone with the last row
+    let pointer = |last: u64| -> Result<Value, String> {
+        let mut values = json!({ "handedSeq": last, "handedAt": stamp(host.now()) });
+        if last >= rows && remove_generator(host, a)? {
+            values["generator"] = Value::Null;
+        }
+        Ok(json!({ "op": "update", "id": id, "types": { MAILING: values } }))
     };
     if handed >= rows {
-        return Ok(answer(handed, Vec::new(), 0, 0));
+        // nothing left: a generator still named goes
+        if remove_generator(host, a)? {
+            let clear = vec![
+                json!({ "op": "update", "id": id, "types": { MAILING: { "generator": null } } }),
+            ];
+            order_expecting(host, &id, &version_of(&m.view), clear)?;
+        }
+        return answer(handed, Vec::new(), 0, 0);
     }
 
     // the rows of the blocks the next rows lie in, read as the carrier
@@ -329,11 +420,25 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
     }
 
-    // the package: rows with the same file, within the size limit
     let candidates: Vec<&Value> = got
         .iter()
         .filter(|v| (handed + 1..=end).contains(&seq_of(v)))
         .collect();
+    // given up: the next row fails, the pointer moves past it, nothing is handed over
+    if give_up {
+        let v = candidates[0];
+        let (did, s) = (row_id(v), seq_of(v));
+        let ops = vec![
+            json!({ "op": "update", "id": did, "types": { DELIVERY: { "status": "failed", "error": GIVEN_UP } } }),
+            pointer(s)?,
+        ];
+        order_expecting(host, &id, &version_of(&m.view), ops)?;
+        let res = json!({ "delivery": did, "line": row_attrs(v).get("line"), "seq": s,
+            "error": { "error_id": "massmail.given_up", "description": "given up by the dispatcher" } });
+        return answer(s, vec![res], 0, 1);
+    }
+
+    // the package: rows with the same file, within the size limit
     let file = |v: &Value| attr_str(&row_attrs(v), "file");
     let bytes = |v: &Value| {
         row_attrs(v)
@@ -468,8 +573,7 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         out.push(res);
     }
     let last = seq_of(built[built.len() - 1].0);
-    ops.push(json!({ "op": "update", "id": id, "types": { MAILING: {
-        "handedSeq": last, "handedAt": stamp(host.now()) } } }));
+    ops.push(pointer(last)?);
     order_expecting(host, &id, &version_of(&m.view), ops)?;
-    Ok(answer(last, out, existing, failed))
+    answer(last, out, existing, failed)
 }

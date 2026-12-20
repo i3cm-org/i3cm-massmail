@@ -1110,12 +1110,48 @@ fn count(host: &dyn Host, id: &str, state: &str) -> Result<u64, String> {
     Ok(rows_where(host, &format!("mailingId = '{id}' and status = '{state}'"))?.len() as u64)
 }
 
-/// `progress {id}`: the rows of a mailing by state, and its own state: `loaded`, `checked`,
-/// `handedSeq` (every row up to it is handed over or failed), `handed` (`handedSeq` less the rows
-/// that failed at the hand-over), `dispatcher` and `generator`. Reads only the rows that failed:
-/// rows after `checkedSeq` are `pending`, the rows up to it are checked.
+/// The states of a mail at `mail` that `progress {mails: true}` counts.
+const MAIL_STATES: [&str; 4] = ["queued", "sent", "failed", "cancelled"];
+
+/// The mails of a campaign in one `sendStatus`, counted in the caller's identity over all pages:
+/// what the caller may not read does not count.
+fn count_mails(host: &dyn Host, campaign: &str, state: &str) -> Result<u64, String> {
+    let w = format!("campaign = '{campaign}' and sendStatus = '{state}'");
+    let mut n = 0u64;
+    let mut after: Option<String> = None;
+    loop {
+        let mut f = json!({ "where": w, "limit": 500 });
+        if let Some(a) = &after {
+            f["after"] = json!(a);
+        }
+        let (list, next) = items(&host.query("mail:Mail", &f)?);
+        n += list.len() as u64;
+        match next {
+            Some(nx) if !list.is_empty() => after = Some(nx),
+            _ => return Ok(n),
+        }
+    }
+}
+
+/// `progress {id, mails?}`: the rows of a mailing by state, and its own state: `loaded`,
+/// `checked`, `handedSeq` (every row up to it is handed over or failed), `handed` (`handedSeq`
+/// less the rows that failed at the hand-over), `dispatcher` and `generator`. Reads only the rows
+/// that failed: rows after `checkedSeq` are `pending`, the rows up to it are checked. With
+/// `mails: true` also `mails: {queued, sent, failed, cancelled}`, the mails of the mailing at
+/// `mail` (`campaign` is the mailing's id) by `sendStatus`, counted in the caller's identity.
 pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
+    let mails = match params.get("mails") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(bad(
+                "mails",
+                "mails is true or false",
+                "give true to count the mails at mail",
+            ));
+        }
+    };
     let m = load(host, &id, false)?;
     let id = m.id.clone();
     let a = &m.attrs;
@@ -1138,6 +1174,13 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
     });
     if let Some(g) = attr_str(a, "generator") {
         out["generator"] = json!(g);
+    }
+    if mails {
+        let mut by = Map::new();
+        for st in MAIL_STATES {
+            by.insert(st.into(), json!(count_mails(host, &id, st)?));
+        }
+        out["mails"] = Value::Object(by);
     }
     Ok(out)
 }
@@ -1243,11 +1286,13 @@ fn approver(host: &dyn Host, id: &str) -> Result<String, String> {
 /// mails, the mailbox has a sender address, and the caller is a person who may approve (profile
 /// `approver`) and may create mails in the room of the mailbox at `mail`. With `fourEyes` the
 /// mailing must name its author (`createdBy`), and neither that account nor the account the
-/// kernel records as its creator may approve. `autoSend` is refused unless `false`: nothing hands
-/// the mails over by itself yet. In one order: creates the approval in the caller's identity
-/// (`count`, `fingerprint`, `at`, `rowHashes`) and, as the carrier at the version read, sets the
-/// mailing to `approved` with `approvedBy`, `approvedAt`, `dispatcher` (the caller), `sender` and
-/// `handedSeq` 0. It queues nothing; the caller hands the rows over with `sendBatch`.
+/// kernel records as its creator may approve. In one order: creates the approval in the caller's
+/// identity (`count`, `fingerprint`, `at`, `rowHashes`); with `autoSend` (default true) a
+/// generator in the caller's identity that calls `sendBatch {id}` once a minute
+/// (`FREQ=MINUTELY`); and, as the carrier at the version read, sets the mailing to `approved`
+/// with `approvedBy`, `approvedAt`, `dispatcher` (the caller), `sender`, `handedSeq` 0 and
+/// `generator`. It queues nothing; the generator, or the caller, hands the rows over with
+/// `sendBatch`. Answers `{mailing, approved, dispatcher, generator?}`.
 pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     // an agent or drone is told so first: it may not read the mailbox, and the kernel hides the
@@ -1266,23 +1311,17 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id, "status": st, "hint": "only a draft whose mails are all checked is approved, once" }),
         ));
     }
-    match params.get("autoSend") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-        Some(Value::Bool(true)) => {
-            return Err(bad(
-                "autoSend",
-                "autoSend is not supported by this version: nothing hands the mails over by itself",
-                "leave it out, or give false, and call sendBatch until more is false",
-            ));
-        }
+    let auto_send = match params.get("autoSend") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
         Some(_) => {
             return Err(bad(
                 "autoSend",
-                "autoSend has the wrong kind of value",
-                "leave it out, or give false",
+                "autoSend is true or false",
+                "leave it out (a generator hands the mails over), or give false and call sendBatch yourself",
             ));
         }
-    }
+    };
     check_call_values(m.attrs.iter().map(|(k, v)| (k.as_str(), v)))?;
     let given = params.get("count").and_then(Value::as_u64).ok_or_else(|| {
         bad(
@@ -1406,12 +1445,43 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "at": now, "rowHashes": row_hashes(&all) } } },
         { "op": "link", "reference": LINK_APPROVAL, "from": "a", "to": id },
     ]))?;
+    // the generator runs `sendBatch` once a minute in the caller's identity, with the caller's
+    // rights at each run; it is part of this order and goes with it if the order fails
+    let generator = if auto_send {
+        let g = host.generator(&json!({
+            "action": "create", "rrule": "FREQ=MINUTELY",
+            "target": { "op": "massmail:sendBatch", "params": { "id": id } },
+            "name": format!("massmail {id}"),
+        }))?;
+        Some(
+            g.get("id")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .ok_or_else(|| {
+                    error(
+                        "massmail.bad_answer",
+                        "the kernel created a generator without an id",
+                        json!({ "id": id, "hint": "approve again; nothing was approved" }),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
     // the state changes only if the mailing is still the one checked above
-    let update = vec![json!({ "op": "update", "id": id, "types": { MAILING: {
+    let mut state = json!({
         "status": "approved", "approvedBy": me, "approvedAt": now, "dispatcher": me,
-        "sender": sender, "handedSeq": 0 } } })];
+        "sender": sender, "handedSeq": 0 });
+    if let Some(g) = &generator {
+        state["generator"] = json!(g);
+    }
+    let update = vec![json!({ "op": "update", "id": id, "types": { MAILING: state } })];
     order_expecting(host, &id, &version_of(&m.view), update)?;
-    Ok(json!({ "mailing": id, "approved": rendered, "dispatcher": me }))
+    let mut out = json!({ "mailing": id, "approved": rendered, "dispatcher": me });
+    if let Some(g) = generator {
+        out["generator"] = json!(g);
+    }
+    Ok(out)
 }
 
 /// Attributes of a mailing that only the module writes.
@@ -1754,27 +1824,74 @@ pub fn check_approval(host: &dyn Host, params: &Value) -> Result<Value, String> 
     Ok(json!({}))
 }
 
-/// `cancel {id}`: stops a mailing. Only the mailing is written (`status = cancelled`), as the
-/// carrier at the version read (`version.changed` when a `sendBatch` wrote it meanwhile: call it
-/// again); its rows stay as they are, and the module `mail` is not called: the stop must always
-/// succeed, and a failed call would take it back. From then on `sendBatch` hands nothing over,
-/// `mail` takes no further mail of the mailing, and its queued mails no longer move into the send
-/// window. `more` is true when rows were handed over already: their mails stay queued at `mail`
-/// until someone cancels them there (`mail:cancelCampaign`). The caller needs write on the
-/// mailing.
+/// Who may stop a mailing: whoever may write it (profile `author`), and the account that hands it
+/// over (`dispatcher`, the person who approved it), who has only read on it with the profile
+/// `approver` and would otherwise have no way to stop a generator running in their name.
+/// To withdraw the second right, drop the clause on `dispatcher`.
+fn may_cancel(host: &dyn Host, m: &Loaded) -> Result<bool, String> {
+    if attr_str(&m.attrs, "dispatcher").as_deref() == Some(host.me().as_str()) {
+        return Ok(true);
+    }
+    host.may(&m.id, "write@massmail:Mailing")
+}
+
+/// `cancel {id}`: stops a mailing, in two steps.
+///
+/// - **First call** (the mailing is not `cancelled`): only the mailing is written
+///   (`status = cancelled`), as the carrier at the version read (`version.changed` when a
+///   `sendBatch` wrote it meanwhile: call it again); its rows stay as they are, and the module
+///   `mail` is not called: the stop must always succeed, and a failed call would take it back.
+///   From then on `sendBatch` hands nothing over, `mail` takes no further mail of the mailing, and
+///   its queued mails no longer move into the send window. Answers `{mailing, status, handedSeq,
+///   more}`; `more` is true when rows were handed over already.
+/// - **Every further call** (the mailing is `cancelled`): exactly one `mail:cancelCampaign
+///   {mailbox, campaign}` in the caller's identity, which cancels up to 50 queued mails of the
+///   mailing; answers `{mailing, status, cancelled, more}`. Call it again while `more` is true,
+///   and on `version.changed`. A mailing that was never approved has no mails at `mail`: the call
+///   answers `cancelled` 0 and `more` false without calling `mail`.
+///
+/// While the mailing's generator runs, it does the second step by itself (`sendBatch`) and then
+/// removes itself. The caller needs write on the mailing or must be its `dispatcher`.
 pub fn cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let m = load(host, &id, false)?;
     let id = m.id.clone();
-    if !host.may(&id, "write@massmail:Mailing")? {
+    if !may_cancel(host, &m)? {
         return Err(denied(&id));
     }
-    if status_of(&m.attrs) != "cancelled" {
-        let update = vec![
-            json!({ "op": "update", "id": id, "types": { MAILING: { "status": "cancelled" } } }),
-        ];
-        order_expecting(host, &id, &version_of(&m.view), update)?;
+    if status_of(&m.attrs) == "cancelled" {
+        if attr_str(&m.attrs, "dispatcher").is_none() {
+            return Ok(
+                json!({ "mailing": id, "status": "cancelled", "cancelled": 0, "more": false }),
+            );
+        }
+        let r = host.call(
+            "mail:cancelCampaign",
+            &json!({ "mailbox": m.mailbox, "campaign": id }),
+        )?;
+        return cancelled_answer(&id, &r);
     }
+    let update =
+        vec![json!({ "op": "update", "id": id, "types": { MAILING: { "status": "cancelled" } } })];
+    order_expecting(host, &id, &version_of(&m.view), update)?;
     let handed = handed_of(&m.attrs);
     Ok(json!({ "mailing": id, "status": "cancelled", "handedSeq": handed, "more": handed > 0 }))
+}
+
+/// The answer to a call that cancelled at `mail`: `{mailing, status, cancelled, more}` from the
+/// answer of `mail:cancelCampaign`; an answer without them is `massmail.bad_answer`.
+pub(crate) fn cancelled_answer(id: &str, r: &Value) -> Result<Value, String> {
+    match (
+        r.get("cancelled").and_then(Value::as_u64),
+        r.get("more").and_then(Value::as_bool),
+    ) {
+        (Some(n), Some(more)) => {
+            Ok(json!({ "mailing": id, "status": "cancelled", "cancelled": n, "more": more }))
+        }
+        _ => Err(error(
+            "massmail.bad_answer",
+            "the answer of mail:cancelCampaign has no cancelled and more",
+            json!({ "id": id, "hint": "check the version of the module mail" }),
+        )),
+    }
 }
