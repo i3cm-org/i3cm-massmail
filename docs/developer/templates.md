@@ -26,7 +26,10 @@ list. A name must be a valid MiniJinja identifier (letters, digits and `_`, not 
 - **Line breaks in a cell are kept.** When the list is loaded, `\r\n` and `\r` become `\n`, tabs
   become spaces, other control characters are removed and the value is trimmed. Where a value
   goes, the template decides what its line breaks do; in the subject a line break makes the row
-  fail. Address cells are made one line before they are checked.
+  fail. Address cells are made one line before they are checked. Two filters help:
+  `{{ value|oneline }}` joins the lines of a value with a space (for the subject, say), and
+  `{{ value|br }}` writes each line break as `<br>` where the template writes HTML (an HTML body
+  or the letterhead's `html`; elsewhere it leaves the value as it is).
 - `placeholders: false` on the mailing takes `body` and `text` literally (for a body that contains
   `{{` itself). The subject and the letterhead are always filled.
 
@@ -108,8 +111,9 @@ Empty rows are left out. The list has at most 2000 rows and 16 MiB. A list with 
 mark them in the skip column. The list is loaded in calls of 40 rows (`loadRecipients` until
 `left` is 0). Once loaded, rows are fixed: a mistake in a row needs a new mailing.
 
-## What the next milestone changes
+## Changes against version 0.1.0
 
-**Planned (next milestone):** the template language stays. (Built already: line breaks inside a
-cell are kept, and a template decides what to do with them; SVG images are refused; attachments
-are called by the file name of their content; address cells may be separated by `,`.)
+The template language is the same. Line breaks inside a cell are kept, and a template decides
+what to do with them; SVG images are refused; attachments are called by the file name of their
+content; address cells may be separated by `,` as well as `;`. All breaking changes are listed in
+[operations](operations.md#breaking-changes-against-010).

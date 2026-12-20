@@ -5,7 +5,8 @@ import type { CarrierDef, FilterDef, HookDef, OperationDef, ProfileDef } from "@
  * mailing, the list, the check of every mail before the approval and the approval by a person;
  * the mails are built with the kernel's mail merge (`i3cm_text::merge`) and handed over to the
  * module `mail` (`mail:sendRendered`) by the person who approved, which queues, sends and keeps
- * them. It sends nothing itself. Requires `mail` for the mailbox a mailing is sent from.
+ * them. It sends nothing itself. Requires `mail` (0.13.6 or later) for the mailbox a mailing is
+ * sent from, `sendRendered` and `cancelCampaign`.
  */
 export const module = { name: "massmail", requires: ["base", "mail"], version: "0.2.0" };
 export const rooms: string[] = ["massmail"];
@@ -36,7 +37,8 @@ export const profiles: Profile[] = [
    * `fourEyes` on a mailing its author may not approve it, even with this profile. The person
    * who approves also hands the mails over (`sendBatch`, by a generator in their identity or by
    * hand) and may cancel the mailings they approved; they need, at `mail`, read on the mailbox
-   * and the right to create mails in its room (`mail:importer` or `mail:clerk`).
+   * and the right to create mails at it (`mail:importer` or `mail:clerk`, assigned with or
+   * without a room).
    */
   { name: "approver", assign: "person", includes: ["massmail:reader"], rights: [
     { sign: "+", art: ["create"], types: ["massmail:Approval"], room: "massmail" } ] },
@@ -103,7 +105,9 @@ export const filters: Record<string, FilterDef> = {
  * - `cancel {id}`: by a writer of the mailing or its `dispatcher`; the first call sets the
  *   mailing to `cancelled` (system), writes no rows and does not call `mail`; every further call
  *   calls `mail:cancelCampaign` once (caller) and answers its `cancelled` and `more`; when
- *   `more` is false it removes the generator (system);
+ *   `more` is false it removes the generator (system). `mail` 0.13 takes that call from the
+ *   `dispatcher` only, `mail` 0.15 and later from anyone who may send from the mailbox and read
+ *   the mailing. The first call does not hold back mails queued at `mail`: call again at once;
  * - `checkMailing` (hook only): for everyone but the carrier, and for values under any type key
  *   of the operation (the kernel files them under the type that defines them), a new mailing is a
  *   `draft` that names the caller in `createdBy`; a type attached to an object that is a mailing

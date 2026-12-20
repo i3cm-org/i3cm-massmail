@@ -10,7 +10,7 @@ Mails are built in more than one place: single mails and drafts in the `mail` mo
 ## Decision
 
 1. The letterhead becomes one object that single mails, drafts and mailings read. It belongs to the base, next to the mail object and the function that builds a mail; the ways in and out stay modules.
-2. `massmail:Letterhead` and the assets of role `asset` stay as they are until then. The next milestone does not change them.
+2. `massmail:Letterhead` and the assets of role `asset` stay as they are until then; version 0.2.0 does not change them.
 
 ## Alternatives considered
 

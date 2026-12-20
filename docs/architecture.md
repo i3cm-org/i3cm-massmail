@@ -1,10 +1,8 @@
 # Architecture
 
-This page describes what is built first. The module is a thin layer over the `mail` module: it
-does not write or send messages itself, it hands the approved mails to `mail` in packages, and
-`mail` queues and sends them. What is specified and still to come (the module `mail-ses`) is in
-[Next milestone](#next-milestone), what comes after that in
-[Later milestones](#later-milestones).
+The module is a thin layer over the `mail` module: it does not write or send messages itself, it
+hands the approved mails to `mail` in packages, and `mail` queues and sends them. What comes later
+is in [Later milestones](#later-milestones).
 
 ## Parts
 
@@ -13,17 +11,17 @@ does not write or send messages itself, it hands the approved mails to `mail` in
 | Module declaration | [`i3cm/`](../i3cm) | Types, profiles, filters, operations and hooks in TypeScript, compiled to the kernel's catalog |
 | Operations | [`ops/`](../ops) | Module code as a WebAssembly component (`ops/component`), the logic as a plain Rust crate (`ops/logic`) so it can be tested without a kernel, against a fake kernel (`ops/logic/src/fake.rs`) |
 | Mail merge | kernel crate `i3cm-text`, feature `merge` | Fills the template per row, frames it with the letterhead and returns the HTML part, the text part and the inline images; the same code builds the mails of the `mail` module |
-| Event reader | [`crates/ses-events`](../crates/ses-events) | A drone that took Amazon SES events from an SQS queue and recorded them with `massmail:recordEvent`. That operation is gone; the reader is kept only as the starting point of the planned module `mail-ses` and does not work against this module any more |
 | Sample | [`examples/club-invitation`](../examples/club-invitation) | A template, a letterhead and a list to try the module with |
 | CI stand-in | [`ci/mail`](../ci/mail) | The types of the `mail` module this module refers to, for the type check in CI only, until `mail` is published |
 
 The module depends on the kernel modules `base` (accounts) and `mail` (the mailbox a mailing is
 sent from). It sends nothing itself and holds no credentials.
 
-Versions: this state of the module is `0.2.0` and not released yet; `0.1.0` was the version with
-its own sending queue and the SES events. It is built against kernel 0.12 (pinned to a commit
-until 0.12 is tagged) and needs it: the profiles say whom they are for (`assign`), and on 0.12 the
-rights of a mailing reach its rows, which the hook `checkRow` answers.
+Versions: this state of the module is `0.2.0`; `0.1.0` was the version with its own sending
+queue and the SES events. It needs kernel 0.12: the profiles say whom they are for (`assign`),
+and on 0.12 the rights of a mailing reach its rows, which the hook `checkRow` answers. It needs
+`mail` 0.13.6 or later, for `sendRendered`, `cancelCampaign`, the mailbox attribute `sendFrom`,
+and the right to create mails at a mailbox without an assignment at its room.
 
 ## The life of a mailing
 
@@ -96,11 +94,13 @@ createMailing ──► draft ──loadRecipients … (40 rows per call)──�
    [decisions/0018](decisions/0018-a-generator-hands-over.md).
 7. **Cancel.** `cancel` stops a mailing at any time, in two steps; the author and the person who
    approved may call it. The first call writes only the status of the mailing and does not call
-   `mail`, so it always succeeds: nothing more is handed over, and mails already queued at `mail`
-   no longer move into its send window. Every further call (and every run of the generator)
-   cancels up to 50 of those mails at `mail` with `mail:cancelCampaign`, until `more` is false;
-   that last call removes the generator, also a resting one. A mailing that names a generator is
-   not deleted.
+   `mail`, so it always succeeds: nothing more is handed over. Mails already queued at `mail`
+   keep going out until they are cancelled: every further call (and every run of the generator)
+   cancels up to 50 of them with `mail:cancelCampaign`, until `more` is false, so the caller
+   calls `cancel` again at once. With `mail` 0.13 only the dispatcher can make these further
+   calls, with `mail` 0.15 and later anyone who may send from the mailbox and read the mailing.
+   The call that gets `more: false` removes the generator, also a resting one. A mailing that
+   names a generator is not deleted.
    See [decisions/0019](decisions/0019-stopping-in-two-steps.md).
 
 [developer/walkthrough.md](developer/walkthrough.md) shows these steps as HTTP calls.
@@ -145,6 +145,7 @@ approval. An approval made by hand is refused. See
 | Rows reset per call after a change | 50 |
 | Rows handed over per `sendBatch` | default and at most 20, at least 1; at most 2 MiB, one per-row file per package; the call stops building after about 2 seconds |
 | Runs of the generator | one per minute, one package each: 20 rows a minute; one mail a minute when every row names its own file |
+| Mails per package with one attachment for all | as many as fit into 2 MiB with the attachment counted at every mail: 12 with an attachment of 120 KB |
 | Mails cancelled at `mail` per further `cancel` | 50 |
 | Size of one mail (`maxMailSizeKb`) | default and at most 2 MiB, counted as `mail` counts it: the base64 length of HTML, text, images and attachments |
 | Recipients, images, attachments of one mail | 100, 100, 50 |
@@ -161,6 +162,24 @@ approval. An approval made by hand is refused. See
   again, at most 8 MiB, and the per-row file of its package, at most one mail's size; so the work
   before the first mail of a call is bounded, and every call builds at least one.
 
+### Measured
+
+Measured on a test installation with kernel 0.12.6 and mail 0.13.6, SMTP catcher (median of
+several calls; the times depend on the installation):
+
+| What | Time |
+|---|---|
+| `loadRecipients`, 40 rows | about 0.6 s |
+| `renderBatch`, 25 rows | about 0.4 s |
+| `approve`, 2000 rows | 0.8 s |
+| `sendBatch`, 20 rows | about 3 s |
+| `sendBatch`, 1 row with its own file | about 0.7 s |
+| further `cancel`, 40 mails | 0.85 s |
+| Generator, 2000 rows | 20 rows a minute, done in about 100 minutes |
+| Loop by hand, one file per recipient | about 80 rows a minute |
+
+Every call stays well within the 10 seconds of an order.
+
 ## Decisions behind this state
 
 The own sending queue is gone, and the approved mails are handed to `mail:sendRendered` in
@@ -175,44 +194,27 @@ merge ([0001](decisions/0001-one-function-builds-every-mail.md)); a row is no lo
 but the row and the result of its check, with `partsHash`; the module freezes nothing
 ([0011](decisions/0011-the-module-freezes-nothing.md)) and refuses SVG images
 ([0012](decisions/0012-no-svg-images.md)); the list is loaded in portions and its rows are fixed
-([0014](decisions/0014-rows-are-fixed-once-loaded.md)); the SES events left the module, only the
-reader is still in this repository ([0006](decisions/0006-provider-events-in-their-own-module.md)).
+([0014](decisions/0014-rows-are-fixed-once-loaded.md)); the SES events left the module
+([0006](decisions/0006-provider-events-in-their-own-module.md)).
 The header `X-SES-MESSAGE-TAGS` is built into every mail (with `sesConfigurationSet`), and
 `X-SES-CONFIGURATION-SET` goes with each package.
 
-## Next milestone
+## Events of the provider
 
-### The module `mail-ses`
-
-**Planned:** a new module of its own, in its own repository, built from scratch on kernel 0.12. It
-is not this module's event code moved elsewhere; only the parsing of SES messages in
-[`crates/ses-events`](../crates/ses-events) is the starting point of its drone. As specified:
-
-- **Type.** `mail-ses:Event` is an object of its own that names the `mail:Mail` it concerns by id.
-  It is not a part of the mail and writes nothing at the mail, so a sent mail stays unchanged. The
-  outcome (`delivered`, `bounced`, `complained`) is an attribute of the event; what holds for a
-  mail is the strongest of its events.
-- **Operation.** `mail-ses:recordEvents` records up to 10 reports per call. The right to record is
-  checked at the module's room, not at an object named by the report, so an unknown mail is never
-  a rights error (see the known problem in [developer/ses-events.md](developer/ses-events.md)).
-  The event key is built from the report itself and is unique in the kernel, which makes "once
-  per report" atomic.
-- **Matching.** A report is matched to its mail by the SES tags `massmail-mailing` and
-  `massmail-delivery`, which equal `campaign` and `campaignKey` of the mail; the recipients of the
-  report must be recipients of that mail. A report without a matching mail is not recorded.
-- **Drone.** `i3cm-mail-ses` reads the SQS queue, uses the kernel's client library for drones and
-  reads its AWS keys from a file given by path.
-- **Independence.** `massmail` does not require `mail-ses` and never calls it; `mail-ses` works for
-  every mail sent through SES, not only for mailings. See
-  [decisions/0006](decisions/0006-provider-events-in-their-own-module.md).
+Amazon SES reports deliveries, bounces and complaints after sending. They are recorded by a
+separate module, `mail-ses`, in its own repository, for every mail sent through SES. `massmail`
+does not require it and never calls it; it only puts the tags into the mails by which a report is
+matched to its mail: `massmail-mailing` and `massmail-delivery` in `X-SES-MESSAGE-TAGS` (with
+`sesConfigurationSet`), which equal `campaign` and `campaignKey` of the `mail:Mail`. See
+[decisions/0006](decisions/0006-provider-events-in-their-own-module.md).
 
 ## Later milestones
 
-Decided in direction, neither specified in detail nor scheduled for the next milestone:
+Decided in direction, neither specified in detail nor scheduled:
 
 - **The letterhead as an object of the base.** The letterhead becomes an object next to the mail
-  object, shared by single mails, drafts and mailings. In the next milestone
-  `massmail:Letterhead` and its assets stay as they are. See
+  object, shared by single mails, drafts and mailings. Until then `massmail:Letterhead` and its
+  assets stay as they are. See
   [decisions/0009](decisions/0009-the-letterhead-is-an-object-of-the-base.md).
 - **Suppression list.** The module keeps no list of addresses that must not be written to again,
   and nothing holds a mailing back because an address bounced or complained before. Where such a

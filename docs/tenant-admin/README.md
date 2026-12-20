@@ -51,10 +51,9 @@ Nothing is handed over for sending until a person approves the mailing:
   identity, which hands the mails over once a minute, 20 at a time, and removes itself when all
   are handed over; with `autoSend: false` the person calls `sendBatch` alone. An approver
   therefore needs, besides `massmail:approver`, read on the mailbox
-  (`mail:mailboxUser`) and the right to create mails in its room (`mail:importer` or
-  `mail:clerk`), assigned at the room of the mailbox: `mail` reads that room in the approver's
-  identity and refuses the hand-over with `mail.not_a_mailbox` when the approver cannot see it.
-  Without the right `approve` refuses with `massmail.not_sender`. If that person loses
+  (`mail:mailboxUser`) and the right to create mails at it (`mail:importer` or `mail:clerk`;
+  from `mail` 0.13.6 on assigned without a room, or at the room of the mailbox). Without the
+  right `approve` refuses with `massmail.not_sender`. If that person loses
   these rights or the account is deactivated while a mailing is going out, the hand-over stops
   and the generator rests; no other account can continue it. Cancel the mailing and create a new
   one.
@@ -67,20 +66,24 @@ Nothing is handed over for sending until a person approves the mailing:
 - **Failed rows.** A row `mail` refused at the hand-over is `failed` (filter `handFailed`) and is
   not sent later; its recipients are reached only by a new mailing.
 - **Cancelling.** The author (`author`) and the person who approved the mailing may call
-  `cancel`. The first call stops the mailing at once: nothing more is handed over, and mails
-  already handed to `mail` stay queued there and no longer move into the send window; mails
-  already in the send window can still go out. Every further `cancel` cancels up to 50 of those
-  mails at `mail`; repeat it while `more` is true. A running generator does this by itself within
-  minutes and then removes itself. A further `cancel` needs, at `mail`, `mail:importer` or
-  `mail:clerk` at the mailbox, also for the person who approved.
+  `cancel`. The first call stops the hand-over at once: nothing more is handed over. **It does
+  not hold back the mails already handed to `mail`:** they keep going out at the send rate of the
+  mailbox until a further `cancel` cancels them there, up to 50 per call; so call `cancel` again
+  at once and repeat it while `more` is true. A running generator does this by itself at its next
+  run, within a minute, and then removes itself; without a generator (`autoSend: false`) only the
+  further calls by hand stop them. A further `cancel` needs, at `mail`, `mail:importer` or
+  `mail:clerk`, also for the person who approved; and with `mail` 0.13 only the person who
+  approved can make it (an author gets `mail.not_campaign_dispatcher`), with `mail` 0.15 and
+  later anyone who may send from the mailbox and read the mailing.
 - **Deleting.** A generator of the module can be removed only by the module, not by the person it
   runs as and not by you. So a mailing that names a generator cannot be deleted
   (`massmail.mailing_fixed`). Stop it, and call `cancel` again until `more` is false: that removes
   the generator, also a resting one (`progress` then shows no `generator`). Then delete it. The
-  further `cancel` is what removes the generator, and it needs the right to create mails in the
-  room of the mailbox (a profile of `mail` that gives `create@mail:Mail`, such as `mail:importer`
-  or `mail:clerk`); give that right to the person who stops. Without it the generator stays and
-  the mailing cannot be deleted, though nothing more is handed over.
+  further `cancel` is what removes the generator, made with the right to create mails at the
+  mailbox (`mail:importer` or `mail:clerk`); with `mail` 0.13 only by the person who approved
+  (or by the generator, running in that person's identity, once you resume it). If, with `mail`
+  0.13, that person is not there and the generator rests, the generator stays and the mailing
+  cannot be deleted, though nothing more is handed over.
 
 ## A first mailing
 
@@ -101,13 +104,10 @@ With the sample in [`examples/club-invitation`](../../examples/club-invitation):
 [developer/walkthrough.md](../developer/walkthrough.md) has every step as a `curl` call,
 [developer/templates.md](../developer/templates.md) explains templates, letterheads and lists.
 
-## Next milestone
+## Other modules and later milestones
 
-**Planned (next milestone)**, not built yet
-([architecture](../architecture.md#next-milestone)):
-
-- The sending drone needs only its access at `mail`; events are recorded by the new module
-  `mail-ses` with profiles of its own. (The profiles `massmail:dispatcher` and
-  `massmail:eventSink` are removed already.)
+- The sending drone needs only its access at `mail` (see the documentation of `mail`). Events of
+  the provider (SES) are recorded by the separate module `mail-ses`, with profiles of its own.
+  The profiles `massmail:dispatcher` and `massmail:eventSink` of version 0.1.0 are gone.
 - The letterhead stays an object of this module. Making it an object shared with single mails is
-  work of a **later milestone**.
+  work of a later milestone ([architecture](../architecture.md#later-milestones)).

@@ -66,10 +66,11 @@ export class Asset {
  * are handed over, and all are when `handedSeq` is `rows`. `generator` is the id of the generator
  * (a time order of the kernel in the approver's identity) that calls `sendBatch` once a minute;
  * set by `approve` unless `autoSend` is false, cleared when the generator is removed with the last
- * row or after a cancelled mailing has nothing left at `mail`. The state attributes
- * (`status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`, `approvedAt`, `dispatcher`,
- * `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`, `listOptions`, `handedSeq`,
- * `handedAt`, `generator`) are written by the module only; otherwise an approved or cancelled mailing does not change.
+ * row or after a cancelled mailing has nothing left at `mail`; while it is set, the mailing is not
+ * deleted. The state attributes (`status`, `createdBy`, `renderedHash`, `checkedSeq`,
+ * `approvedBy`, `approvedAt`, `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`,
+ * `loaded`, `listOptions`, `handedSeq`, `handedAt`, `generator`) are written by the module only;
+ * otherwise an approved or cancelled mailing does not change.
  */
 @ns("massmail")
 @hasContent()

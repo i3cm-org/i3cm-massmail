@@ -12,10 +12,10 @@ You need:
 - a tenant with the modules `mail` and `massmail` ([operator](../operator/README.md));
 - `SERVER`, the base URL of the kernel, and `TOKEN`, a token of an account with the profiles
   `massmail:author` and `mail:mailboxUser`;
-- `TOKEN_PERSON`, a token of a person with `massmail:approver` (an agent cannot approve), and at
-  the mailbox `mail:mailboxUser` and `mail:importer` or `mail:clerk`, the latter assigned at the
-  room of the mailbox ([rights](operations.md#rights-the-approver-needs)): that person also hands
-  the mails over;
+- `TOKEN_PERSON`, a token of a person with `massmail:approver` (an agent cannot approve),
+  `mail:mailboxUser` and `mail:importer` or `mail:clerk`
+  ([rights](operations.md#rights-the-approver-needs); `mail` 0.13.6 or later): that person also
+  hands the mails over and cancels them at `mail`;
 - `MAILBOX`, the id of a `mail:Mailbox` whose `sendFrom`, `smtpAccount` or `account` (the first
   that is set) is the sender address.
 
@@ -253,7 +253,7 @@ pop sendBatch "{\"id\": \"$MAILING\", \"resume\": true}"   # "resumed": true whi
 ## 8. `cancel`
 
 The author, or the person who approved, stops the mailing; here the person who approved, who
-can also cancel the mails at `mail`:
+can also cancel the mails at `mail` with any version of `mail` (see below):
 
 ```sh
 pop cancel "{\"id\": \"$MAILING\"}"
@@ -264,18 +264,21 @@ pop cancel "{\"id\": \"$MAILING\"}"
 ```
 
 The first `cancel` writes only the status of the mailing; the rows keep theirs. Nothing more is
-handed over, and mails of the mailing still waiting at `mail` no longer move into its send window;
-mails already in the send window can still go out.
+handed over. **Mails of the mailing already queued at `mail` keep going out** until a further
+`cancel` cancels them there; so call it again at once.
 If a `sendBatch` runs at the same moment, `cancel` fails with `version.changed`; call it again.
 `more` says that the pointer has moved, so mails may still be `queued` at `mail`, or that the
 mailing still names a generator. While
-the generator runs, its next run cancels them at `mail` and then removes it. Without waiting,
-call `cancel` again until `more` is false; each further call cancels up to 50 mails at `mail`:
+the generator runs, its next run (within a minute) cancels them at `mail` and then removes it.
+Do not wait for it: call `cancel` again until `more` is false; each further call cancels up to 50
+mails at `mail`:
 
 ```sh
 while :; do
   r=$(pop cancel "{\"id\": \"$MAILING\"}"); echo "$r" >&2
-  echo "$r" | jq -e .error_id >/dev/null && break   # version.changed: call again
+  e=$(echo "$r" | jq -r '.error_id // empty')
+  [ "$e" = version.changed ] && continue   # a mail was reported meanwhile: call again
+  [ -n "$e" ] && break
   [ "$(echo "$r" | jq -r .more)" = false ] && break
 done
 ```
@@ -286,6 +289,8 @@ done
 
 A further `cancel` needs, at `mail`, the right to create mails at the mailbox (`mail:importer` or
 `mail:clerk`), the person who approved included; without it `mail` answers `mail.not_sender`, and
-the stop itself stands. The call that gets `more: false` also removes the generator, even a
-resting one. A mailing is deleted only after that: while it names a generator, deleting it is
+the stop itself stands. With `mail` 0.13 only the person who approved (the dispatcher) can cancel
+there, and an author gets `mail.not_campaign_dispatcher`; with `mail` 0.15 and later anyone who
+may send from the mailbox and read the mailing ([known limits](operations.md#known-limits)). The call that gets `more: false` also removes the
+generator, even a resting one. A mailing is deleted only after that: while it names a generator, deleting it is
 refused (`massmail.mailing_fixed`); `progress` then shows no `generator`.

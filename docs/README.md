@@ -13,28 +13,27 @@ over for sending.
 | Write a template, a letterhead, a recipient list | [developer/templates.md](developer/templates.md) |
 | Read the types | [developer/types.md](developer/types.md) |
 | Call the operations, see hooks, filters and errors | [developer/operations.md](developer/operations.md) |
-| Read about the old SES event reader | [developer/ses-events.md](developer/ses-events.md) |
 | Try it with sample data | [../examples/club-invitation](../examples/club-invitation/README.md) |
 
 The kernel's own documentation explains objects, rooms, profiles, operations and drones:
 [i3cm-base/docs](https://github.com/i3cm-org/i3cm-base/tree/main/docs).
 
-## What is built and what is planned
+## What is built and what comes later
 
-The pages describe what is built. Three markers separate everything else from it:
+The pages describe what is built, version `0.2.0` of the module, for kernel 0.12 and `mail`
+0.13.6 or later (`0.1.0` was the version with its own sending queue and the SES events):
+mailings, letterheads and assets; loading the recipient list in portions of 40 rows, with rows
+that only the module writes; checking every mail as an entry for `mail` with the kernel's mail
+merge (`i3cm-text`, feature `merge`), without storing a message; previews; approval by a person,
+bound to what was checked and to the rows; handing the approved mails to the `mail` module
+(`mail:sendRendered`) in packages, in the identity of the person who approved, each mail checked
+again against the approval, by a generator that runs once a minute or by hand; stopping in two
+steps, the second cancelling the mails already queued at `mail`; the state of the generator and
+of the mails in `progress`.
 
-- **Built** (no marker): mailings, letterheads and assets; loading the recipient list in portions
-  of 40 rows, with rows that only the module writes; checking every mail as an entry for `mail`
-  with the kernel's mail merge (`i3cm-text`, feature `merge`), without storing a message;
-  previews; approval by a person, bound to what was checked and to the rows; handing the approved
-  mails to the `mail` module (`mail:sendRendered`) in packages, in the identity of the person who
-  approved, each mail checked again against the approval, by a generator that runs once a minute
-  or by hand; stopping in two steps, the second cancelling the mails already queued at `mail`;
-  the state of the mails in `progress`. The own sending queue and
-  the SES events are gone. The module is version `0.2.0` (`0.1.0` was the version with its own sending queue), built against
-  kernel 0.12, and not released.
-- **Planned (next milestone):** specified, not built. A new module, `mail-ses`, for the SES
-  events. See [architecture.md#next-milestone](architecture.md#next-milestone).
-- **Later milestone:** decided in direction only. The letterhead as an object of the base shared
-  with single mails; a suppression list (open). See
-  [architecture.md#later-milestones](architecture.md#later-milestones).
+Events of the provider (SES) are not this module's: a separate module, `mail-ses`, records them,
+and `massmail` neither requires nor calls it.
+
+**Later milestone**, decided in direction only: the letterhead as an object of the base shared
+with single mails; a suppression list (open). See
+[architecture.md#later-milestones](architecture.md#later-milestones).

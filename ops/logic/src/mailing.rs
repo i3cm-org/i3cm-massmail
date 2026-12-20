@@ -1874,8 +1874,8 @@ fn may_cancel(host: &dyn Host, m: &Loaded) -> Result<bool, String> {
 ///   (`status = cancelled`), as the carrier at the version read (`version.changed` when a
 ///   `sendBatch` wrote it meanwhile: call it again); its rows stay as they are, and the module
 ///   `mail` is not called: the stop must always succeed, and a failed call would take it back.
-///   From then on `sendBatch` hands nothing over, `mail` takes no further mail of the mailing, and
-///   its queued mails no longer move into the send window. Answers `{mailing, status, handedSeq,
+///   From then on `sendBatch` hands nothing over and `mail` takes no further mail of the mailing;
+///   mails already queued at `mail` keep going out until a further call cancels them. Answers `{mailing, status, handedSeq,
 ///   more}`; `more` is true when the pointer `handedSeq` has moved or the mailing names a
 ///   generator, which a further call removes.
 /// - **Every further call** (the mailing is `cancelled`): exactly one `mail:cancelCampaign

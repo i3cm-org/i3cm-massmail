@@ -7,9 +7,9 @@ component from [`ops/`](../../ops). It requires the modules `base` and `mail`.
 
 | | Version |
 |---|---|
-| Module `massmail` | `0.2.0`, not released yet; pin a commit (`0.1.0` was the version with its own sending queue) |
-| Kernel it is built against | 0.12, not tagged yet: CI pins a commit. The profiles name whom they are for (`assign`), which earlier kernels do not know |
-| Module `mail` | of the 0.12 line, providing `sendRendered`, `cancelCampaign` and the mailbox attribute `sendFrom` |
+| Module `massmail` | `0.2.0` (`0.1.0` was the version with its own sending queue; there is no migration of its data, see [breaking changes](../developer/operations.md#breaking-changes-against-010)) |
+| Kernel | 0.12 (tested with 0.12.6). The profiles name whom they are for (`assign`), which earlier kernels do not know |
+| Module `mail` | 0.13.6 or later: `sendRendered`, `cancelCampaign`, the mailbox attribute `sendFrom`, and the right to create mails at a mailbox without an assignment at its room. With 0.15 and later not only the dispatcher can cancel the queued mails of a stopped mailing ([stopping](../developer/operations.md#stopping-in-two-steps)) |
 
 Install it into a tenant like any other module (see the kernel's
 [operator documentation](https://github.com/i3cm-org/i3cm-base/tree/main/docs/operator)); it creates
@@ -22,9 +22,8 @@ cd ops
 cargo build --release --target wasm32-wasip2 -p massmail-ops
 ```
 
-The tests of the logic run on the host without a kernel, against a fake kernel:
-`cargo test -p massmail-logic` in `ops/`, `cargo test` in the root workspace for the old event
-reader.
+The tests of the logic run without a kernel, against a fake kernel: `cargo test -p
+massmail-logic` in `ops/`.
 
 ## What else it needs
 
@@ -35,13 +34,6 @@ reader.
 The module itself holds no credentials and opens no network connection. It hands the approved
 mails to the `mail` module (`mail:sendRendered`); queueing, sending and retrying belong to `mail`
 and its drone.
-
-## The old event reader
-
-`crates/ses-events` still builds `i3cm-ses-events`, but the operation it calls,
-`massmail:recordEvent`, and the profile its account needed are gone. Do not run it against this
-version of the module; it is kept as the starting point of the drone of the planned module
-`mail-ses` ([developer/ses-events.md](../developer/ses-events.md)).
 
 ## Limits and sizes
 
@@ -57,5 +49,12 @@ that reads every row of a mailing. A hand-over (`sendBatch`) is one package of a
 and 2 MiB, reads at most 40 rows and writes only the rows `mail` refused. The details are in
 [architecture](../architecture.md#limits).
 
-The sending drone and its access belong to `mail`. **Planned (next milestone):** the event reader is replaced by the drone of the new module `mail-ses`, which is
-installed and run on its own ([architecture](../architecture.md#next-milestone)).
+Measured on a test installation with kernel 0.12.6 and mail 0.13.6, SMTP catcher: a call of
+`loadRecipients` (40 rows) takes about 0.6 s, `renderBatch` (25 rows) about 0.4 s, `approve` of
+2000 rows 0.8 s, `sendBatch` (20 rows) about 3 s. The generator hands over 20 rows a minute, 2000
+rows in about 100 minutes; a loop by hand with one file per recipient about 80 rows a minute
+([measured values](../architecture.md#measured)).
+
+The sending drone and its access belong to `mail`; see its documentation for the rights the drone
+needs at the mailbox. Events of the provider (SES) are recorded by the separate module
+`mail-ses`, installed and run on its own ([architecture](../architecture.md#events-of-the-provider)).

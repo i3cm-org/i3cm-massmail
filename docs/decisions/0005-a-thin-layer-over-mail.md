@@ -1,6 +1,6 @@
 # 0005 — A thin layer over the mail module
 
-- Status: accepted (partly built: the own queue is gone; the hand-over through `mail:sendRendered` is planned)
+- Status: accepted (built: the own queue is gone, and the mails are handed over through `mail:sendRendered`)
 - Date: 2026-12-05
 
 ## Context

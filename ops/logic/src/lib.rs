@@ -36,8 +36,10 @@
 //!
 //! The module never sends itself. `cancel` stops a mailing in two steps: the first call writes
 //! only its status, every further call (and every `sendBatch` of the stopped mailing) cancels the
-//! mails queued at `mail` with `mail:cancelCampaign`. `progress` counts its rows by state and, on
-//! request, the mails at `mail`.
+//! mails queued at `mail` with `mail:cancelCampaign` (which `mail` 0.13 takes from the
+//! `dispatcher` only) and, when nothing is left there, removes the generator; until then queued
+//! mails keep going out. `progress` counts its
+//! rows by state, shows the state of its generator and, on request, counts the mails at `mail`.
 //!
 //! Errors are JSON strings made by `error`, with an HTTP `status`; errors of the kernel and of
 //! `mail` are passed on unchanged.

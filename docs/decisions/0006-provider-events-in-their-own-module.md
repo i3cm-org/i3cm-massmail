@@ -1,6 +1,6 @@
 # 0006 — Provider events in a module of their own
 
-- Status: accepted (partly built: the events have left this module; the module `mail-ses` is planned)
+- Status: accepted (built here: the events and the event reader have left this module; `mail-ses` is a module of its own, in its own repository)
 - Date: 2026-12-05
 
 ## Context

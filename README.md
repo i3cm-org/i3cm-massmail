@@ -28,19 +28,20 @@ previews, and lets a person approve the mailing; nothing is handed over for send
 approval, and an agent or drone account cannot give it (an agent using a person's credentials
 counts as that person).
 
-**Work in progress.** The module is a thin layer over the `mail` module. Built: the mails are
-checked with the kernel's mail merge (`i3cm-text`, feature `merge`), the module stores no message,
-and its own sending queue and the SES events are gone; the list is loaded in portions of 40 rows,
-and its rows can be written by the module only; the approval creates a generator that hands the
-mails to `mail:sendRendered` once a minute in packages, in the identity of the person who
-approved, each mail checked again against the approval; that person may also hand over by hand.
-A mailing is stopped in two steps: the first `cancel` stops it at once, further calls (or the
-generator) cancel the mails already queued at `mail`; the author and the person who approved may
-stop it. `progress` also counts the mails at `mail` by state.
-Module version `0.2.0` (`0.1.0` had its own sending queue), built
-against kernel 0.12, not released yet. For the SES events a new module, `mail-ses`, is planned; the old event reader in
-`crates/ses-events` is kept only as its starting point. See [docs/architecture.md](docs/architecture.md#next-milestone). The letterhead
-becomes an object shared with single mails in a later milestone.
+**State.** The module is a thin layer over the `mail` module. The mails are checked with the
+kernel's mail merge (`i3cm-text`, feature `merge`); the module stores no message and has no
+sending queue of its own. The list is loaded in portions of 40 rows, and its rows can be written
+by the module only. The approval creates a generator that hands the mails to `mail:sendRendered`
+once a minute in packages, in the identity of the person who approved, each mail checked again
+against the approval; that person may also hand over by hand. A mailing is stopped in two steps:
+the first `cancel` stops it at once, further calls (or the generator) cancel the mails already
+queued at `mail`. `progress` shows the rows, the generator and the mails at `mail` by state.
+Module version `0.2.0` (`0.1.0` had its own sending queue and recorded the SES events), for
+kernel 0.12 and `mail` 0.13.6 or later; see
+[the breaking changes](docs/developer/operations.md#breaking-changes-against-010). Events of the
+provider (SES) are recorded by a separate module, `mail-ses`, which this module neither requires
+nor calls. Making the letterhead an object shared with single mails is a later milestone
+([docs/architecture.md](docs/architecture.md#later-milestones)).
 
 | You want to | Read |
 |---|---|

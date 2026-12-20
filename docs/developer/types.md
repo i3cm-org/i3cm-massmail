@@ -6,8 +6,7 @@ Attributes marked *(module)* are written only by the module's operations; the ho
 refuses them from anyone else. Rows (`massmail:Delivery`) are written by the module only; the hook
 `checkRow` refuses every create, change and delete of a row by anyone else.
 
-The tables describe what is built. **Planned** notes name what is declared or specified and not
-used yet.
+The tables describe what is built.
 
 ## `massmail:Mailing`
 
@@ -51,8 +50,7 @@ One template sent to every row of a recipient list. Its content is the recipient
 
 ## `massmail:Letterhead`
 
-The frame every mail of a mailing is put into. It stays as it is in the next milestone. **Later
-milestone:** replaced by a letterhead object of the base that single mails and mailings share
+The frame every mail of a mailing is put into. **Later milestone:** replaced by a letterhead object of the base that single mails and mailings share
 ([decisions/0009](../decisions/0009-the-letterhead-is-an-object-of-the-base.md)).
 
 | Attribute | Type | Meaning |
@@ -122,5 +120,5 @@ with the state `approve` writes at its mailing, and there is one per mailing
 ## Removed: `massmail:Event`
 
 The type of the provider's reports is gone, with `recordEvent`, the profile `eventSink` and the
-filters `bounced` and `complained`. The planned module `mail-ses` brings a type of its own,
-`mail-ses:Event`, which refers to the `mail:Mail` instead of a row.
+filters `bounced` and `complained`. The separate module `mail-ses` records the provider's reports
+with a type of its own, which refers to the `mail:Mail` instead of a row.
