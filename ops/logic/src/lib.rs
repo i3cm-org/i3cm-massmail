@@ -34,6 +34,10 @@
 //!    approval and builds every mail again, and nothing goes out that differs from what was
 //!    approved. With the last row it removes the generator.
 //!
+//! While a person has to act on a mailing (a checked draft waits for its approval, rows failed at
+//! the hand-over), the module attaches a `tasks:Task` to it and detaches it when the cause is gone
+//! (`task`).
+//!
 //! The module never sends itself. `cancel` stops a mailing in two steps: the first call writes only
 //! its status, every further call (and every `sendBatch` of the stopped mailing) cancels the mails
 //! queued at `mail` with `mail:cancelCampaign` (which `mail` before 0.15 takes from the
@@ -48,6 +52,7 @@ pub mod dispatch;
 pub mod entry;
 pub mod mailing;
 pub mod recipients;
+pub mod task;
 
 use serde_json::{Map, Value, json};
 
@@ -56,6 +61,7 @@ pub use mailing::{
     approve, cancel, check_approval, check_mailing, check_row, create_mailing, load_recipients,
     preview, progress, render_batch,
 };
+pub use task::sync_task;
 
 pub const MAILING: &str = "massmail:Mailing";
 pub const DELIVERY: &str = "massmail:Delivery";
@@ -93,6 +99,8 @@ pub trait Host {
     fn content_as_system(&self, id: &str) -> Result<Vec<u8>, String>;
     /// Whether the caller may now do `art` (for example `write@massmail:Mailing`) at the object.
     fn may(&self, id: &str, art: &str) -> Result<bool, String>;
+    /// `may` as the carrier `system`.
+    fn may_as_system(&self, id: &str, art: &str) -> Result<bool, String>;
     /// Call an operation of a module (`ns:op`, for example `mail:sendRendered`) in the same
     /// order and the caller's identity. A failed call aborts the whole order, even when the
     /// module code catches the error.

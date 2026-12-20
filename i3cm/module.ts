@@ -6,9 +6,11 @@ import type { CarrierDef, FilterDef, HookDef, OperationDef, ProfileDef } from "@
  * the mails are built with the kernel's mail merge (`i3cm_text::merge`) and handed over to the
  * module `mail` (`mail:sendRendered`) by the person who approved, which queues, sends and keeps
  * them. It sends nothing itself. Requires `mail` (0.13.6 or later) for the mailbox a mailing is
- * sent from, `sendRendered` and `cancelCampaign`.
+ * sent from, `sendRendered` and `cancelCampaign`, and `tasks` (0.7.0-alpha.11 or later) for the
+ * task the module attaches to a mailing while a person has to act on it (`tasks:Task` with the
+ * role `massmail:approver`). Kernel 0.12.8 or later.
  */
-export const module = { name: "massmail", requires: ["base", "mail"], version: "0.2.0" };
+export const module = { name: "massmail", requires: ["base", "mail", "tasks"], version: "0.2.0", minKernel: "0.12.8" };
 export const rooms: string[] = ["massmail"];
 
 /**
@@ -20,17 +22,19 @@ type Profile = ProfileDef & { assign: "person" | "account" | "data" };
 // Rows and approvals are written by the module only (the carrier `system`, after its own checks);
 // people get read rights on them. No right carries a condition.
 export const profiles: Profile[] = [
-  /** Reads mailings, letterheads, assets, rows and approvals below the module room. */
+  /** Reads mailings, letterheads, assets, rows, approvals and the tasks of mailings below the module room. */
   { name: "reader", assign: "person", rights: [
-    { sign: "+", art: ["read"], types: ["massmail:Mailing", "massmail:Letterhead", "massmail:Asset", "massmail:Delivery", "massmail:Approval"], room: "massmail" } ] },
+    { sign: "+", art: ["read"], types: ["massmail:Mailing", "massmail:Letterhead", "massmail:Asset", "massmail:Delivery", "massmail:Approval", "tasks:Task"], room: "massmail" } ] },
   /**
    * Writes mailings, letterheads and their assets, loads recipients, previews and checks the
    * mails, cancels. Does not approve. Needs `mail:mailboxUser` (read on the mailbox) as well. The
    * state of a mailing (`status`, `createdBy`, `renderedHash`, `approvedBy`, …) stays the
-   * module's (hook `checkMailing`), and an approved mailing cannot be changed.
+   * module's (hook `checkMailing`), and an approved mailing cannot be changed. Works on the task of
+   * a mailing (status, notes), which the module attaches and detaches.
    */
   { name: "author", assign: "person", includes: ["massmail:reader"], rights: [
-    { sign: "+", art: ["create", "write", "delete"], types: ["massmail:Mailing", "massmail:Letterhead", "massmail:Asset"], room: "massmail" } ] },
+    { sign: "+", art: ["create", "write", "delete"], types: ["massmail:Mailing", "massmail:Letterhead", "massmail:Asset"], room: "massmail" },
+    { sign: "+", art: ["write"], types: ["tasks:Task"], room: "massmail" } ] },
   /**
    * Approves mailings (`approve` creates a `massmail:Approval` in the approver's identity). Only
    * accounts of persons approve (`massmail.human_required` for agents and drones). With
@@ -38,29 +42,39 @@ export const profiles: Profile[] = [
    * who approves also hands the mails over (`sendBatch`, by a generator in their identity or by
    * hand) and may cancel the mailings they approved; they need, at `mail`, read on the mailbox
    * and the right to create mails at it (`mail:importer` or `mail:clerk`, assigned with or
-   * without a room).
+   * without a room). The responsible role of the tasks of approving and handing over; works on
+   * them (status, notes), which the module attaches and detaches.
    */
   { name: "approver", assign: "person", includes: ["massmail:reader"], rights: [
-    { sign: "+", art: ["create"], types: ["massmail:Approval"], room: "massmail" } ] },
-  /** Only for the carrier `system`: writes rows and the state of mailings after the operations' checks. */
+    { sign: "+", art: ["create"], types: ["massmail:Approval"], room: "massmail" },
+    { sign: "+", art: ["write"], types: ["tasks:Task"], room: "massmail" } ] },
+  /**
+   * Only for the carrier `system`: writes rows and the state of mailings after the operations'
+   * checks, attaches and detaches the task of a mailing and links its assignees (read on
+   * `base:Carrier`).
+   */
   { name: "keeper", assign: "account",
     selfService: "only the carrier system holds this profile; module code writes with it after its own checks", rights: [
     { sign: "+", art: ["read", "write"], types: ["massmail:Mailing"], room: "massmail" },
     { sign: "+", art: ["read"], types: ["massmail:Letterhead", "massmail:Asset", "massmail:Approval"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write"], types: ["massmail:Delivery"], room: "massmail" },
     { sign: "+", art: ["read"], types: ["mail:Mailbox"], room: "root" },
-    { sign: "+", art: ["read"], types: ["base:PersonAccount"], room: "root" } ] },
+    { sign: "+", art: ["read"], types: ["base:PersonAccount"], room: "root" },
+    { sign: "+", art: ["read", "create", "write", "delete"], types: ["tasks:Task"], room: "massmail" },
+    { sign: "+", art: ["read"], types: ["base:Carrier"], room: "root" } ] },
 ];
 
 export const carriers: CarrierDef[] = [ { name: "system", profiles: ["keeper"] } ];
 
 /**
  * `renderFailed`: rows whose mail could not be built; they block the approval. `handFailed`: rows
- * the module `mail` refused when they were handed over.
+ * the module `mail` refused when they were handed over. `ownTasks`: tasks with a role of this
+ * module, the tasks it attaches to mailings.
  */
 export const filters: Record<string, FilterDef> = {
   renderFailed: { type: "massmail:Delivery", where: "status = 'renderFailed'" },
   handFailed: { type: "massmail:Delivery", where: "status = 'failed'" },
+  ownTasks: { type: "tasks:Task", where: "role = 'massmail:approver' or role = 'massmail:author'" },
 };
 
 /**
@@ -81,7 +95,8 @@ export const filters: Record<string, FilterDef> = {
  * - `renderBatch {id, limit?}`: checks the next rows after `checkedSeq`, up to `limit` (25, also
  *   the most), and records the result at each, no message (system); call until `left` is 0;
  *   after a change of the mailing a call first only sets up to 50 checked rows back to `pending`
- *   (`restarted`, `left` the rows still to check);
+ *   (`restarted`, `left` the rows still to check); counts the rows that failed in `checkFailed`;
+ *   with the last row, and after a restart, brings the task of the mailing in step (system);
  * - `progress {id, mails?}`: rows by status, `loaded`, `checked`, `handedSeq`, `handed`,
  *   `dispatcher`, `generator` and its `generatorState`; with `mails: true` also the mails of
  *   the mailing at `mail` by `sendStatus`, counted in the caller's identity;
@@ -92,14 +107,16 @@ export const filters: Record<string, FilterDef> = {
  *   `createdBy` nor the creator the kernel records approves; creates the approval with the
  *   fingerprints of the rows (caller) and, unless `autoSend` is false, a generator in the caller's
  *   identity that calls `sendBatch {id}` once a minute, and sets the mailing to `approved` with the
- *   caller as `dispatcher` and the generator in `generator` (system); queues nothing;
+ *   caller as `dispatcher` and the generator in `generator` (system); queues nothing; detaches
+ *   the task `approve` (system);
  * - `sendBatch {id, limit?, giveUp?, resume?}`: by the `dispatcher` only; at a cancelled
  *   mailing it only calls `mail:cancelCampaign` once and removes the generator when nothing is
  *   left; otherwise it checks the next rows (at most `limit`,
  *   20, also the most) and the fingerprint of the mailing against the approval, builds their
  *   mails again and hands them to `mail:sendRendered` in one package (caller), checks that the
  *   attachments did not change meanwhile, then moves `handedSeq` behind them and marks the rows
- *   `mail` refused `failed` (system); call until `more` is false; with the last row the
+ *   `mail` refused `failed` and counts them in `failedRows` (system), then brings the task of the
+ *   mailing in step (system); call until `more` is false; with the last row the
  *   generator is removed; `giveUp` marks the next row `failed` and moves past it without handing
  *   anything over; `resume` sets a resting generator going again;
  * - `cancel {id}`: by a writer of the mailing or its `dispatcher`; the first call sets the mailing
@@ -114,7 +131,8 @@ export const filters: Record<string, FilterDef> = {
  *   already is a change of that mailing; `fromName` and `replyTo` are values `mail` takes;
  *   `status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`, `approvedAt`,
  *   `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`, `listOptions`,
- *   `handedSeq`, `handedAt` and `generator` are written by the module only; `fourEyes` cannot be
+ *   `handedSeq`, `handedAt`, `generator`, `checkFailed`, `failedRows` and `taskDue` are written by
+ *   the module only, while values under `tasks:Task` are the task's and pass; `fourEyes` cannot be
  *   switched off; an approved or cancelled mailing, its mailbox and its letterhead cannot change
  *   (`massmail.mailing_fixed`); while the list is being loaded the address columns, `skipColumn`
  *   and `attachmentColumn` cannot change (`massmail.loading`); a mailing that names a generator
@@ -146,6 +164,12 @@ export const operations: OperationDef[] = [
 ];
 
 /**
+ * Tasks: while a person has to act on a mailing, the module attaches `tasks:Task` to it with a
+ * responsible role, as the carrier, and detaches it when the cause is gone: `approve`
+ * (`massmail:approver`, no assignees) for a checked draft without failed rows, `rows_not_handed`
+ * (`massmail:approver`, the dispatcher assigned) when every row is handed over and some failed.
+ * The subject is `<task> · <detail>` and names nothing of the mailing's content.
+ *
  * The state of a mailing is the module's; an approved mailing is fixed, and one with a generator
  * is not deleted (see `checkMailing`). Rows
  * are the module's (see `checkRow`); attaching and detaching the type run the same hooks. An

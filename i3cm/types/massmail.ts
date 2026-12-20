@@ -69,8 +69,15 @@ export class Asset {
  * row or after a cancelled mailing has nothing left at `mail`; while it is set, the mailing is not
  * deleted. The state attributes (`status`, `createdBy`, `renderedHash`, `checkedSeq`,
  * `approvedBy`, `approvedAt`, `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`,
- * `loaded`, `listOptions`, `handedSeq`, `handedAt`, `generator`) are written by the module only;
- * otherwise an approved or cancelled mailing does not change.
+ * `loaded`, `listOptions`, `handedSeq`, `handedAt`, `generator`, `checkFailed`, `failedRows`,
+ * `taskDue`) are written by the module only; otherwise an approved or cancelled mailing does not
+ * change.
+ *
+ * `checkFailed` counts the rows checked up to `checkedSeq` whose mail cannot be built
+ * (`renderFailed`); `failedRows` the rows that failed when they were handed over (refused by
+ * `mail` or given up). `taskDue` names the task a mailing waits for when the module is built to
+ * leave attaching to a later run (one of the states of its task); the module as delivered
+ * attaches the task in the operation itself and never writes it.
  */
 @ns("massmail")
 @hasContent()
@@ -116,6 +123,9 @@ export class Mailing {
   handedSeq?: Int;
   handedAt?: DateTime;
   generator?: string;
+  checkFailed?: Int;
+  failedRows?: Int;
+  @indexed taskDue?: Enum<"prepare_failed" | "prepare_stalled" | "check_needed" | "rows_failed" | "approve" | "handover_stopped" | "rows_not_handed">;
   mailbox!: Ref<Mailbox, "massmailMailings">;
   letterhead?: Ref<Letterhead, "mailings">;
 }

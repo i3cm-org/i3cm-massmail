@@ -62,6 +62,10 @@ impl massmail_logic::Host for Kernel<'_> {
         self.0.may(id, art)
     }
 
+    fn may_as_system(&self, id: &str, art: &str) -> Result<bool, String> {
+        self.0.impersonate(CARRIER)?.may(id, art)
+    }
+
     fn call(&self, op: &str, params: &Value) -> Result<Value, String> {
         parse(self.0.call(op, &params.to_string())?)
     }

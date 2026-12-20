@@ -29,6 +29,19 @@
 //!   the object.
 //! - **Creator:** an object created through an order records the account of the order
 //!   (`created_by` in its view), as the kernel does.
+//! - **Attach and detach:** `attach` adds a type (values named empty are left out) and runs the
+//!   `create` hooks of that type only; `detach` removes it and runs its `delete` hooks. As kernels
+//!   before 0.12.9, a detach is refused while an end of the type is linked
+//!   (`reference.type_lost`), and attaching a type again brings back the values of its earlier
+//!   part. `unlink` with `id` and `end` ends every link at that end (none is no error), with
+//!   `target` only the one to that object.
+//! - **Rules of `tasks`:** after every order that writes `tasks:Task`, the fake checks what the
+//!   module `tasks` checks (`tasks.role_invalid`, `tasks.role_not_allowed`, `tasks.role_reserved`
+//!   in the identity of the order, `tasks.status_reserved`, `tasks.no_responsible`); a refusal
+//!   aborts the order. With [`Fake::commit_checks_role`] the role is checked once more at the end
+//!   of the job, in the identity of the whole job.
+//! - **Rights of the carrier:** `may_as_system` refuses what [`Fake::deny_system`] names, and any
+//!   right at `tasks:Task` of an object outside the module's room (`r1`).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -88,7 +101,25 @@ pub(crate) struct Obj {
     pub version: i64,
     /// The account that created the object through an order.
     pub created_by: Option<String>,
+    /// The values of parts detached, brought back when the type is attached again.
+    pub detached: BTreeMap<String, Map<String, Value>>,
 }
+
+/// The type of a task part, of the module `tasks`.
+pub(crate) const TASK_TYPE: &str = "tasks:Task";
+/// The reference ends of `tasks:Task`, seen from the task.
+const TASK_TYPE_ENDS: [&str; 10] = [
+    "assignees",
+    "escalateTo",
+    "concerns",
+    "editor",
+    "parent",
+    "subtasks",
+    "series",
+    "occurrences",
+    "current",
+    "currentOf",
+];
 
 /// A mail the fake `mail` queued: by `campaignSlot` (`<campaign>|<key>`).
 #[derive(Clone)]
@@ -156,6 +187,12 @@ pub(crate) struct Fake {
     /// Changes of a second order that committed during the running job: made again after the job
     /// is undone.
     committed: RefCell<Vec<Committed>>,
+    /// Arts the carrier is refused (`art`, or `id:art`).
+    pub denied_system: RefCell<Vec<String>>,
+    /// Whether the end of a job checks `role` once more, in the identity of the job.
+    pub commit_checks_role: RefCell<bool>,
+    /// Objects whose task `role` the running job wrote, with the role.
+    role_writes: RefCell<Vec<(String, String)>>,
 }
 
 /// A change of the kernel made while a call runs.
@@ -191,6 +228,18 @@ fn mail_bad(description: &str, params: Value) -> String {
     mail_error("mail.bad_params", 400, description, params)
 }
 
+/// An error of the module `tasks` (422).
+fn tasks_error(id: &str, description: &str, params: Value) -> String {
+    json!({ "error_id": id, "description": description, "params": params, "status": 422 })
+        .to_string()
+}
+
+/// Whether `account` is the carrier of the module whose namespace `role` has.
+fn is_carrier_of(account: &str, role: &str) -> bool {
+    role.split_once(':')
+        .is_some_and(|(ns, _)| account == format!("{ns}:system"))
+}
+
 /// 4·⌈n/3⌉: the length of `n` bytes in base64.
 pub(crate) fn b64_len(n: usize) -> usize {
     n.div_ceil(3) * 4
@@ -220,6 +269,9 @@ impl Fake {
             during: RefCell::new(BTreeMap::new()),
             supers: RefCell::new(BTreeMap::new()),
             committed: RefCell::new(vec![]),
+            denied_system: RefCell::new(vec![]),
+            commit_checks_role: RefCell::new(false),
+            role_writes: RefCell::new(vec![]),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -297,6 +349,11 @@ impl Fake {
     /// Refuse `art` (for example `write@massmail:Mailing`) at every object; `id:art` at one.
     pub fn deny(&self, art: &str) {
         self.denied.borrow_mut().push(art.into());
+    }
+
+    /// Refuse `art` to the carrier at every object; `id:art` at one.
+    pub fn deny_system(&self, art: &str) {
+        self.denied_system.borrow_mut().push(art.into());
     }
 
     /// Objects of type `t` read so far.
@@ -388,11 +445,14 @@ impl Fake {
         let before = self.k.borrow().clone();
         self.written.borrow_mut().clear();
         self.events.borrow_mut().clear();
+        self.role_writes.borrow_mut().clear();
         *self.failure.borrow_mut() = None;
         let mut out = f(self);
         if out.is_ok()
             && self.failure.borrow().is_none()
-            && let Err(e) = self.run_commit_hooks()
+            && let Err(e) = self
+                .run_commit_hooks()
+                .and_then(|()| self.commit_role_check())
         {
             out = Err(e);
         }
@@ -490,6 +550,110 @@ impl Fake {
         Ok(())
     }
 
+    /// With [`Fake::commit_checks_role`]: every role the job wrote, checked in the identity of the
+    /// job, as `tasks` does at commit when the kernel gives commit hooks the operation.
+    fn commit_role_check(&self) -> Result<(), String> {
+        if !*self.commit_checks_role.borrow() {
+            return Ok(());
+        }
+        let me = self.me();
+        for (id, role) in self.role_writes.borrow().iter() {
+            if !is_carrier_of(&me, role) {
+                return Err(tasks_error(
+                    "tasks.role_reserved",
+                    "only the carrier of the role's module sets it",
+                    json!({ "id": id, "role": role }),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The rules of `tasks` after an order, in the identity of the order (`system`: the carrier).
+    fn tasks_rules(&self, system: bool, ops: &[Value]) -> Result<(), String> {
+        let who = if system {
+            CARRIER.to_string()
+        } else {
+            self.me()
+        };
+        let k = self.k.borrow();
+        for op in ops {
+            let kind = op["op"].as_str().unwrap_or_default();
+            let values = match kind {
+                "attach" if op["type"] == TASK_TYPE => op["values"].clone(),
+                "update" => op["types"][TASK_TYPE].clone(),
+                _ => continue,
+            };
+            if values.is_null() {
+                continue;
+            }
+            let id = op["id"].as_str().unwrap_or_default();
+            let Some(o) = k.objects.get(id) else { continue };
+            let Some(t) = o.parts.get(TASK_TYPE) else {
+                continue;
+            };
+            let role = t.get("role").and_then(Value::as_str).unwrap_or_default();
+            if let Some(st) = values["status"].as_str()
+                && !role.is_empty()
+                && matches!(st, "done" | "cancelled")
+            {
+                return Err(tasks_error(
+                    "tasks.status_reserved",
+                    "a task with a role is not closed",
+                    json!({ "id": id }),
+                ));
+            }
+            if role.is_empty() {
+                let assigned = o.refs.get("assignees").is_some_and(|a| !a.is_empty());
+                if kind == "attach" && !assigned {
+                    return Err(tasks_error(
+                        "tasks.no_responsible",
+                        "a task attached to an object needs a role or assignees",
+                        json!({ "id": id }),
+                    ));
+                }
+                continue;
+            }
+            let ns = role.split_once(':').map_or("", |(n, _)| n);
+            if ns.is_empty()
+                || !o
+                    .parts
+                    .keys()
+                    .any(|t| t != TASK_TYPE && t.starts_with(&format!("{ns}:")))
+            {
+                return Err(tasks_error(
+                    "tasks.role_invalid",
+                    "the role is not one of a module whose type the object carries",
+                    json!({ "id": id, "role": role }),
+                ));
+            }
+            if values.get("role").is_some_and(|r| !r.is_null()) {
+                if !is_carrier_of(&who, role) {
+                    return Err(tasks_error(
+                        "tasks.role_reserved",
+                        "only the carrier of the role's module sets it",
+                        json!({ "id": id, "role": role }),
+                    ));
+                }
+                self.role_writes
+                    .borrow_mut()
+                    .push((id.to_string(), role.to_string()));
+            }
+            let structured = ["parent", "subtasks", "series", "occurrences"]
+                .iter()
+                .any(|e| o.refs.get(*e).is_some_and(|a| !a.is_empty()))
+                || t.get("recurrence").is_some_and(|r| !r.is_null());
+            if structured {
+                return Err(tasks_error(
+                    "tasks.role_not_allowed",
+                    "a task with a role has no parent, subtasks or series",
+                    json!({ "id": id }),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The registered hooks for every operation of an order, before anything is written, as the
     /// kernel runs them: in the identity of the order, with `{phase, on, type, id, op}`.
     fn run_hooks(&self, system: bool, ops: &Value) -> Result<(), String> {
@@ -561,9 +725,16 @@ impl Fake {
     }
 
     pub fn apply(&self, system: bool, ops: &Value) -> Result<Value, String> {
+        let before = self.k.borrow().objects.clone();
+        let list = ops.get("ops").unwrap_or(ops).as_array().unwrap().clone();
         let r = self
             .run_hooks(system, ops)
-            .and_then(|()| self.apply_inner(system, ops));
+            .and_then(|()| self.apply_inner(system, ops))
+            .and_then(|v| self.tasks_rules(system, &list).map(|()| v));
+        if r.is_err() {
+            // a refused order writes nothing (the job is undone as well)
+            self.k.borrow_mut().objects = before;
+        }
         r.map_err(|e| self.fail(e))
     }
 
@@ -636,11 +807,17 @@ impl Fake {
                     let t = op["type"].as_str().unwrap().to_string();
                     let o = k.objects.get_mut(&id).ok_or("no object")?;
                     o.version += 1;
+                    let earlier = o.detached.remove(&t).unwrap_or_default();
                     o.parts.entry(t.clone()).or_default();
-                    o.parts
-                        .entry(self.filed_under(&t))
-                        .or_default()
-                        .extend(op["values"].as_object().cloned().unwrap_or_default());
+                    let p = o.parts.entry(self.filed_under(&t)).or_default();
+                    p.extend(earlier);
+                    for (n, v) in op["values"].as_object().cloned().unwrap_or_default() {
+                        if v.is_null() {
+                            p.remove(&n);
+                        } else {
+                            p.insert(n, v);
+                        }
+                    }
                     self.events.borrow_mut().push((
                         "create".into(),
                         self.with_supers(&t),
@@ -667,6 +844,61 @@ impl Fake {
                         .or_default()
                         .push(from.clone());
                     written.insert(from);
+                }
+                "detach" => {
+                    let id = resolve(&names, op["id"].as_str().unwrap());
+                    let t = op["type"].as_str().unwrap().to_string();
+                    let o = k.objects.get_mut(&id).ok_or("no object")?;
+                    if t == TASK_TYPE
+                        && let Some(end) = TASK_TYPE_ENDS
+                            .iter()
+                            .find(|e| o.refs.get(**e).is_some_and(|a| !a.is_empty()))
+                    {
+                        return Err(error(
+                            "reference.type_lost",
+                            "the type still has links",
+                            json!({ "id": id, "type": t, "end": end }),
+                        ));
+                    }
+                    let part = o.parts.remove(&t).ok_or_else(|| {
+                        error("type.not_attached", "no such part", json!({ "id": id }))
+                    })?;
+                    o.detached.insert(t.clone(), part);
+                    o.version += 1;
+                    self.events
+                        .borrow_mut()
+                        .push(("delete".into(), vec![t], id.clone()));
+                    written.insert(id);
+                }
+                "unlink" => {
+                    let id = resolve(&names, op["id"].as_str().unwrap());
+                    let end = op["end"].as_str().unwrap().to_string();
+                    let target = op["target"].as_str().map(String::from);
+                    let o = k.objects.get_mut(&id).ok_or("no object")?;
+                    let have = o.refs.remove(&end).unwrap_or_default();
+                    let (gone, keep): (Vec<String>, Vec<String>) = have
+                        .into_iter()
+                        .partition(|x| target.as_ref().is_none_or(|t| t == x));
+                    if target.is_some() && gone.is_empty() {
+                        return Err(error(
+                            "reference.not_found",
+                            "no such link",
+                            json!({ "id": id, "end": end }),
+                        ));
+                    }
+                    if !keep.is_empty() {
+                        o.refs.insert(end.clone(), keep);
+                    }
+                    for x in gone {
+                        if let Some(t) = k.objects.get_mut(&x) {
+                            for (name, ids) in t.refs.iter_mut() {
+                                if name.ends_with(&format!(".{end}")) {
+                                    ids.retain(|y| *y != id);
+                                }
+                            }
+                        }
+                    }
+                    written.insert(id);
                 }
                 "content" => {
                     let id = resolve(&names, op["id"].as_str().unwrap());
@@ -1219,6 +1451,27 @@ impl Host for Fake {
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
         let at = format!("{id}:{art}");
         Ok(!self.denied.borrow().iter().any(|d| *d == art || *d == at))
+    }
+    fn may_as_system(&self, id: &str, art: &str) -> Result<bool, String> {
+        let at = format!("{id}:{art}");
+        if self
+            .denied_system
+            .borrow()
+            .iter()
+            .any(|d| *d == art || *d == at)
+        {
+            return Ok(false);
+        }
+        // the carrier's rights at tasks hold in the module's room only
+        if art.ends_with(&format!("@{TASK_TYPE}")) {
+            return Ok(self
+                .k
+                .borrow()
+                .objects
+                .get(id)
+                .is_some_and(|o| o.room == "r1"));
+        }
+        Ok(self.k.borrow().objects.contains_key(id))
     }
     fn call(&self, op: &str, params: &Value) -> Result<Value, String> {
         self.calls

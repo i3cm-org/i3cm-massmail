@@ -324,9 +324,14 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         Ok::<Value, String>(out)
     };
-    // the mailing's write: the pointer behind `last`, the generator gone with the last row
-    let pointer = |last: u64| -> Result<Value, String> {
+    // the mailing's write: the pointer behind `last`, the rows that failed on the way counted, the
+    // generator gone with the last row
+    let failed_before = a.get("failedRows").and_then(Value::as_u64).unwrap_or(0);
+    let pointer = |last: u64, failed: u64| -> Result<Value, String> {
         let mut values = json!({ "handedSeq": last, "handedAt": stamp(host.now()) });
+        if failed > 0 {
+            values["failedRows"] = json!(failed_before + failed);
+        }
         if last >= rows && remove_generator(host, a)? {
             values["generator"] = Value::Null;
         }
@@ -340,7 +345,9 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
             ];
             order_expecting(host, &id, &version_of(&m.view), clear)?;
         }
-        return answer(handed, Vec::new(), 0, 0);
+        let mut out = answer(handed, Vec::new(), 0, 0)?;
+        task::answer(&mut out, task::sync_task(host, &id)?);
+        return Ok(out);
     }
 
     // the rows of the blocks the next rows lie in, read as the carrier
@@ -399,12 +406,14 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         let (did, s) = (row_id(v), seq_of(v));
         let ops = vec![
             json!({ "op": "update", "id": did, "types": { DELIVERY: { "status": "failed", "error": GIVEN_UP } } }),
-            pointer(s)?,
+            pointer(s, 1)?,
         ];
         order_expecting(host, &id, &version_of(&m.view), ops)?;
         let res = json!({ "delivery": did, "line": row_attrs(v).get("line"), "seq": s,
             "error": { "error_id": "massmail.given_up", "description": "given up by the dispatcher" } });
-        return answer(s, vec![res], 0, 1);
+        let mut out = answer(s, vec![res], 0, 1)?;
+        task::answer(&mut out, task::sync_task(host, &id)?);
+        return Ok(out);
     }
 
     // the package: rows with the same file, within the size limit
@@ -542,7 +551,9 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         out.push(res);
     }
     let last = seq_of(built[built.len() - 1].0);
-    ops.push(pointer(last)?);
+    ops.push(pointer(last, failed)?);
     order_expecting(host, &id, &version_of(&m.view), ops)?;
-    answer(last, out, existing, failed)
+    let mut out = answer(last, out, existing, failed)?;
+    task::answer(&mut out, task::sync_task(host, &id)?);
+    Ok(out)
 }

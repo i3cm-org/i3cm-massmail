@@ -1593,6 +1593,7 @@ fn every_error_has_a_status_the_kernel_passes_on() {
         include_str!("dispatch.rs"),
         include_str!("entry.rs"),
         include_str!("recipients.rs"),
+        include_str!("task.rs"),
         include_str!("../../component/src/lib.rs"),
     ];
     let mut ids = std::collections::BTreeSet::new();
@@ -4320,4 +4321,440 @@ fn a_first_cancel_says_more_while_a_generator_is_left() {
     approve(&h, &json!({ "id": id, "count": 2, "autoSend": false })).unwrap();
     let r = cancel(&h, &json!({ "id": id })).unwrap();
     assert_eq!(r["more"], false);
+}
+
+// The task of a mailing (`tasks:Task`).
+
+use crate::task::{self, Outcome, TASK};
+
+/// The task part of an object, if any.
+fn task_of(h: &Fake, id: &str) -> Option<serde_json::Map<String, Value>> {
+    h.k.borrow().objects[id].parts.get(TASK).cloned()
+}
+
+/// The links at an end of an object.
+fn ends(h: &Fake, id: &str, end: &str) -> Vec<String> {
+    h.k.borrow().objects[id]
+        .refs
+        .get(end)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Every order since `from` as one string.
+fn orders_since(h: &Fake, from: usize) -> String {
+    h.k.borrow().orders[from..]
+        .iter()
+        .map(|(_, o)| o.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// Declaration: tasks is required, the kernel 0.12.8 at least, rights at tasks:Task in the
+// profiles, the new state attributes of the mailing.
+#[test]
+fn the_declaration_requires_tasks() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../i3cm");
+    let module = std::fs::read_to_string(format!("{root}/module.ts")).unwrap();
+    let types = std::fs::read_to_string(format!("{root}/types/massmail.ts")).unwrap();
+    assert!(module.contains("requires: [\"base\", \"mail\", \"tasks\"]"));
+    assert!(module.contains("minKernel: \"0.12.8\""));
+    let profile = |name: &str| -> String {
+        let start = module.find(&format!("{{ name: \"{name}\"")).unwrap();
+        let end = module[start..].find("] },").unwrap();
+        module[start..start + end].to_string()
+    };
+    assert!(profile("reader").contains("\"tasks:Task\""));
+    for p in ["author", "approver"] {
+        assert!(
+            profile(p).contains(
+                "{ sign: \"+\", art: [\"write\"], types: [\"tasks:Task\"], room: \"massmail\" }"
+            ),
+            "{p}"
+        );
+    }
+    let keeper = profile("keeper");
+    assert!(keeper.contains(
+        "art: [\"read\", \"create\", \"write\", \"delete\"], types: [\"tasks:Task\"], room: \"massmail\""
+    ));
+    assert!(keeper.contains("types: [\"base:Carrier\"], room: \"root\""));
+    let mailing = &types
+        [types.find("export class Mailing").unwrap()..types.find("export class Delivery").unwrap()];
+    for a in [
+        "checkFailed?: Int",
+        "failedRows?: Int",
+        "@indexed taskDue?: Enum<",
+    ] {
+        assert!(mailing.contains(a), "Mailing lacks {a}");
+    }
+    for s in [
+        "approve",
+        "rows_not_handed",
+        "check_needed",
+        "rows_failed",
+        "prepare_failed",
+        "prepare_stalled",
+        "handover_stopped",
+    ] {
+        assert!(mailing.contains(&format!("\"{s}\"")), "taskDue lacks {s}");
+    }
+    // every operation that syncs the task acts as the carrier
+    for op in ["renderBatch", "approve", "sendBatch"] {
+        assert!(module.contains(&format!("{{ name: \"{op}\", impersonates: [\"system\"] }}")));
+    }
+}
+
+// Values under tasks:Task are not the mailing's: a person works on the task of an approved
+// mailing, in both forms of an operation; the same value under the mailing stays refused.
+#[test]
+fn the_hook_passes_values_of_the_task() {
+    let h = Fake::new();
+    let id = approved_n(&h, 2);
+    *h.me.borrow_mut() = "acct-other".into();
+    let check = |op: Value, on: &str| {
+        check_mailing(
+            &h,
+            &json!({ "phase": "before", "on": on, "type": MAILING, "id": id, "op": op }),
+        )
+    };
+    check(
+        json!({ "op": "update", "id": id, "types": { TASK: { "status": "in_progress", "subject": "x" } } }),
+        "update",
+    )
+    .unwrap();
+    check(
+        json!({ "op": "attach", "id": id, "type": TASK, "values": { "status": "in_progress" } }),
+        "create",
+    )
+    .unwrap();
+    check(
+        json!({ "op": "attach", "id": id, "types": { TASK: { "status": "in_progress" } } }),
+        "create",
+    )
+    .unwrap();
+    let e = check(
+        json!({ "op": "update", "id": id, "types": { MAILING: { "status": "in_progress" } } }),
+        "update",
+    )
+    .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.mailing_fixed");
+    // other type keys stay strict
+    let e = check(
+        json!({ "op": "update", "id": id, "types": { "x:Other": { "status": "draft" } } }),
+        "update",
+    )
+    .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.mailing_fixed");
+}
+
+// Through the kernel: the update of the task part runs checkMailing (hooks of every type), which
+// passes it; tasks' carrier clears values after attaching again; the mailing is not written.
+#[test]
+fn the_kernel_runs_check_mailing_on_the_task_and_passes_it() {
+    let h = Fake::new();
+    h.hook(MAILING, "create", check_mailing);
+    h.hook(MAILING, "update", check_mailing);
+    h.hook(MAILING, "delete", check_mailing);
+    let id = with_list(&h, &mailing_params(), &list_of(3));
+    h.job(|h| render_batch(h, &json!({ "id": id }))).unwrap();
+    assert!(task_of(&h, &id).is_some());
+    let m = h.attrs(&id, MAILING);
+    *h.me.borrow_mut() = "acct-other".into();
+    h.job(|h| {
+        h.order(
+            &json!([{ "op": "update", "id": id, "types": { TASK: { "status": "in_progress" } } }]),
+        )
+    })
+    .unwrap();
+    assert_eq!(task_of(&h, &id).unwrap()["status"], "in_progress");
+    *h.me.borrow_mut() = "tasks:system".into();
+    h.job(|h| h.order(&json!([{ "op": "update", "id": id, "types": { TASK: { "doneAt": null, "description": null } } }])))
+        .unwrap();
+    assert_eq!(h.attrs(&id, MAILING), m);
+    // under the mailing's key the same value is refused
+    *h.me.borrow_mut() = "acct-other".into();
+    let e = h
+        .job(|h| h.order(&json!([{ "op": "update", "id": id, "types": { MAILING: { "status": "in_progress" } } }])))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.mailing_fixed");
+}
+
+// The core of sync_task: attached with role, status open and origin, no other value; written
+// again without role; detached after its ends are unlinked.
+#[test]
+fn sync_task_attaches_writes_and_detaches() {
+    let h = Fake::new();
+    h.hook(MAILING, "create", check_mailing);
+    h.hook(MAILING, "update", check_mailing);
+    let id = with_list(&h, &mailing_params(), &list_of(3));
+    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(r["task"], "attached", "{r}");
+    let t = task_of(&h, &id).unwrap();
+    assert_eq!(t["role"], "massmail:approver");
+    assert_eq!(t["status"], "open");
+    assert_eq!(t["origin"], "massmail");
+    assert_eq!(t["subject"], "approve · 3");
+    assert_eq!(t.len(), 4, "{t:?}");
+    assert!(ends(&h, &id, "assignees").is_empty());
+    assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 0);
+    // in step: nothing written
+    let n = h.k.borrow().orders.len();
+    assert_eq!(task::sync_task(&h, &id).unwrap(), Outcome::None);
+    assert_eq!(h.k.borrow().orders.len(), n);
+    // written again: subject without role; a task closed is opened again
+    set_attr(&h, &id, MAILING, "fourEyes", json!(true));
+    set_attr(&h, &id, TASK, "status", json!("done"));
+    assert_eq!(task::sync_task(&h, &id).unwrap(), Outcome::Updated);
+    let w = orders_since(&h, n);
+    assert!(!w.contains("\"role\""), "{w}");
+    let t = task_of(&h, &id).unwrap();
+    assert_eq!(
+        (t["subject"].as_str(), t["status"].as_str()),
+        (Some("approve · 3 · four-eyes"), Some("open"))
+    );
+    set_attr(&h, &id, MAILING, "fourEyes", json!(false));
+    // people link ends at the task; the fake kernel refuses to detach it then
+    h.order(&json!([
+        { "op": "link", "reference": "tasks:Task.assignees", "from": id, "to": "acct-other" },
+        { "op": "link", "reference": "tasks:Task.editor", "from": id, "to": "acct-other" },
+        { "op": "link", "reference": "tasks:Task.concerns", "from": id, "to": "mb1" },
+    ]))
+    .unwrap();
+    let e = h
+        .job(|h| h.order_as_system(&json!([{ "op": "detach", "id": id, "type": TASK }])))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "reference.type_lost");
+    // approving ends the task: its ends unlinked first, then detached, in one order
+    let n = h.k.borrow().orders.len();
+    let r = h
+        .job(|h| approve(h, &json!({ "id": id, "count": 3 })))
+        .unwrap();
+    assert_eq!(r["task"], "detached", "{r}");
+    assert!(task_of(&h, &id).is_none());
+    for e in ["assignees", "editor", "concerns"] {
+        assert!(ends(&h, &id, e).is_empty(), "{e}");
+    }
+    assert!(ends(&h, "acct-other", "tasks:Task.assignees").is_empty());
+    let last = h.k.borrow().orders.last().unwrap().1.clone();
+    let ops = last["ops"].as_array().unwrap();
+    let kinds: Vec<&str> = ops.iter().map(|o| o["op"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["unlink", "unlink", "unlink", "unlink", "detach"]);
+    assert!(last["expectVersions"][&id].is_i64());
+    assert!(orders_since(&h, n).contains("detach"));
+    // attached again later: no old value comes back (status, subject, role written new)
+    assert!(h.k.borrow().objects[&id].detached.contains_key(TASK));
+}
+
+// The task of the hand-over: rows failed at the end, assigned to the dispatcher; the approval
+// task went with the approval.
+#[test]
+fn rows_not_handed_go_to_the_dispatcher() {
+    let h = Fake::new();
+    let id = approved_n(&h, 3);
+    assert!(task_of(&h, &id).is_none());
+    let r = h
+        .job(|h| send_batch(h, &json!({ "id": id, "giveUp": true })))
+        .unwrap();
+    assert!(r.get("task").is_none(), "{r}");
+    assert_eq!(h.attrs(&id, MAILING)["failedRows"], 1);
+    let r = h.job(|h| send_batch(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(
+        (r["more"].as_bool(), r["task"].as_str()),
+        (Some(false), Some("attached")),
+        "{r}"
+    );
+    let t = task_of(&h, &id).unwrap();
+    assert_eq!(t["role"], "massmail:approver");
+    assert_eq!(t["subject"], "rows_not_handed · 1/3");
+    assert_eq!(ends(&h, &id, "assignees"), ["acct-author"]);
+    // the subject names nothing from the mailing
+    let name = h.attrs(&id, MAILING)["name"].as_str().unwrap().to_string();
+    assert!(!t["subject"].as_str().unwrap().contains(&name));
+    // a call after the last row keeps it
+    let r = h.job(|h| send_batch(h, &json!({ "id": id }))).unwrap();
+    assert!(r.get("task").is_none(), "{r}");
+    // rows mail refuses count as well
+    let h = Fake::new();
+    let id = approved_n(&h, 2);
+    h.answer(
+        "mail:sendRendered",
+        Ok(json!({ "results": [
+            { "error": { "error_id": "mail.bad_params", "description": "x" } },
+            { "id": "mail9", "messageId": "m9@example.org" },
+        ] })),
+    );
+    let r = h.job(|h| send_batch(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(r["failed"], 1, "{r}");
+    assert_eq!(h.attrs(&id, MAILING)["failedRows"], 1);
+    assert_eq!(
+        task_of(&h, &id).unwrap()["subject"],
+        "rows_not_handed · 1/2"
+    );
+}
+
+// What sync_task leaves: someone else's task part, a part of the module in a structure, a write
+// the carrier may not make, a mailing outside the module's room. None of them stops the order.
+#[test]
+fn sync_task_leaves_what_it_cannot_write() {
+    // someone else's task
+    let h = Fake::new();
+    let id = with_list(&h, &mailing_params(), &list_of(2));
+    h.k.borrow_mut().objects.get_mut(&id).unwrap().parts.insert(
+        TASK.into(),
+        json!({ "subject": "mine", "status": "open" })
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(r["task"], "foreign", "{r}");
+    assert_eq!(task_of(&h, &id).unwrap()["subject"], "mine");
+    set_attr(&h, &id, TASK, "role", json!("tasks:other"));
+    assert_eq!(task::sync_task(&h, &id).unwrap(), Outcome::Foreign);
+    // the module's task with a parent
+    set_attr(&h, &id, TASK, "role", json!("massmail:approver"));
+    h.k.borrow_mut()
+        .objects
+        .get_mut(&id)
+        .unwrap()
+        .refs
+        .insert("parent".into(), vec!["mb1".into()]);
+    let n = h.k.borrow().orders.len();
+    assert_eq!(task::sync_task(&h, &id).unwrap(), Outcome::Blocked);
+    approve(&h, &json!({ "id": id, "count": 2 })).unwrap();
+    assert_eq!(h.k.borrow().orders.len(), n + 2, "approval and state only");
+    assert!(task_of(&h, &id).is_some());
+    // the carrier may not attach
+    let h = Fake::new();
+    h.deny_system("create@tasks:Task");
+    let id = with_list(&h, &mailing_params(), &list_of(2));
+    let r = h.job(|h| render_batch(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(r["task"], "denied", "{r}");
+    assert!(task_of(&h, &id).is_none());
+    assert_eq!(h.attrs(&id, MAILING)["checkedSeq"], 2);
+    // a mailing outside the module's room gets no task
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["room"] = json!("r9");
+    let id = with_list(&h, &p, &list_of(2));
+    assert_eq!(h.k.borrow().objects[&id].room, "r9");
+    let r = h.job(|h| render_batch(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(r["task"], "denied", "{r}");
+    assert!(task_of(&h, &id).is_none());
+    let r = h
+        .job(|h| approve(h, &json!({ "id": id, "count": 2 })))
+        .unwrap();
+    assert_eq!(r["approved"], 2);
+}
+
+// Two syncs at the same time: both planned from the same version, one attaches, the other fails
+// with version.changed.
+#[test]
+fn two_syncs_attach_once() {
+    let h = Fake::new();
+    let id = with_list(&h, &mailing_params(), &list_of(2));
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    let t = task::detach_ops(&id);
+    h.order_as_system(&Value::Array(t)).unwrap();
+    assert!(task_of(&h, &id).is_none());
+    let v1 = h.get_as_system(&id).unwrap();
+    let v2 = h.get_as_system(&id).unwrap();
+    let (a, oa) = task::plan(&h, &id, &v1, true);
+    let (b, ob) = task::plan(&h, &id, &v2, true);
+    assert_eq!((oa, ob), (Outcome::Attached, Outcome::Attached));
+    let first = h.job(|h| {
+        crate::mailing::order_expecting(h, &id, &crate::mailing::version_of(&v1), a.clone())
+    });
+    first.unwrap();
+    let second = h.job(|h| {
+        crate::mailing::order_expecting(h, &id, &crate::mailing::version_of(&v2), b.clone())
+    });
+    assert_eq!(err_id(&second.unwrap_err()), "version.changed");
+    assert_eq!(task_of(&h, &id).unwrap()["subject"], "approve · 2");
+}
+
+// The fallback: with attaching not in the order no role is written, the mailing carries
+// `taskDue`; a role checked at commit in the identity of the job would abort the main way, not
+// the fallback.
+#[test]
+fn without_attaching_in_the_order_only_task_due_is_written() {
+    let h = Fake::new();
+    *h.commit_checks_role.borrow_mut() = true;
+    let id = with_list(&h, &mailing_params(), &list_of(2));
+    // the main way: the carrier attaches, the commit check in the person's identity refuses it
+    // and the whole job with it
+    let e = h
+        .job(|h| render_batch(h, &json!({ "id": id })))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "tasks.role_reserved");
+    assert!(h.attrs(&id, MAILING).get("renderedHash").is_none());
+    *h.commit_checks_role.borrow_mut() = false;
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    h.order_as_system(&Value::Array(task::detach_ops(&id)))
+        .unwrap();
+    *h.commit_checks_role.borrow_mut() = true;
+    let n = h.k.borrow().orders.len();
+    let out = h
+        .job(|h| task::sync_task_with(h, &id, false).map(|o| json!(o.as_str())))
+        .unwrap();
+    assert_eq!(out, "due");
+    assert!(task_of(&h, &id).is_none());
+    assert_eq!(h.attrs(&id, MAILING)["taskDue"], "approve");
+    assert!(!orders_since(&h, n).contains("\"role\""));
+    // once more: nothing to write
+    let n = h.k.borrow().orders.len();
+    assert_eq!(task::sync_task_with(&h, &id, false).unwrap(), Outcome::Due);
+    assert_eq!(h.k.borrow().orders.len(), n);
+    // a task of the module that hangs is detached as before, and taskDue emptied when nothing is wanted
+    approve(&h, &json!({ "id": id, "count": 2 })).unwrap();
+    assert_eq!(task::sync_task_with(&h, &id, false).unwrap(), Outcome::None);
+    assert!(h.attrs(&id, MAILING).get("taskDue").is_none());
+}
+
+// The rules of tasks in the fake kernel, which the tests above rely on.
+#[test]
+fn fake_tasks_rules() {
+    let h = Fake::new();
+    let id = with_list(&h, &mailing_params(), &list_of(2));
+    let attach = |role: Value| json!([{ "op": "attach", "id": id, "type": TASK, "values": { "subject": "s", "status": "open", "role": role } }]);
+    // the role of a module whose type the object does not carry
+    let e = h
+        .job(|h| h.order_as_system(&attach(json!("dms:x"))))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "tasks.role_invalid");
+    // set by someone other than the module's carrier
+    let e = h
+        .job(|h| h.order(&attach(json!("massmail:approver"))))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "tasks.role_reserved");
+    // without role and without assignees
+    let e = h
+        .job(|h| h.order_as_system(&attach(Value::Null)))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "tasks.no_responsible");
+    h.job(|h| h.order_as_system(&attach(json!("massmail:approver"))))
+        .unwrap();
+    // closed by anyone, the carrier too
+    let e = h
+        .job(|h| {
+            h.order_as_system(
+                &json!([{ "op": "update", "id": id, "types": { TASK: { "status": "done" } } }]),
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err_id(&e), "tasks.status_reserved");
+    // in progress is fine; a target-less unlink of an empty end is no error
+    h.job(|h| {
+        h.order(&json!([
+            { "op": "update", "id": id, "types": { TASK: { "status": "in_progress" } } },
+            { "op": "unlink", "id": id, "end": "assignees" },
+        ]))
+    })
+    .unwrap();
+    // a detached type comes back with its values when attached again
+    h.order_as_system(&Value::Array(task::detach_ops(&id)))
+        .unwrap();
+    h.order_as_system(&json!([{ "op": "attach", "id": id, "type": TASK, "values": { "subject": "t", "role": "massmail:approver" } }]))
+        .unwrap();
+    assert_eq!(task_of(&h, &id).unwrap()["status"], "in_progress");
 }

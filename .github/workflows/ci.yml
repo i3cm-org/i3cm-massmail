@@ -22,9 +22,11 @@ jobs:
       tag-runner: github                 # tag builds on GitHub-hosted runners (see i3cm-org/.github)
       rust-toolchain: stable
       typecat: true
-      # the kernel the module is built against: 0.12 (profiles with assign, rooms in the object
-      # view), not tagged yet, so pinned to its commit
-      kernel-ref: 03098c1302dd7ca35dd35dba8e1d244f574dd719
+      # the kernel the module is built against: release 0.12.8 (minKernel in i3cm/module.ts)
+      kernel-ref: e19273423b3909d6903008deb348ccdb8a711936  # tag v0.12.8
+      # the required module tasks, the oldest release the module supports: its published package
+      module-deps: |
+        https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
       # the required module mail is not published as a package yet: a stand-in with the types
       # massmail refers to, for the type check only (ci/mail/i3cm/module.ts)
       module-dirs: |

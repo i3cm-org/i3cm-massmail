@@ -1012,11 +1012,12 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
             .filter_map(|v| v.get("id").and_then(Value::as_str))
             .map(|d| json!({ "op": "update", "id": d, "types": { DELIVERY: checked("pending") } }))
             .collect();
-        ops.push(json!({ "op": "update", "id": id, "types": { MAILING: { "status": "rendering", "checkedSeq": low } } }));
+        ops.push(json!({ "op": "update", "id": id, "types": { MAILING: { "status": "rendering", "checkedSeq": low, "checkFailed": 0 } } }));
         order_expecting(host, &id, &version, ops)?;
-        return Ok(
-            json!({ "mailing": id, "restarted": true, "reset": reset.len(), "left": rows - low }),
-        );
+        let mut out =
+            json!({ "mailing": id, "restarted": true, "reset": reset.len(), "left": rows - low });
+        task::answer(&mut out, task::sync_task(host, &id)?);
+        return Ok(out);
     }
     let next = rows_in(
         host,
@@ -1063,12 +1064,42 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         ops.push(json!({ "op": "update", "id": did, "types": { DELIVERY: u } }));
     }
+    // the rows that failed up to the pointer: counted on from the last call, or from nothing at
+    // the first row; a mailing checked in part before the count existed is counted at its end
+    let before = if checked_seq == 0 {
+        Some(0)
+    } else {
+        m.attrs.get("checkFailed").and_then(Value::as_u64)
+    };
     let checked_seq = checked_seq + (ok + failed) as u64;
     let left = rows - checked_seq;
-    ops.push(json!({ "op": "update", "id": id, "types": { MAILING: {
-        "status": if left == 0 { "draft" } else { "rendering" }, "renderedHash": fp, "checkedSeq": checked_seq } } }));
+    let check_failed = match before {
+        Some(n) => Some(n + failed as u64),
+        None if left == 0 => Some(
+            rows_where(
+                host,
+                &format!(
+                    "mailingId = '{id}' and status = 'renderFailed' and seq <= {}",
+                    checked_seq - (ok + failed) as u64
+                ),
+            )?
+            .len() as u64
+                + failed as u64,
+        ),
+        None => None,
+    };
+    let mut state = json!({
+        "status": if left == 0 { "draft" } else { "rendering" }, "renderedHash": fp, "checkedSeq": checked_seq });
+    if let Some(n) = check_failed {
+        state["checkFailed"] = json!(n);
+    }
+    ops.push(json!({ "op": "update", "id": id, "types": { MAILING: state } }));
     order_expecting(host, &id, &version, ops)?;
-    Ok(json!({ "mailing": id, "rendered": ok, "failed": failed, "left": left }))
+    let mut out = json!({ "mailing": id, "rendered": ok, "failed": failed, "left": left });
+    if left == 0 {
+        task::answer(&mut out, task::sync_task(host, &id)?);
+    }
+    Ok(out)
 }
 
 /// How far the rows of a mailing are checked: every row with `seq` up to `checkedSeq` is checked
@@ -1499,6 +1530,7 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if let Some(g) = generator {
         out["generator"] = json!(g);
     }
+    task::answer(&mut out, task::sync_task(host, &id)?);
     Ok(out)
 }
 
@@ -1521,6 +1553,9 @@ const STATE_ATTRS: &[&str] = &[
     "handedAt",
     "generator",
     "checkedSeq",
+    "checkFailed",
+    "failedRows",
+    "taskDue",
 ];
 
 /// Whether the list of a mailing is being loaded: some rows are there, not all (`0 < loaded <
@@ -1555,6 +1590,8 @@ fn mailing_values(op: &Value) -> (Vec<(String, Value)>, bool) {
     if let Some(v) = op.get("values").and_then(Value::as_object) {
         maps.push((op.get("type").and_then(Value::as_str).unwrap_or(""), v));
     }
+    // the task part and the part of the preparation are no values of the mailing
+    maps.retain(|(t, _)| !OTHER_PARTS.contains(t));
     let named = maps.iter().any(|(t, _)| *t == MAILING);
     let out = maps
         .into_iter()
@@ -1564,6 +1601,12 @@ fn mailing_values(op: &Value) -> (Vec<(String, Value)>, bool) {
         .collect();
     (out, named)
 }
+
+/// Types an object that is a mailing also carries, whose values are never the mailing's: the
+/// kernel files a value under the type that defines it, searched in the named type and its
+/// supertypes, so a value under these keys cannot reach the mailing. `tasks:Task` has `status` and
+/// `subject`, as the mailing has.
+const OTHER_PARTS: [&str; 2] = [task::TASK, task::PREPARING];
 
 /// The values given for one attribute.
 fn given<'a>(values: &'a [(String, Value)], k: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
