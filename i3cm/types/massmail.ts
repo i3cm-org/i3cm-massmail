@@ -70,12 +70,16 @@ export class Asset {
  * deleted. The state attributes (`status`, `createdBy`, `renderedHash`, `checkedSeq`,
  * `approvedBy`, `approvedAt`, `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`,
  * `loaded`, `listOptions`, `handedSeq`, `handedAt`, `generator`, `checkFailed`, `failedRows`,
- * `taskDue`) are written by the module only; otherwise an approved or cancelled mailing does not
+ * `failedAckAt`, `handRestingSince`, `taskDue`) are written by the module only; otherwise an approved or cancelled mailing does not
  * change.
  *
  * `checkFailed` counts the rows checked up to `checkedSeq` whose mail cannot be built
  * (`renderFailed`); `failedRows` the rows that failed when they were handed over (refused by
- * `mail` or given up). `taskDue` names the task a mailing waits for when the module is built to
+ * `mail` or given up); `failedAckAt` when someone accepted them (`acknowledge`), which ends the
+ * task about them. `handRestingSince` is the time since which the mailing's generator was found
+ * resting; while it is set the approver has a task, and a `sendBatch` that moves the pointer
+ * clears it. An empty `renderedHash` at a draft whose rows are loaded means: not checked, or
+ * changed since the check (the hook `noteChange` empties it). `taskDue` names the task a mailing waits for when the module is built to
  * leave attaching to a later run (one of the states of its task); the module as delivered
  * attaches the task in the operation itself and never writes it.
  */
@@ -125,6 +129,8 @@ export class Mailing {
   generator?: string;
   checkFailed?: Int;
   failedRows?: Int;
+  failedAckAt?: DateTime;
+  handRestingSince?: DateTime;
   @indexed taskDue?: Enum<"prepare_failed" | "prepare_stalled" | "check_needed" | "rows_failed" | "approve" | "handover_stopped" | "rows_not_handed">;
   mailbox!: Ref<Mailbox, "massmailMailings">;
   letterhead?: Ref<Letterhead, "mailings">;

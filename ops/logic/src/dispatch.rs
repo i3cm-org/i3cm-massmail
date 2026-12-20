@@ -332,6 +332,10 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         if failed > 0 {
             values["failedRows"] = json!(failed_before + failed);
         }
+        // the hand-over moves again: a generator found resting is no longer the state
+        if attr_str(a, "handRestingSince").is_some() {
+            values["handRestingSince"] = Value::Null;
+        }
         if last >= rows && remove_generator(host, a)? {
             values["generator"] = Value::Null;
         }

@@ -34,9 +34,12 @@
 //!    approval and builds every mail again, and nothing goes out that differs from what was
 //!    approved. With the last row it removes the generator.
 //!
-//! While a person has to act on a mailing (a checked draft waits for its approval, rows failed at
-//! the hand-over), the module attaches a `tasks:Task` to it and detaches it when the cause is gone
-//! (`task`).
+//! While a person has to act on a mailing (a loaded list waits for its check, rows of a draft
+//! failed, a checked draft waits for its approval, the hand-over stopped, rows failed at the
+//! hand-over), the module attaches a `tasks:Task` to it with the responsible role and detaches it
+//! when the cause is gone (`task`). The hook `noteChange` empties the fingerprint of a checked
+//! draft as soon as someone changes its template, recipients, mailbox or letterhead, so that the
+//! task asks for a new check; `acknowledge` accepts the rows that failed at the hand-over.
 //!
 //! The module never sends itself. `cancel` stops a mailing in two steps: the first call writes only
 //! its status, every further call (and every `sendBatch` of the stopped mailing) cancels the mails
@@ -58,8 +61,8 @@ use serde_json::{Map, Value, json};
 
 pub use dispatch::send_batch;
 pub use mailing::{
-    approve, cancel, check_approval, check_mailing, check_row, create_mailing, load_recipients,
-    preview, progress, render_batch,
+    acknowledge, approve, cancel, check_approval, check_mailing, check_row, create_mailing,
+    load_recipients, note_change, preview, progress, render_batch,
 };
 pub use task::sync_task;
 

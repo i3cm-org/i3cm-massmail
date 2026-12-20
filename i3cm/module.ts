@@ -96,9 +96,12 @@ export const filters: Record<string, FilterDef> = {
  *   the most), and records the result at each, no message (system); call until `left` is 0;
  *   after a change of the mailing a call first only sets up to 50 checked rows back to `pending`
  *   (`restarted`, `left` the rows still to check); counts the rows that failed in `checkFailed`;
- *   with the last row, and after a restart, brings the task of the mailing in step (system);
+ *   with the last row, after a restart, and while a task of the module hangs, brings the task
+ *   of the mailing in step (system); an empty `renderedHash` counts as a change;
  * - `progress {id, mails?}`: rows by status, `loaded`, `checked`, `handedSeq`, `handed`,
- *   `dispatcher`, `generator` and its `generatorState`; with `mails: true` also the mails of
+ *   `dispatcher`, `generator` and its `generatorState`, `checkFailed`, `failedRows`,
+ *   `failedAckAt`, `handRestingSince` and the task of the module (`task`); `rendering` shows as
+ *   `draft`; with `mails: true` also the mails of
  *   the mailing at `mail` by `sendStatus`, counted in the caller's identity;
  * - `approve {id, count, autoSend?}`: only when the list is loaded, all rows are checked, none
  *   failed, nothing changed, `fromName` and `replyTo` are values `mail` takes, `count` is their
@@ -108,7 +111,7 @@ export const filters: Record<string, FilterDef> = {
  *   fingerprints of the rows (caller) and, unless `autoSend` is false, a generator in the caller's
  *   identity that calls `sendBatch {id}` once a minute, and sets the mailing to `approved` with the
  *   caller as `dispatcher` and the generator in `generator` (system); queues nothing; detaches
- *   the task `approve` (system);
+ *   the task `approve` (system); a draft with an empty `renderedHash` is `massmail.changed`;
  * - `sendBatch {id, limit?, giveUp?, resume?}`: by the `dispatcher` only; at a cancelled
  *   mailing it only calls `mail:cancelCampaign` once and removes the generator when nothing is
  *   left; otherwise it checks the next rows (at most `limit`,
@@ -120,18 +123,25 @@ export const filters: Record<string, FilterDef> = {
  *   generator is removed; `giveUp` marks the next row `failed` and moves past it without handing
  *   anything over; `resume` sets a resting generator going again;
  * - `cancel {id}`: by a writer of the mailing or its `dispatcher`; the first call sets the mailing
- *   to `cancelled` (system), writes no rows and does not call `mail`; every further call calls
+ *   to `cancelled` (system), writes no rows, detaches no task and does not call `mail` (`more` is
+ *   true as well while a task of the module hangs); every further call calls
  *   `mail:cancelCampaign` once (caller) and answers its `cancelled` and `more`; when `more` is
- *   false it removes the generator (system). `mail` before 0.15 takes that call from the
+ *   false it removes the generator (system); then it detaches the task (system). `mail` before 0.15 takes that call from the
  *   `dispatcher` only, `mail` 0.15 and later from anyone who may send from the mailbox and read the
  *   mailing. The first call does not hold back mails queued at `mail`: call again at once;
+ * - `acknowledge {id}`: by the `dispatcher` or a writer of the mailing; at an approved mailing
+ *   whose rows are all handed over and some failed, records `failedAckAt` (system), which ends the
+ *   task `rows_not_handed`; answers `{mailing, acknowledged}`, false when there was nothing to
+ *   acknowledge;
+ * - `noteChange` (hook only, phase after): see the tasks below;
  * - `checkMailing` (hook only): for everyone but the carrier, and for values under any type key
  *   of the operation (the kernel files them under the type that defines them), a new mailing is a
  *   `draft` that names the caller in `createdBy`; a type attached to an object that is a mailing
  *   already is a change of that mailing; `fromName` and `replyTo` are values `mail` takes;
  *   `status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`, `approvedAt`,
  *   `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`, `listOptions`,
- *   `handedSeq`, `handedAt`, `generator`, `checkFailed`, `failedRows` and `taskDue` are written by
+ *   `handedSeq`, `handedAt`, `generator`, `checkFailed`, `failedRows`, `failedAckAt`,
+ *   `handRestingSince` and `taskDue` are written by
  *   the module only, while values under `tasks:Task` are the task's and pass; `fourEyes` cannot be
  *   switched off; an approved or cancelled mailing, its mailbox and its letterhead cannot change
  *   (`massmail.mailing_fixed`); while the list is being loaded the address columns, `skipColumn`
@@ -158,17 +168,25 @@ export const operations: OperationDef[] = [
   { name: "approve", impersonates: ["system"] },
   { name: "sendBatch", impersonates: ["system"] },
   { name: "cancel", impersonates: ["system"] },
+  { name: "acknowledge", impersonates: ["system"] },
   { name: "checkMailing", impersonates: ["system"], hookOnly: true },
+  { name: "noteChange", impersonates: ["system"], hookOnly: true },
   { name: "checkRow", impersonates: ["system"], hookOnly: true },
   { name: "checkApproval", impersonates: ["system"], hookOnly: true },
 ];
 
 /**
  * Tasks: while a person has to act on a mailing, the module attaches `tasks:Task` to it with a
- * responsible role, as the carrier, and detaches it when the cause is gone: `approve`
- * (`massmail:approver`, no assignees) for a checked draft without failed rows, `rows_not_handed`
- * (`massmail:approver`, the dispatcher assigned) when every row is handed over and some failed.
- * The subject is `<task> · <detail>` and names nothing of the mailing's content.
+ * responsible role, as the carrier, and detaches it when the cause is gone: `check_needed`
+ * (`massmail:author`, the author assigned) for a loaded draft not checked since its last change,
+ * `rows_failed` (`massmail:author`, the author assigned) for a checked draft with failed rows,
+ * `approve` (`massmail:approver`, no assignees) for a checked draft without failed rows,
+ * `handover_stopped` (`massmail:approver`, the dispatcher assigned) while the generator rests,
+ * `rows_not_handed` (`massmail:approver`, the dispatcher assigned) when every row is handed over,
+ * some failed and nobody acknowledged them. The subject is `<task> · <detail>` and names nothing
+ * of the mailing's content. `noteChange` (after an update of a template or recipient attribute,
+ * or a link or unlink of the mailbox or letterhead, by anyone but the carrier) empties
+ * `renderedHash` of a checked draft and brings the task in step, in one write.
  *
  * The state of a mailing is the module's; an approved mailing is fixed, and one with a generator
  * is not deleted (see `checkMailing`). Rows
@@ -184,6 +202,11 @@ export const hooks: HookDef[] = [
   { type: "massmail:Mailing", on: "unlink", end: "mailbox", phase: "before", op: "checkMailing" },
   { type: "massmail:Mailing", on: "link", end: "letterhead", phase: "before", op: "checkMailing" },
   { type: "massmail:Mailing", on: "unlink", end: "letterhead", phase: "before", op: "checkMailing" },
+  { type: "massmail:Mailing", on: "update", phase: "after", op: "noteChange" },
+  { type: "massmail:Mailing", on: "link", end: "mailbox", phase: "after", op: "noteChange" },
+  { type: "massmail:Mailing", on: "unlink", end: "mailbox", phase: "after", op: "noteChange" },
+  { type: "massmail:Mailing", on: "link", end: "letterhead", phase: "after", op: "noteChange" },
+  { type: "massmail:Mailing", on: "unlink", end: "letterhead", phase: "after", op: "noteChange" },
   { type: "massmail:Delivery", on: "create", phase: "before", op: "checkRow" },
   { type: "massmail:Delivery", on: "update", phase: "before", op: "checkRow" },
   { type: "massmail:Delivery", on: "delete", phase: "before", op: "checkRow" },

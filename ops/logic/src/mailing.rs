@@ -1002,9 +1002,10 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let fp = fingerprint(&m, &inp, &sender(host, &m, false)?);
     let version = version_of(&m.view);
     let checked_seq = checked_of(&m.attrs);
-    // a change since the last batch: set the checked rows back first, from the last one checked
-    // down, a call of its own
-    if checked_seq > 0 && attr_str(&m.attrs, "renderedHash").is_some_and(|h| h != fp) {
+    // a change since the last batch (also one the hook `noteChange` saw, which empties the
+    // fingerprint): set the checked rows back first, from the last one checked down, a call of
+    // its own
+    if checked_seq > 0 && attr_str(&m.attrs, "renderedHash").as_deref() != Some(fp.as_str()) {
         let low = checked_seq.saturating_sub(RESET_BATCH as u64);
         let reset = rows_in(host, &id, low, checked_seq)?;
         let mut ops: Vec<Value> = reset
@@ -1096,7 +1097,9 @@ pub fn render_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     ops.push(json!({ "op": "update", "id": id, "types": { MAILING: state } }));
     order_expecting(host, &id, &version, ops)?;
     let mut out = json!({ "mailing": id, "rendered": ok, "failed": failed, "left": left });
-    if left == 0 {
+    // with the last row the task follows; before it, while a task of the module hangs (one that
+    // asked for a check gives way as soon as the check runs)
+    if left == 0 || task::holds_own(&m.view) {
         task::answer(&mut out, task::sync_task(host, &id)?);
     }
     Ok(out)
@@ -1223,6 +1226,21 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
             out["generatorState"] = st;
         }
         out["generator"] = json!(g);
+    }
+    // `rendering` is no state of its own any more: a draft whose check goes on
+    if status_of(a) == "rendering" {
+        out["status"] = json!("draft");
+    }
+    out["checkFailed"] = json!(a.get("checkFailed").and_then(Value::as_u64).unwrap_or(0));
+    out["failedRows"] = json!(a.get("failedRows").and_then(Value::as_u64).unwrap_or(0));
+    for k in ["failedAckAt", "handRestingSince"] {
+        if let Some(v) = attr_str(a, k) {
+            out[k] = json!(v);
+        }
+    }
+    // the task as the carrier sees it: the caller may not read tasks
+    if let Some(t) = host.get_as_system(&id).ok().and_then(|v| task::shown(&v)) {
+        out["task"] = t;
     }
     if mails {
         let mut by = Map::new();
@@ -1353,7 +1371,8 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = m.id.clone();
     let me = approver(host, &id)?;
     let st = status_of(&m.attrs);
-    if st != "draft" {
+    // `rendering` is a draft whose check went on in portions; the rows decide below
+    if st != "draft" && st != "rendering" {
         return Err(error(
             "massmail.not_approvable",
             "the mailing cannot be approved now",
@@ -1439,6 +1458,14 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "massmail.count_mismatch",
             "the number of mails is not the one you gave",
             json!({ "given": given, "rendered": rendered, "hint": "check the mailing again and give the current number" }),
+        ));
+    }
+    // a change the hook `noteChange` saw empties the fingerprint: the mails are not checked
+    if attr_str(&m.attrs, "renderedHash").is_none() {
+        return Err(error(
+            "massmail.changed",
+            "the mailing changed after its mails were checked, or they were never checked",
+            json!({ "id": id, "hint": "check the mails again (renderBatch until left is 0) and look at them" }),
         ));
     }
     let sender = sender(host, &m, false)?;
@@ -1555,6 +1582,8 @@ const STATE_ATTRS: &[&str] = &[
     "checkedSeq",
     "checkFailed",
     "failedRows",
+    "failedAckAt",
+    "handRestingSince",
     "taskDue",
 ];
 
@@ -1914,20 +1943,22 @@ fn may_cancel(host: &dyn Host, m: &Loaded) -> Result<bool, String> {
 /// `cancel {id}`: stops a mailing, in two steps.
 ///
 /// - **First call** (the mailing is not `cancelled`): only the mailing is written (`status =
-///   cancelled`), as the carrier at the version read (`version.changed` when a `sendBatch` wrote it
-///   meanwhile: call it again); its rows stay as they are, and the module `mail` is not called: the
-///   stop must always succeed, and a failed call would take it back. From then on `sendBatch` hands
-///   nothing over and `mail` takes no further mail of the mailing; mails already queued at `mail`
-///   keep going out until a further call cancels them. Answers `{mailing, status, handedSeq,
-///   more}`; `more` is true when the pointer `handedSeq` has moved or the mailing names a
-///   generator, which a further call removes.
+///   cancelled`), as the carrier at the version read (`version.changed` or `order.retry` when a
+///   `sendBatch` wrote it meanwhile: call it again); its rows stay as they are, its task too, and
+///   the module `mail` is not called: the stop must always succeed, and a failed call would take it
+///   back. From then on `sendBatch` hands nothing over and `mail` takes no further mail of the
+///   mailing; mails already queued at `mail` keep going out until a further call cancels them.
+///   Answers `{mailing, status, handedSeq, more}`; `more` is true when the pointer `handedSeq` has
+///   moved, the mailing names a generator, or a task of the module (or a part
+///   `massmail:Preparing`) hangs at it: a further call removes them.
 /// - **Every further call** (the mailing is `cancelled`): exactly one `mail:cancelCampaign
 ///   {mailbox, campaign}` in the caller's identity, which cancels up to 50 queued mails of the
-///   mailing; answers `{mailing, status, cancelled, more}`. Call it again while `more` is true,
-///   and on `version.changed`. When `mail` has nothing left (`more` false), the mailing's
-///   generator is removed and `generator` cleared (as the carrier), so that a generator resting
-///   after the stop does not stay behind. A mailing that was never approved has no mails at
-///   `mail`: the call answers `cancelled` 0 and `more` false without calling `mail`.
+///   mailing; when `mail` has nothing left (`more` false), the mailing's generator is removed and
+///   `generator` cleared (as the carrier), so that a generator resting after the stop does not
+///   stay behind. Then, read afresh, the task of the mailing is detached (as the carrier).
+///   Answers `{mailing, status, cancelled, more, task?}`. Call it again while `more` is true. A
+///   mailing that was never approved has no mails at `mail`: the call does not call `mail` and
+///   answers `cancelled` 0 and `more` false.
 ///
 /// While the mailing's generator runs, it does the second step by itself (`sendBatch`) and then
 /// removes itself. The caller needs write on the mailing or must be its `dispatcher`.
@@ -1940,9 +1971,10 @@ pub fn cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     if status_of(&m.attrs) == "cancelled" {
         if attr_str(&m.attrs, "dispatcher").is_none() {
-            return Ok(
-                json!({ "mailing": id, "status": "cancelled", "cancelled": 0, "more": false }),
-            );
+            let mut out =
+                json!({ "mailing": id, "status": "cancelled", "cancelled": 0, "more": false });
+            task::answer(&mut out, task::sync_task(host, &id)?);
+            return Ok(out);
         }
         return cancel_at_mail(host, &m);
     }
@@ -1950,9 +1982,157 @@ pub fn cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
         vec![json!({ "op": "update", "id": id, "types": { MAILING: { "status": "cancelled" } } })];
     order_expecting(host, &id, &version_of(&m.view), update)?;
     let handed = handed_of(&m.attrs);
-    // more: mails may be queued at mail, or a generator is left that only a further call removes
-    let more = handed > 0 || attr_str(&m.attrs, "generator").is_some();
+    // what is left for a further call: mails queued at mail, a generator, the task or the part
+    // of the preparation, which only a further call takes off; read as the carrier, which sees them
+    let seen = host.get_as_system(&id).unwrap_or(Value::Null);
+    let parts_left = task::holds_own(&seen)
+        || seen["parts"].as_array().is_some_and(|p| {
+            p.iter()
+                .any(|x| x.get("type").and_then(Value::as_str) == Some(task::PREPARING))
+        });
+    let more = handed > 0 || attr_str(&m.attrs, "generator").is_some() || parts_left;
     Ok(json!({ "mailing": id, "status": "cancelled", "handedSeq": handed, "more": more }))
+}
+
+/// `acknowledge {id}`: the dispatcher, or someone who may write the mailing, accepts the rows that
+/// failed at the hand-over. Only at an approved mailing whose every row is handed over
+/// (`handedSeq = rows`), with `failedRows > 0` and no `failedAckAt` yet: writes `failedAckAt` (as
+/// the carrier, at the version read), which ends the task `rows_not_handed`, and answers
+/// `{mailing, acknowledged: true, task?}`. Anything else writes nothing and answers
+/// `acknowledged: false`. A task with a role cannot be closed in the lists of `tasks`; this is the
+/// way to end it.
+pub fn acknowledge(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = id_param(params, "give the id of the mailing")?;
+    let seen = host.get(&id).map_err(|_| not_a_mailing(&id))?;
+    let a = part(&seen, MAILING)
+        .cloned()
+        .ok_or_else(|| not_a_mailing(&id))?;
+    let id = seen
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&id)
+        .to_string();
+    let dispatcher = attr_str(&a, "dispatcher").as_deref() == Some(host.me().as_str());
+    if !dispatcher && !host.may(&id, "write@massmail:Mailing")? {
+        return Err(error(
+            "rights.denied",
+            "you may not acknowledge the failed rows of this mailing",
+            json!({ "id": id, "hint": "the person who approved it, or someone who may write it, acknowledges" }),
+        ));
+    }
+    // read afresh as the carrier right before the write
+    let view = host.get_as_system(&id).map_err(|_| not_a_mailing(&id))?;
+    let a = part(&view, MAILING)
+        .cloned()
+        .ok_or_else(|| not_a_mailing(&id))?;
+    let rows = a.get("rows").and_then(Value::as_u64).unwrap_or(0);
+    let open = status_of(&a) == "approved"
+        && rows > 0
+        && handed_of(&a) >= rows
+        && a.get("failedRows").and_then(Value::as_u64).unwrap_or(0) > 0
+        && attr_str(&a, "failedAckAt").is_none();
+    if !open {
+        return Ok(json!({ "mailing": id, "acknowledged": false }));
+    }
+    let ops = vec![
+        json!({ "op": "update", "id": id, "types": { MAILING: { "failedAckAt": stamp(host.now()) } } }),
+    ];
+    order_expecting(host, &id, &version_of(&view), ops)?;
+    let mut out = json!({ "mailing": id, "acknowledged": true });
+    task::answer(&mut out, task::sync_task(host, &id)?);
+    Ok(out)
+}
+
+/// Whether a change of this attribute of a mailing makes the check of its mails invalid: every
+/// template and recipient attribute the fingerprint holds (all of `createMailing`'s but `name` and
+/// `fourEyes`).
+fn invalidates(k: &str) -> bool {
+    !matches!(k, "name" | "fourEyes") && TEMPLATE_ATTRS.iter().any(|(a, _)| *a == k)
+}
+
+/// `noteChange` (hook, `hookOnly`, phase `after` of `update` of `massmail:Mailing` and of `link`
+/// and `unlink` of its ends `mailbox` and `letterhead`): a change of a checked draft makes its
+/// check invalid at once, so that the task `approve` gives way to `check_needed` for the author.
+///
+/// - The carrier `system` passes (the module's own writes), and so do values under `tasks:Task`
+///   and `massmail:Preparing`, which are not the mailing's.
+/// - Someone else changes a template or recipient attribute, the mailbox or the letterhead of a
+///   draft (also `rendering`) whose `renderedHash` is set: in one order as the carrier, at the
+///   version read right before, `renderedHash` is emptied (`rendering` becomes `draft`) and the
+///   task brought in step. The next check starts over.
+/// - Someone switches `fourEyes` without such a change: only the task is brought in step (its
+///   subject names `four-eyes`).
+///
+/// It reads the state first and writes at most once per order: a second change in the same order
+/// finds the fingerprint empty. It checks nothing again itself. Changes of assets, of the
+/// letterhead's own values or of the mailbox's sender address do not reach it; `approve` finds
+/// them by the fingerprint (`massmail.changed`).
+pub fn note_change(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    if host.is_system()? {
+        return Ok(json!({}));
+    }
+    let id = str_param(params, "id").unwrap_or_default();
+    if id.is_empty() {
+        return Ok(json!({}));
+    }
+    let (relevant, four_eyes) = match params.get("on").and_then(Value::as_str) {
+        Some("update") => {
+            let (values, _) = mailing_values(params.get("op").unwrap_or(&Value::Null));
+            (
+                values.iter().any(|(k, _)| invalidates(k)),
+                values.iter().any(|(k, _)| k == "fourEyes"),
+            )
+        }
+        // declared for the ends `mailbox` and `letterhead` only
+        Some("link" | "unlink") => (true, false),
+        _ => (false, false),
+    };
+    if !relevant && !four_eyes {
+        return Ok(json!({}));
+    }
+    let view = match host.get_as_system(&id) {
+        Ok(v) => v,
+        Err(e) if e.contains("object.not_found") => return Ok(json!({})),
+        Err(e) => return Err(e),
+    };
+    let Some(a) = part(&view, MAILING) else {
+        return Ok(json!({}));
+    };
+    let status = status_of(a);
+    if status != "draft" && status != "rendering" {
+        return Ok(json!({}));
+    }
+    if !relevant || attr_str(a, "renderedHash").is_none() {
+        // nothing checked to invalidate: the task follows the values as they are
+        let mut out = json!({});
+        task::answer(&mut out, task::sync_task(host, &id)?);
+        return Ok(out);
+    }
+    let mut values = json!({ "renderedHash": null });
+    if status == "rendering" {
+        values["status"] = json!("draft");
+    }
+    // the mailing as it will be after this write, for the task
+    let mut next = view.clone();
+    if let Some(attrs) = next["parts"]
+        .as_array_mut()
+        .and_then(|ps| {
+            ps.iter_mut()
+                .find(|p| p.get("type").and_then(Value::as_str) == Some(MAILING))
+        })
+        .and_then(|p| p["attributes"].as_object_mut())
+    {
+        attrs.remove("renderedHash");
+        attrs.insert("status".into(), json!("draft"));
+    }
+    let (task_ops, outcome) = task::plan(host, &id, &next, task::ATTACH_IN_ORDER);
+    let mut ops = vec![json!({ "op": "update", "id": id, "types": { MAILING: values } })];
+    ops.extend(task_ops);
+    order_expecting(host, &id, &version_of(&view), ops)?;
+    let mut out = json!({ "invalidated": true });
+    task::answer(&mut out, outcome);
+    Ok(out)
 }
 
 /// The `error_id` of an error, if it is one of JSON.
@@ -1981,19 +2161,26 @@ pub(crate) fn remove_generator(host: &dyn Host, a: &Map<String, Value>) -> Resul
 /// The second step of a stop, for a further `cancel` and for `sendBatch` at a cancelled mailing:
 /// one `mail:cancelCampaign {mailbox, campaign}` in the caller's identity; when `mail` has
 /// nothing left (`more` false), the mailing's generator is removed and `generator` cleared, as the
-/// carrier at the version of the mailing read. Answers `{mailing, status, cancelled, more}`.
+/// carrier at the version of the mailing read **after** the call. Then the task of the mailing
+/// follows (detached: a cancelled mailing wants none). Answers `{mailing, status, cancelled, more,
+/// task?}`.
 pub(crate) fn cancel_at_mail(host: &dyn Host, m: &Loaded) -> Result<Value, String> {
     let r = host.call(
         "mail:cancelCampaign",
         &json!({ "mailbox": m.mailbox, "campaign": m.id }),
     )?;
-    let out = cancelled_answer(&m.id, &r)?;
+    let mut out = cancelled_answer(&m.id, &r)?;
     if out["more"] == json!(false) && remove_generator(host, &m.attrs)? {
+        // `mail` may have written the mailing meanwhile: the version from before the call is stale
+        let now = host
+            .get_as_system(&m.id)
+            .map_err(|_| not_a_mailing(&m.id))?;
         let clear = vec![
             json!({ "op": "update", "id": m.id, "types": { MAILING: { "generator": null } } }),
         ];
-        order_expecting(host, &m.id, &version_of(&m.view), clear)?;
+        order_expecting(host, &m.id, &version_of(&now), clear)?;
     }
+    task::answer(&mut out, task::sync_task(host, &m.id)?);
     Ok(out)
 }
 

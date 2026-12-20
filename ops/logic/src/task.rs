@@ -6,14 +6,26 @@
 //! attaches, writes or detaches; it runs after every write that changes that state. The task is a
 //! notice, never a condition: no operation checks whether a task hangs.
 //!
+//! The first state that applies counts ("draft" includes the status `rendering`):
+//!
 //! | state | mailing | `role` | `assignees` | `subject` |
 //! |---|---|---|---|---|
-//! | `approve` | draft, every row checked, none failed | `massmail:approver` | none | `approve · <rows>` (` · four-eyes`) |
+//! | none | `cancelled` | | | |
+//! | none | draft with a part `massmail:Preparing` | | | |
+//! | `check_needed` | draft, every row loaded (`loaded = rows > 0`), `renderedHash` empty | `massmail:author` | `createdBy` | `check_needed` |
+//! | `rows_failed` | draft, every row checked, `checkFailed > 0` | `massmail:author` | `createdBy` | `rows_failed · <checkFailed>/<rows>` |
+//! | `approve` | draft, every row checked, `checkFailed = 0` | `massmail:approver` | none | `approve · <rows>` (` · four-eyes`) |
+//! | `handover_stopped` | approved, `handRestingSince` set | `massmail:approver` | the `dispatcher` | `handover_stopped · <handRestingSince>` |
 //! | `rows_not_handed` | approved, every row handed over, `failedRows > 0`, `failedAckAt` empty | `massmail:approver` | the `dispatcher` | `rows_not_handed · <failedRows>/<rows>` |
+//! | none | anything else | | | |
+//!
+//! "Every row checked" is: `rows > 0`, `loaded = rows`, `checkedSeq = rows`, `renderedHash` set,
+//! `checkFailed` set, no part `massmail:Preparing`. A missing `checkFailed` (a mailing checked
+//! before the count existed) counts as not checked completely: no task on suspicion.
 //!
 //! The subject carries no sentence and nothing from the mailing (no name, no mail subject, no
-//! address): only the key of the state and a number. People who may read tasks but not the mailing
-//! see it too.
+//! address, no value of the list): only the key of the state and a number, a time (UTC, RFC 3339)
+//! or a code. People who may read tasks but not the mailing see it too.
 //!
 //! **What the module writes.** On attaching: `subject`, `status: "open"`, `role`, `origin:
 //! "massmail"`, every other attribute of the task named empty (an earlier part of the type may
@@ -30,7 +42,9 @@
 //!
 //! **One write, from a fresh read.** [`sync_task`] reads the mailing as the carrier immediately
 //! before its own order and writes with `expectVersions` on that version: of two syncs at the same
-//! time only one attaches, the other fails with `version.changed` and is repeated.
+//! time only one attaches. The other fails, and its order with it: with `version.changed` when it
+//! read the older version, with `order.retry` when the kernel (0.12.8) finds the object written by
+//! an order that committed while this one waited. Both mean: repeat the operation.
 //!
 //! **Where the task is attached.** With [`ATTACH_IN_ORDER`] true the operation attaches the task
 //! itself, as the carrier. With it false no operation writes a `role`: where a task would be
@@ -40,7 +54,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::mailing::{order_expecting, status_of, version_of};
-use crate::{Host, MAILING, attr_str, error, part, refs};
+use crate::{Host, MAILING, attr_str, error, part, refs, stamp};
 
 /// The type of a task part, of the module `tasks`.
 pub const TASK: &str = "tasks:Task";
@@ -83,7 +97,10 @@ pub const TASK_ENDS: [&str; 4] = ["assignees", "escalateTo", "concerns", "editor
 /// A state of a mailing that wants a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
+    CheckNeeded,
+    RowsFailed,
     Approve,
+    HandoverStopped,
     RowsNotHanded,
 }
 
@@ -91,14 +108,18 @@ impl State {
     /// The key of the state, as in `subject` and `taskDue`.
     pub fn key(self) -> &'static str {
         match self {
+            State::CheckNeeded => "check_needed",
+            State::RowsFailed => "rows_failed",
             State::Approve => "approve",
+            State::HandoverStopped => "handover_stopped",
             State::RowsNotHanded => "rows_not_handed",
         }
     }
-    /// The responsible role.
+    /// The responsible role: the author prepares, the approver approves and hands over.
     pub fn role(self) -> &'static str {
         match self {
-            State::Approve | State::RowsNotHanded => ROLE_APPROVER,
+            State::CheckNeeded | State::RowsFailed => ROLE_AUTHOR,
+            State::Approve | State::HandoverStopped | State::RowsNotHanded => ROLE_APPROVER,
         }
     }
 }
@@ -156,36 +177,70 @@ fn checked_completely(view: &Value, a: &Map<String, Value>) -> Option<u64> {
     (done && a.get("checkFailed").is_some_and(|v| v.is_u64())).then_some(rows)
 }
 
-/// The task the mailing as read (`view`) should have, or none.
+/// A time as the subject names it: UTC, RFC 3339 with seconds; a value that is no time as it is.
+fn utc(s: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|t| stamp(t.with_timezone(&chrono::Utc)))
+        .unwrap_or_else(|_| s.to_string())
+}
+
+fn want(state: State, details: &[String], assignees: Option<String>) -> Option<Wanted> {
+    Some(Wanted {
+        state,
+        subject: subject(state, details),
+        assignees: assignees.into_iter().collect(),
+    })
+}
+
+/// The task the mailing as read (`view`) should have, or none: the first state of the table in
+/// the module's documentation that applies.
 pub fn wanted(view: &Value) -> Option<Wanted> {
     let a = part(view, MAILING)?;
     match status_of(a).as_str() {
         "draft" | "rendering" => {
-            let rows = checked_completely(view, a)?;
-            if int(a, "checkFailed") != Some(0) {
+            // while the list is being prepared, nobody has to act yet
+            if has_part(view, PREPARING) {
                 return None;
             }
-            let mut details = vec![rows.to_string()];
-            if a.get("fourEyes").and_then(Value::as_bool) == Some(true) {
-                details.push("four-eyes".into());
+            let author = attr_str(a, "createdBy");
+            let rows = int(a, "rows").filter(|r| *r > 0)?;
+            if int(a, "loaded").unwrap_or(rows) != rows {
+                return None;
             }
-            Some(Wanted {
-                state: State::Approve,
-                subject: subject(State::Approve, &details),
-                assignees: vec![],
-            })
+            if attr_str(a, "renderedHash").is_none() {
+                return want(State::CheckNeeded, &[], author);
+            }
+            let rows = checked_completely(view, a)?;
+            match int(a, "checkFailed") {
+                Some(0) => {
+                    let mut details = vec![rows.to_string()];
+                    if a.get("fourEyes").and_then(Value::as_bool) == Some(true) {
+                        details.push("four-eyes".into());
+                    }
+                    want(State::Approve, &details, None)
+                }
+                Some(n) => want(State::RowsFailed, &[format!("{n}/{rows}")], author),
+                None => None,
+            }
         }
         "approved" => {
             let rows = int(a, "rows").filter(|r| *r > 0)?;
+            let dispatcher = attr_str(a, "dispatcher");
+            if let Some(since) = attr_str(a, "handRestingSince") {
+                return want(State::HandoverStopped, &[utc(&since)], dispatcher);
+            }
             let failed = int(a, "failedRows").unwrap_or(0);
             let open = int(a, "handedSeq").unwrap_or(0) >= rows
                 && failed > 0
                 && attr_str(a, "failedAckAt").is_none();
-            open.then(|| Wanted {
-                state: State::RowsNotHanded,
-                subject: subject(State::RowsNotHanded, &[format!("{failed}/{rows}")]),
-                assignees: attr_str(a, "dispatcher").into_iter().collect(),
-            })
+            if open {
+                return want(
+                    State::RowsNotHanded,
+                    &[format!("{failed}/{rows}")],
+                    dispatcher,
+                );
+            }
+            None
         }
         _ => None,
     }
@@ -229,6 +284,24 @@ pub fn held(view: &Value) -> Held {
         status: s("status"),
         assignees: refs(view, "assignees"),
     }
+}
+
+/// Whether a task of the module hangs at the mailing as read: one the module writes, or one it
+/// leaves for its structure.
+pub fn holds_own(view: &Value) -> bool {
+    matches!(held(view), Held::Ours { .. } | Held::Blocked)
+}
+
+/// The module's task at the mailing as read, as `progress` shows it: `{state, subject}`, the
+/// state being the key the subject starts with.
+pub fn shown(view: &Value) -> Option<Value> {
+    if !holds_own(view) {
+        return None;
+    }
+    let a = part(view, TASK)?;
+    let subject = attr_str(a, "subject").unwrap_or_default();
+    let state = subject.split(" · ").next().unwrap_or_default().to_string();
+    Some(json!({ "state": state, "subject": subject, "role": attr_str(a, "role") }))
 }
 
 /// What a sync did, for counts and answers.

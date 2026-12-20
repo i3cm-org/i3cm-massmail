@@ -19,7 +19,10 @@
 //!   order (the carrier for `order_as_system`), and a refusal aborts the order. Hooks of the phase
 //!   `commit` ([`Fake::commit_hook`]) run once per hook and object at the end of a job, in the
 //!   identity of the job, with the events of the object as `triggers`; a refusal undoes the job.
-//!   Without a registered hook none runs.
+//!   Without a registered hook none runs. Hooks of the phase `after` ([`Fake::after_hook`]) run
+//!   for `create`, `update`, `link` and `unlink` once the order is applied, in the identity of the
+//!   order, with `{phase, on, type, id, op}` (and `end` for a link); they may write in orders of
+//!   their own, and a refusal aborts the order.
 //! - **Side effects:** [`Fake::during_call`] lets the next `call` of an operation change the
 //!   kernel first, as a second order running at the same time would.
 //! - **Subtypes:** [`Fake::subtype`] declares a type that extends another. As in the kernel, values
@@ -193,7 +196,14 @@ pub(crate) struct Fake {
     pub commit_checks_role: RefCell<bool>,
     /// Objects whose task `role` the running job wrote, with the role.
     role_writes: RefCell<Vec<(String, String)>>,
+    /// `after` hooks: type, event (`create`, `update`, `link`, `unlink`), end of a link, handler.
+    after_hooks: RefCell<Vec<AfterHook>>,
+    /// Every call of an `after` hook: event, id.
+    pub after_calls: RefCell<Vec<(String, String)>>,
 }
+
+/// An `after` hook: type, event, end of a link, handler.
+type AfterHook = (String, String, Option<String>, HookFn);
 
 /// A change of the kernel made while a call runs.
 pub(crate) type SideEffect = Box<dyn Fn(&Fake)>;
@@ -272,6 +282,8 @@ impl Fake {
             denied_system: RefCell::new(vec![]),
             commit_checks_role: RefCell::new(false),
             role_writes: RefCell::new(vec![]),
+            after_hooks: RefCell::new(vec![]),
+            after_calls: RefCell::new(vec![]),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -518,6 +530,98 @@ impl Fake {
         self.hooks.borrow_mut().push((t.into(), on.into(), f));
     }
 
+    /// Register an `after` hook on `create`, `update`, `link` or `unlink` (with the end) of type `t`.
+    pub fn after_hook(&self, t: &str, on: &str, end: Option<&str>, f: HookFn) {
+        self.after_hooks
+            .borrow_mut()
+            .push((t.into(), on.into(), end.map(String::from), f));
+    }
+
+    /// The `after` hooks of an applied order, operation by operation, in the identity of the
+    /// order; `names` resolves the local names of objects created in it.
+    fn run_after_hooks(
+        &self,
+        system: bool,
+        list: &[Value],
+        names: &Map<String, Value>,
+    ) -> Result<(), String> {
+        let hooks = self.after_hooks.borrow().clone();
+        if hooks.is_empty() {
+            return Ok(());
+        }
+        let resolve = |s: &str| {
+            names
+                .get(s)
+                .and_then(Value::as_str)
+                .unwrap_or(s)
+                .to_string()
+        };
+        let types_of = |id: &str| -> Vec<String> {
+            self.k
+                .borrow()
+                .objects
+                .get(id)
+                .map(|o| o.parts.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        for op in list {
+            let (on, id, end) = match op["op"].as_str().unwrap_or_default() {
+                "create" => (
+                    "create",
+                    resolve(op["ref"].as_str().unwrap_or_default()),
+                    None,
+                ),
+                "attach" => (
+                    "create",
+                    resolve(op["id"].as_str().unwrap_or_default()),
+                    None,
+                ),
+                "update" => (
+                    "update",
+                    resolve(op["id"].as_str().unwrap_or_default()),
+                    None,
+                ),
+                "link" => {
+                    let (end, _) = end_of(op["reference"].as_str().unwrap_or_default());
+                    let end = end.to_string();
+                    (
+                        "link",
+                        resolve(op["from"].as_str().unwrap_or_default()),
+                        Some(end),
+                    )
+                }
+                "unlink" => (
+                    "unlink",
+                    resolve(op["id"].as_str().unwrap_or_default()),
+                    op["end"].as_str().map(String::from),
+                ),
+                _ => continue,
+            };
+            let types = types_of(&id);
+            for (t, hon, hend, f) in &hooks {
+                if hon != on || !types.contains(t) || (hend.is_some() && *hend != end) {
+                    continue;
+                }
+                self.after_calls
+                    .borrow_mut()
+                    .push((on.to_string(), id.clone()));
+                let caller = self.me();
+                if system {
+                    *self.me.borrow_mut() = CARRIER.into();
+                }
+                let mut p =
+                    json!({ "phase": "after", "on": on, "type": t, "id": id, "op": hook_op(op) });
+                if let Some(e) = &end {
+                    p["end"] = json!(e);
+                }
+                let r = f(self, &p);
+                *self.me.borrow_mut() = caller;
+                r?;
+            }
+        }
+        Ok(())
+    }
+
     /// Register a `commit` hook on `create`, `update` or `delete` of type `t`.
     pub fn commit_hook(&self, t: &str, on: &str, f: HookFn) {
         self.commit_hooks
@@ -730,7 +834,11 @@ impl Fake {
         let r = self
             .run_hooks(system, ops)
             .and_then(|()| self.apply_inner(system, ops))
-            .and_then(|v| self.tasks_rules(system, &list).map(|()| v));
+            .and_then(|v| self.tasks_rules(system, &list).map(|()| v))
+            .and_then(|v| {
+                let names = v.as_object().cloned().unwrap_or_default();
+                self.run_after_hooks(system, &list, &names).map(|()| v)
+            });
         if r.is_err() {
             // a refused order writes nothing (the job is undone as well)
             self.k.borrow_mut().objects = before;
