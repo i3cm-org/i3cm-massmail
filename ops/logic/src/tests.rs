@@ -5254,7 +5254,7 @@ fn acknowledge_ends_the_task_of_rows_not_handed() {
     );
 }
 
-// Section 5.4 no. 7: a sendBatch that moves the pointer clears a resting time that was found.
+// A sendBatch that moves the pointer clears a resting time that was found.
 #[test]
 fn a_moving_hand_over_clears_the_resting_time() {
     let h = Fake::new();
@@ -5366,7 +5366,7 @@ fn progress_shows_the_task_and_the_new_counts() {
     );
 }
 
-// The declaration of step 2a: acknowledge, noteChange after update, link and unlink, the new
+// The declaration of tasks at a mailing: acknowledge, noteChange after update, link and unlink, the new
 // attributes.
 #[test]
 fn the_declaration_has_acknowledge_and_note_change() {
@@ -5808,4 +5808,105 @@ fn watch_writes_without_versions_and_fails_whole() {
     let e = h.job(|h| watch::watch(h, &json!({}))).unwrap_err();
     assert_eq!(err_id(&e), "massmail.module_only");
     assert_eq!(ids.len(), 3);
+}
+
+// The first cancel: a read after its write that fails says `more`, so that the caller calls again
+// and nothing is left behind unseen; the stop itself stands.
+#[test]
+fn a_first_cancel_that_cannot_read_again_says_more() {
+    let h = Fake::new();
+    let id = with_list(&h, &mailing_params(), &list_of(2));
+    h.system_get_errors
+        .borrow_mut()
+        .insert(id.clone(), kernel_error("tenant.busy"));
+    let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(
+        (r["status"].as_str(), r["more"].as_bool()),
+        (Some("cancelled"), Some(true)),
+        "{r}"
+    );
+    assert_eq!(h.attrs(&id, MAILING)["status"], "cancelled");
+    h.system_get_errors.borrow_mut().clear();
+    let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(r["more"], false, "{r}");
+}
+
+// A task of the module in a structure (`parent`) is left at a stop: the first cancel says `more`,
+// the further cancel answers `blocked` and leaves it.
+#[test]
+fn cancel_leaves_a_blocked_task() {
+    let h = Fake::new();
+    let id = with_list(&h, &mailing_params(), &list_of(2));
+    render_batch(&h, &json!({ "id": id })).unwrap();
+    h.k.borrow_mut()
+        .objects
+        .get_mut(&id)
+        .unwrap()
+        .refs
+        .insert("parent".into(), vec!["mb1".into()]);
+    let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(r["more"], true, "{r}");
+    let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(
+        (r["more"].as_bool(), r["task"].as_str()),
+        (Some(false), Some("blocked")),
+        "{r}"
+    );
+    assert_eq!(task_of(&h, &id).unwrap()["subject"], "approve · 2");
+}
+
+// noteChange at a mailing that carries someone else's task part: only the fingerprint is
+// emptied, the task part is not written.
+#[test]
+fn note_change_with_a_foreign_task_writes_only_the_fingerprint() {
+    let h = Fake::new();
+    mailing_hooks(&h);
+    let id = with_list(&h, &mailing_params(), &list_of(2));
+    h.k.borrow_mut().objects.get_mut(&id).unwrap().parts.insert(
+        TASK.into(),
+        json!({ "subject": "mine", "status": "open" })
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    assert!(h.attrs(&id, MAILING)["renderedHash"].is_string());
+    let n = h.k.borrow().orders.len();
+    h.job(|h| {
+        h.order(&json!([{ "op": "update", "id": id, "types": { MAILING: { "body": "Hallo {{ vorname }}" } } }]))
+    })
+    .unwrap();
+    let sys = system_orders_since(&h, n);
+    assert_eq!(sys.len(), 1, "{sys:?}");
+    let ops = sys[0]["ops"].as_array().unwrap();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(ops[0]["types"][MAILING]["renderedHash"], Value::Null);
+    assert!(empty(&h, &id, "renderedHash"));
+    assert_eq!(task_of(&h, &id).unwrap()["subject"], "mine");
+}
+
+// noteChange that loses a race (its write as the carrier meets a concurrent order) undoes the
+// author's save; repeated, the save goes through.
+#[test]
+fn a_note_change_that_loses_a_race_undoes_the_save() {
+    let h = Fake::new();
+    mailing_hooks(&h);
+    let id = with_list(&h, &mailing_params(), &list_of(2));
+    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    let before = h.attrs(&id, MAILING);
+    let save = |h: &Fake| {
+        h.job(|h| {
+            h.order(&json!([{ "op": "update", "id": id, "types": { MAILING: { "body": "Hallo {{ vorname }}" } } }]))
+        })
+    };
+    h.system_order_errors
+        .borrow_mut()
+        .push_back(kernel_error("order.retry"));
+    let e = save(&h).unwrap_err();
+    assert_eq!(err_id(&e), "order.retry");
+    assert_eq!(h.attrs(&id, MAILING), before);
+    save(&h).unwrap();
+    assert_eq!(h.attrs(&id, MAILING)["body"], "Hallo {{ vorname }}");
+    assert!(empty(&h, &id, "renderedHash"));
+    assert_eq!(task_of(&h, &id).unwrap()["subject"], "check_needed");
 }

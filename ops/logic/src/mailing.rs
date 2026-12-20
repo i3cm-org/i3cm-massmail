@@ -1953,7 +1953,8 @@ fn may_cancel(host: &dyn Host, m: &Loaded) -> Result<bool, String> {
 ///   mailing; mails already queued at `mail` keep going out until a further call cancels them.
 ///   Answers `{mailing, status, handedSeq, more}`; `more` is true when the pointer `handedSeq` has
 ///   moved, the mailing names a generator, or a task of the module (or a part
-///   `massmail:Preparing`) hangs at it: a further call removes them.
+///   `massmail:Preparing`, a type reserved for a later version) hangs at it, or the mailing
+///   cannot be read again after the write: a further call removes them.
 /// - **Every further call** (the mailing is `cancelled`): exactly one `mail:cancelCampaign
 ///   {mailbox, campaign}` in the caller's identity, which cancels up to 50 queued mails of the
 ///   mailing; when `mail` has nothing left (`more` false), the mailing's generator is removed and
@@ -1987,13 +1988,18 @@ pub fn cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
     order_expecting(host, &id, &version_of(&m.view), update)?;
     let handed = handed_of(&m.attrs);
     // what is left for a further call: mails queued at mail, a generator, the task or the part
-    // of the preparation, which only a further call takes off; read as the carrier, which sees them
-    let seen = host.get_as_system(&id).unwrap_or(Value::Null);
-    let parts_left = task::holds_own(&seen)
-        || seen["parts"].as_array().is_some_and(|p| {
-            p.iter()
-                .any(|x| x.get("type").and_then(Value::as_str) == Some(task::PREPARING))
-        });
+    // of the preparation, which only a further call takes off; read as the carrier, which sees
+    // them. A read that fails says "more": the stop stands, and a further call finds out
+    let parts_left = match host.get_as_system(&id) {
+        Ok(seen) => {
+            task::holds_own(&seen)
+                || seen["parts"].as_array().is_some_and(|p| {
+                    p.iter()
+                        .any(|x| x.get("type").and_then(Value::as_str) == Some(task::PREPARING))
+                })
+        }
+        Err(_) => true,
+    };
     let more = handed > 0 || attr_str(&m.attrs, "generator").is_some() || parts_left;
     Ok(json!({ "mailing": id, "status": "cancelled", "handedSeq": handed, "more": more }))
 }
@@ -2061,7 +2067,7 @@ fn invalidates(k: &str) -> bool {
 /// check invalid at once, so that the task `approve` gives way to `check_needed` for the author.
 ///
 /// - The carrier `system` passes (the module's own writes), and so do values under `tasks:Task`
-///   and `massmail:Preparing`, which are not the mailing's.
+///   and `massmail:Preparing` (a type reserved for a later version), which are not the mailing's.
 /// - Someone else changes a template or recipient attribute, the mailbox or the letterhead of a
 ///   draft (also `rendering`) whose `renderedHash` is set: in one order as the carrier, at the
 ///   version read right before, `renderedHash` is emptied (`rendering` becomes `draft`) and the
