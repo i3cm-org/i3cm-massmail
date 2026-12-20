@@ -12,7 +12,7 @@ import type {
  * task the module attaches to a mailing while a person has to act on it (`tasks:Task` with the
  * role `massmail:approver`). Kernel 0.12.8 or later.
  */
-export const module = { name: "massmail", requires: ["base", "mail", "tasks"], version: "0.2.0", minKernel: "0.12.8" };
+export const module = { name: "massmail", requires: ["base", "mail", "tasks"], version: "0.3.0", minKernel: "0.12.8" };
 export const rooms: string[] = ["massmail"];
 
 /**
@@ -112,21 +112,20 @@ export const filters: Record<string, FilterDef> = {
  * - `createMailing {name, mailbox, subject, body, letterhead?, room?, …}`: a mailing in `draft`;
  *   checks the template, the letterhead and the sender address first; returns `{mailing, fields}`
  *   (the columns the template uses). `onBehalfOf` is refused; `maxMailSizeKb` is 1 to 2048;
- * - `loadRecipients {id, upload?, filename?, mediaType?, format?, delimiter?, sheet?}`: loads the
- *   list in portions of at most 40 rows per call; call until `left` is 0. The first call (with
- *   `upload`) reads the whole list (CSV, XLSX, ODS, JSON; at most 2000 rows), checks columns and
- *   addresses of every row, stores it as the mailing's content and keeps its reading options and
- *   column settings (`listOptions`); every call creates the next `pending` rows (system), numbered
- *   by `seq`: rows naming no file first, then by the file they name, then by line;
+ * - `loadRecipients {id, upload, filename?, mediaType?, format?, delimiter?, sheet?}`: takes a
+ *   list in with one call; refuses only what the caller can mend: no `upload`
+ *   (`massmail.bad_params`), no right, no draft, rows created already (`massmail.already_loaded`).
+ *   Stores the list as the mailing's content (caller) and keeps the SHA-256 the kernel names
+ *   (`listSha256`) and the reading options (`listOptions`) (system). A list of at most 25 rows and
+ *   256 KiB is read, loaded and checked within the call (system); any other list gets the part
+ *   `massmail:Preparing` (system), and a final error of a small list is recorded in its error
+ *   state. An error of the list is no refusal. Rows are numbered by `seq`: rows naming no file
+ *   first, then by the file they name, then by line. Answers `{mailing, prepare, task?}`;
  * - `preview {id, line? | row?}`: the mail of one row as it would be handed to `mail`
  *   (`subject`, `html`, `text`, `images`, `to`, `cc`, `bcc`, `attachments`, `size`, `warnings`);
  *   stores nothing;
- * - `renderBatch {id, limit?}`: checks the next rows after `checkedSeq`, up to `limit` (25, also
- *   the most), and records the result at each, no message (system); call until `left` is 0;
- *   after a change of the mailing a call first only sets up to 50 checked rows back to `pending`
- *   (`restarted`, `left` the rows still to check); counts the rows that failed in `checkFailed`;
- *   with the last row, after a restart, and while a task of the module hangs, brings the task
- *   of the mailing in step (system); an empty `renderedHash` counts as a change;
+ * - `renderBatch`: gone; answers `massmail.unknown_operation` with a hint naming `prepare` and
+ *   `stepPrepare`;
  * - `prepare {id}`: by a writer of a draft with a list (`listSha256`, else `massmail.no_rows`):
  *   asks for its preparation, or takes it up again after its error state; up to 25 loaded rows are
  *   checked within the call, else the part `massmail:Preparing` is attached (system); answers
@@ -145,9 +144,8 @@ export const filters: Record<string, FilterDef> = {
  *   `dispatcher`, `generator` and its `generatorState`, `checkFailed`, `failedRows`,
  *   `failedAckAt`, `handRestingSince`, the task of the module (`task`) and the preparation
  *   (`prepare`: `state` `none`, `needed`, `working`, `waiting` or `failed`, `phase`, `since`,
- *   `tries`, `retryAfter`, `error`); `rendering` shows as
- *   `draft`; with `mails: true` also the mails of
- *   the mailing at `mail` by `sendStatus`, counted in the caller's identity;
+ *   `tries`, `retryAfter`, `error`); `rendering` shows as `draft`; with `mails: true` also the
+ *   mails of the mailing at `mail` by `sendStatus`, counted in the caller's identity;
  * - `approve {id, count, autoSend?}`: only when the list is loaded, all rows are checked, none
  *   failed, nothing changed, `fromName` and `replyTo` are values `mail` takes, `count` is their
  *   number, the mailbox has a sender address and the caller may create mails at the mailbox
@@ -224,7 +222,7 @@ export const operations: OperationDef[] = [
   { name: "createMailing" },
   { name: "loadRecipients", impersonates: ["system"] },
   { name: "preview" },
-  { name: "renderBatch", impersonates: ["system"] },
+  { name: "renderBatch" },
   { name: "progress", impersonates: ["system"] },
   { name: "approve", impersonates: ["system"] },
   { name: "sendBatch", impersonates: ["system"] },

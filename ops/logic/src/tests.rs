@@ -26,19 +26,72 @@ fn mailing_params() -> Value {
 
 const HEADER: &str = "to;cc;vorname;nachname;funktion;datum";
 
-/// A mailing created with `params` and the list `csv` loaded completely (as many calls of
-/// `loadRecipients` as it takes).
+/// A mailing created with `params` and the list `csv` taken in without the short way (its content
+/// named larger than 256 KiB), then its rows created by portions of the preparation: loaded
+/// completely, not checked yet, the part `massmail:Preparing` still at the mailing. A list with a
+/// final error stays in that error state.
 fn with_list(h: &Fake, params: &Value, csv: &str) -> String {
     let id = create_mailing(h, params).unwrap()["mailing"]
         .as_str()
         .unwrap()
         .to_string();
-    let up = h.upload(csv.as_bytes());
-    let mut r = load_recipients(h, &json!({ "id": id, "upload": up })).unwrap();
-    while r["left"].as_u64().unwrap() > 0 {
-        r = load_recipients(h, &json!({ "id": id })).unwrap();
+    taken_in(h, &id, csv);
+    while hangs(h, &id) && crate::prepare::phase(&h.attrs(&id, MAILING)) != "check" {
+        step_prepare(h, &json!({ "id": id })).unwrap();
     }
     id
+}
+
+/// The list `csv` taken in by `loadRecipients` without the short way: its content named larger
+/// than 256 KiB, so that it is not read in the call.
+fn taken_in(h: &Fake, id: &str, csv: &str) -> Value {
+    h.content_sizes
+        .borrow_mut()
+        .insert(id.to_string(), crate::prepare::SHORT_LIST + 1);
+    let up = h.upload(csv.as_bytes());
+    let r = load_recipients(h, &json!({ "id": id, "upload": up }));
+    h.content_sizes.borrow_mut().remove(id);
+    r.unwrap()
+}
+
+/// Whether the part of the preparation hangs at the mailing, not in its error state.
+fn hangs(h: &Fake, id: &str) -> bool {
+    crate::prepare::preparing(&h.view(id).unwrap()).is_some_and(|p| !crate::prepare::failed(p))
+}
+
+/// One portion of the check, as a person does it by hand: `stepPrepare` while the part hangs;
+/// else `prepare`, which checks a small list within the call or attaches the part, and then the
+/// first portion. The answer carries `left`, the rows still to check (at least 1 while the part
+/// hangs), and `restarted` after a portion that set rows back.
+fn check(h: &Fake, id: &str) -> Result<Value, String> {
+    let mut r = if hangs(h, id) {
+        step_prepare(h, &json!({ "id": id }))?
+    } else {
+        let r = prepare(h, &json!({ "id": id }))?;
+        if hangs(h, id) {
+            step_prepare(h, &json!({ "id": id }))?
+        } else {
+            r
+        }
+    };
+    let a = h.attrs(id, MAILING);
+    let left = a["rows"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_sub(a.get("checkedSeq").and_then(Value::as_u64).unwrap_or(0));
+    r["left"] = json!(if hangs(h, id) { left.max(1) } else { left });
+    if r.get("reset").is_some() {
+        r["restarted"] = json!(true);
+    }
+    Ok(r)
+}
+
+/// The preparation worked through by hand: `stepPrepare` until the part is gone or in its error
+/// state.
+fn prepared(h: &Fake, id: &str) {
+    while hangs(h, id) {
+        step_prepare(h, &json!({ "id": id })).unwrap();
+    }
 }
 
 /// A list of `n` recipients.
@@ -50,18 +103,33 @@ fn list_of(n: usize) -> String {
     s
 }
 
-/// A mailing with the example list loaded.
+/// A mailing with the example list (two rows) loaded, not checked yet.
 fn loaded(h: &Fake) -> String {
-    let m = create_mailing(h, &mailing_params()).unwrap();
-    let id = m["mailing"].as_str().unwrap().to_string();
-    let up = h.upload(&ex("recipients.csv"));
-    let r = load_recipients(
-        h,
-        &json!({ "id": id, "upload": up, "filename": "recipients.csv" }),
-    )
-    .unwrap();
-    assert_eq!(r["rows"], 2, "{r}");
+    let csv = String::from_utf8(ex("recipients.csv")).unwrap();
+    let id = with_list(h, &mailing_params(), &csv);
+    assert_eq!(h.attrs(&id, MAILING)["rows"], 2);
     id
+}
+
+/// A draft as 0.2.0 left it: the list `csv` loaded completely, not checked, no part of the
+/// preparation.
+fn older(h: &Fake, params: &Value, csv: &str) -> String {
+    let id = with_list(h, params, csv);
+    h.k.borrow_mut()
+        .objects
+        .get_mut(&id)
+        .unwrap()
+        .parts
+        .remove(crate::task::PREPARING);
+    id
+}
+
+/// A new mailing of `params`, nothing loaded.
+fn new_mailing(h: &Fake, params: &Value) -> String {
+    create_mailing(h, params).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 fn deliveries(h: &Fake) -> Vec<String> {
@@ -200,14 +268,23 @@ fn create_takes_the_sender_address_as_mail_does() {
     create_mailing(&h, &mailing_params()).unwrap();
 }
 
+// A small list takes the short way: its rows are created and checked within the call.
 #[test]
 fn load_stores_one_row_per_recipient() {
     let h = Fake::new();
-    let id = loaded(&h);
+    let id = new_mailing(&h, &mailing_params());
+    let up = h.upload(&ex("recipients.csv"));
+    let r = load_recipients(
+        &h,
+        &json!({ "id": id, "upload": up, "filename": "recipients.csv" }),
+    )
+    .unwrap();
+    assert_eq!(r["mailing"], json!(id));
+    assert_eq!(r["prepare"]["state"], "none", "{r}");
     let ds = deliveries(&h);
     assert_eq!(ds.len(), 2);
     let a = h.attrs(&ds[1], DELIVERY);
-    assert_eq!(a["status"], "pending");
+    assert_eq!(a["status"], "rendered");
     assert_eq!(a["mailingId"], json!(id));
     assert!(a.get("rcpt").is_none());
     let values: Value = serde_json::from_str(a["values"].as_str().unwrap()).unwrap();
@@ -249,30 +326,32 @@ fn load_stores_one_row_per_recipient() {
     );
 }
 
+// A list with errors is taken in: the error is a state of the part, not a refusal.
 #[test]
-fn load_refuses_missing_columns_bad_rows_and_strangers() {
+fn load_keeps_missing_columns_bad_rows_and_refuses_strangers() {
     let h = Fake::new();
-    let id = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = new_mailing(&h, &mailing_params());
     let up = h.upload(b"to;vorname\nanna@example.org;Anna\n");
-    let e = load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap_err();
-    assert_eq!(err_id(&e), "massmail.missing_columns");
-    assert!(e.contains("datum") && e.contains("cc"), "{e}");
+    let r = load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
+    assert_eq!(r["prepare"]["state"], "failed", "{r}");
+    assert_eq!(
+        r["prepare"]["error"]["error_id"],
+        "massmail.missing_columns"
+    );
+    let d = r["prepare"]["error"]["description"].as_str().unwrap();
+    assert!(d.contains("datum") && d.contains("cc"), "{d}");
     for bad in ["not an address", "Ann <a@b@example.org>", "a b@example.org"] {
         let up = h.upload(format!("{HEADER}\n{bad};;A;B;;1\n").as_bytes());
+        let r = load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
         assert_eq!(
-            err_id(&load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap_err()),
-            "massmail.bad_rows",
+            r["prepare"]["error"]["error_id"], "massmail.bad_rows",
             "{bad}"
         );
+        assert!(!r.to_string().contains(bad), "{r}");
     }
     let up = h.upload(format!("{HEADER}\n").as_bytes());
-    assert_eq!(
-        err_id(&load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap_err()),
-        "massmail.no_rows"
-    );
+    let r = load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
+    assert_eq!(r["prepare"]["error"]["error_id"], "massmail.no_rows");
     h.deny("write@massmail:Mailing");
     let up = h.upload(&ex("recipients.csv"));
     assert_eq!(
@@ -290,7 +369,7 @@ fn load_takes_named_addresses_and_several_per_cell() {
         &mailing_params(),
         &format!("{HEADER}\nAnn <ann@example.org>;\"c1@example.org, c2@example.org\";A;B;;1\n"),
     );
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     let p = preview(&h, &json!({ "id": id })).unwrap();
     assert_eq!(p["to"], json!(["ann@example.org"]));
     assert_eq!(p["cc"], json!(["c1@example.org", "c2@example.org"]));
@@ -301,17 +380,15 @@ fn skip_column_leaves_rows_out() {
     let h = Fake::new();
     let mut p = mailing_params();
     p["skipColumn"] = json!("senden");
-    let id = create_mailing(&h, &p).unwrap()["mailing"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = new_mailing(&h, &p);
     let up = h.upload(
         format!("{HEADER};senden\na@example.org;;A;B;;1;ja\nb@example.org;;B;C;;1;nein\n")
             .as_bytes(),
     );
-    let r = load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
+    load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
+    let m = h.attrs(&id, MAILING);
     assert_eq!(
-        (r["rows"].as_u64(), r["skipped"].as_u64()),
+        (m["rows"].as_u64(), m["skipped"].as_u64()),
         (Some(1), Some(1))
     );
 }
@@ -334,14 +411,11 @@ fn rows_by_seq(h: &Fake, id: &str) -> Vec<(u64, u64, Value)> {
     out
 }
 
-// 2000 rows in portions of 40; the first call writes 40 rows and the mailing twice.
+// 2000 rows are taken in with two writes and no row; the preparation creates them in portions.
 #[test]
-fn load_in_portions_of_40() {
+fn a_long_list_is_taken_in_and_loaded_in_portions_of_40() {
     let h = Fake::new();
-    let id = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = new_mailing(&h, &mailing_params());
     let v0 = h.view(&id).unwrap()["_version"].as_i64().unwrap();
     let up = h.upload(list_of(2000).as_bytes());
     let before = h.k.borrow().orders.len();
@@ -349,14 +423,19 @@ fn load_in_portions_of_40() {
         .job(|h| load_recipients(h, &json!({ "id": id, "upload": up })))
         .unwrap();
     assert_eq!(
-        (r["rows"].as_u64(), r["loaded"].as_u64(), r["left"].as_u64()),
-        (Some(2000), Some(40), Some(1960)),
+        (
+            r["prepare"]["state"].as_str(),
+            r["prepare"]["phase"].as_str()
+        ),
+        (Some("working"), Some("list")),
         "{r}"
     );
-    assert!(r["fields"].as_array().is_some_and(|f| !f.is_empty()), "{r}");
-    // 40 rows and the mailing; the mailing twice: the content by the caller at the version read,
-    // then the attributes by the carrier at the version the content gave it
-    assert_eq!(*h.last_writes.borrow(), 41);
+    for k in ["rows", "loaded", "left", "skipped", "columns", "fields"] {
+        assert!(r.get(k).is_none(), "{k}: {r}");
+    }
+    // the content by the caller at the version read, then the attributes and the part by the
+    // carrier at the version the content gave it; no row
+    assert_eq!(*h.last_writes.borrow(), 1);
     {
         let k = h.k.borrow();
         let orders = &k.orders[before..];
@@ -364,39 +443,38 @@ fn load_in_portions_of_40() {
         let (sys, content) = &orders[0];
         assert!(!*sys && content["ops"][0]["op"] == "content", "{content}");
         assert_eq!(content["expectVersions"][&id], json!(v0));
-        let (sys, rows) = &orders[1];
+        let (sys, rest) = &orders[1];
         assert!(*sys);
-        assert_eq!(rows["expectVersions"][&id], json!(v0 + 1));
-        let creates = rows["ops"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|o| o["op"] == "create")
-            .count();
-        assert_eq!(creates, 40);
+        assert_eq!(rest["expectVersions"][&id], json!(v0 + 1));
+        assert!(!rest.to_string().contains("\"create\""), "{rest}");
     }
-    assert_eq!(h.view(&id).unwrap()["_version"], json!(v0 + 2));
+    assert!(deliveries(&h).is_empty());
+    let m = h.attrs(&id, MAILING);
+    assert!(
+        m.get("rows").is_none() && m.get("loaded").is_none(),
+        "{m:?}"
+    );
+    let opts: Value = serde_json::from_str(m["listOptions"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (&opts["format"], &opts["filename"], &opts["mediaType"]),
+        (&json!("csv"), &json!("recipients.csv"), &json!("text/csv"))
+    );
+    assert!(opts.get("toColumns").is_none(), "{opts}");
+    // the first portion reads the list and adds the column settings
+    step_prepare(&h, &json!({ "id": id })).unwrap();
     let m = h.attrs(&id, MAILING);
     assert_eq!(
         (m["rows"].as_u64(), m["loaded"].as_u64()),
         (Some(2000), Some(40))
     );
     let opts: Value = serde_json::from_str(m["listOptions"].as_str().unwrap()).unwrap();
-    assert_eq!(opts["format"], "csv");
     assert_eq!(opts["toColumns"], json!(["to"]));
     assert_eq!(opts["ccColumns"], json!(["cc"]));
-    // the rest, 40 per call, until left is 0
-    let mut calls = 1;
-    let mut left = 1960;
-    while left > 0 {
-        let r = h.job(|h| load_recipients(h, &json!({ "id": id }))).unwrap();
+    assert_eq!(opts["filename"], "recipients.csv");
+    while crate::prepare::phase(&h.attrs(&id, MAILING)) != "check" {
+        h.job(|h| step_prepare(h, &json!({ "id": id }))).unwrap();
         assert!(*h.last_writes.borrow() <= 41);
-        let l = r["left"].as_u64().unwrap();
-        assert_eq!(l, left - 40.min(left), "{r}");
-        left = l;
-        calls += 1;
     }
-    assert_eq!(calls, 50);
     let rows = rows_by_seq(&h, &id);
     assert_eq!(rows.len(), 2000);
     assert!(rows.iter().enumerate().all(|(i, r)| r.0 == i as u64 + 1));
@@ -404,10 +482,7 @@ fn load_in_portions_of_40() {
     lines.sort();
     lines.dedup();
     assert_eq!(lines.len(), 2000, "no row twice");
-    assert_eq!(h.attrs(&id, MAILING)["loaded"], 2000);
-    // a further call writes nothing; a second list is refused
-    let r = h.job(|h| load_recipients(h, &json!({ "id": id }))).unwrap();
-    assert_eq!((r["left"].as_u64(), *h.last_writes.borrow()), (Some(0), 0));
+    // a second list is refused once rows are created
     let up = h.upload(list_of(3).as_bytes());
     assert_eq!(
         err_id(&load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap_err()),
@@ -415,52 +490,43 @@ fn load_in_portions_of_40() {
     );
 }
 
-// While the list is loaded, the mailing cannot be checked, and a changed list is refused.
+// While the list is loaded, the mailing cannot be approved, and a changed list ends the
+// preparation in its error state.
 #[test]
-fn a_list_being_loaded_is_not_checked_and_must_not_change() {
+fn a_list_being_loaded_is_not_approved_and_must_not_change() {
     let h = Fake::new();
-    let id = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = new_mailing(&h, &mailing_params());
     let up = h.upload(list_of(100).as_bytes());
     load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
-    assert_eq!(
-        err_id(&render_batch(&h, &json!({ "id": id })).unwrap_err()),
-        "massmail.loading"
-    );
-    // without upload before any list: the upload is missing
-    let other = create_mailing(&h, &mailing_params()).unwrap()["mailing"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(
-        err_id(&load_recipients(&h, &json!({ "id": other })).unwrap_err()),
-        "massmail.bad_params"
-    );
+    step_prepare(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(h.attrs(&id, MAILING)["loaded"], 40);
+    let e = approve(&h, &json!({ "id": id, "count": 100 })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.loading");
+    // without upload: the upload is missing, before and after a list
+    let other = new_mailing(&h, &mailing_params());
+    for m in [&other, &id] {
+        let e = load_recipients(&h, &json!({ "id": m })).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.bad_params");
+        assert!(e.contains("prepare") && e.contains("progress"), "{e}");
+    }
     // the content of the mailing replaced in between
     h.k.borrow_mut().objects.get_mut(&id).unwrap().content =
         Some((list_of(101).into_bytes(), "text/csv".into()));
     let n = deliveries(&h).len();
-    assert_eq!(
-        err_id(&load_recipients(&h, &json!({ "id": id })).unwrap_err()),
-        "massmail.changed"
-    );
+    let r = step_prepare(&h, &json!({ "id": id })).unwrap();
+    assert_eq!(r["prepare"]["error"]["error_id"], "massmail.changed", "{r}");
     assert_eq!(deliveries(&h).len(), n);
 }
 
-// Rows naming the same file follow each other; the following calls read
-// the list with the options of the first call, and the hook keeps those columns while loading.
+// Rows naming the same file follow each other; the following portions read the list with the
+// options of the first, and the hook keeps those columns while loading.
 #[test]
 fn seq_puts_rows_with_the_same_file_together() {
     let h = Fake::new();
     let mut p = mailing_params();
     p["attachmentColumn"] = json!("datei");
     p["skipColumn"] = json!("senden");
-    let id = create_mailing(&h, &p).unwrap()["mailing"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = new_mailing(&h, &p);
     let files = ["c.pdf", "", "./a.pdf", "a.pdf", "b.pdf", ""];
     let mut csv = format!("{HEADER};datei;senden\n");
     for i in 0..95 {
@@ -472,9 +538,11 @@ fn seq_puts_rows_with_the_same_file_together() {
         ));
     }
     let up = h.upload(csv.as_bytes());
-    let r = load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
+    load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
+    step_prepare(&h, &json!({ "id": id })).unwrap();
+    let m = h.attrs(&id, MAILING);
     assert_eq!(
-        (r["rows"].as_u64(), r["skipped"].as_u64()),
+        (m["rows"].as_u64(), m["skipped"].as_u64()),
         (Some(90), Some(5))
     );
     // while loading: the columns the rows depend on are fixed, the rest is not
@@ -495,14 +563,11 @@ fn seq_puts_rows_with_the_same_file_together() {
         json!({ "subject": "Neu für {{ vorname }}" }),
     )
     .unwrap();
-    // changed past the hook anyway: the following calls keep the options of the first
+    // changed past the hook anyway: the following portions keep the options of the first
     set_attr(&h, &id, MAILING, "attachmentColumn", json!("nachname"));
     set_attr(&h, &id, MAILING, "skipColumn", json!("vorname"));
-    let mut left = r["left"].as_u64().unwrap();
-    while left > 0 {
-        left = load_recipients(&h, &json!({ "id": id })).unwrap()["left"]
-            .as_u64()
-            .unwrap();
+    while crate::prepare::phase(&h.attrs(&id, MAILING)) != "check" {
+        step_prepare(&h, &json!({ "id": id })).unwrap();
     }
     // loaded: the hook lets the columns change again
     hook(&h, "update", &id, json!({ "attachmentColumn": "datei" })).unwrap();
@@ -579,20 +644,17 @@ fn preview_returns_parts_and_size_and_stores_nothing() {
 }
 
 #[test]
-fn render_batch_checks_in_portions_and_stores_no_message() {
+fn the_check_stores_no_message() {
     let h = Fake::new();
     let id = loaded(&h);
-    let r = render_batch(&h, &json!({ "id": id, "limit": 1 })).unwrap();
+    let r = check(&h, &id).unwrap();
     assert_eq!(
-        (r["rendered"].as_u64(), r["left"].as_u64()),
-        (Some(1), Some(1)),
-        "{r}"
-    );
-    assert_eq!(h.attrs(&id, MAILING)["status"], "rendering");
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
-    assert_eq!(
-        (r["rendered"].as_u64(), r["left"].as_u64()),
-        (Some(1), Some(0)),
+        (
+            r["rendered"].as_u64(),
+            r["left"].as_u64(),
+            r["more"].as_bool()
+        ),
+        (Some(2), Some(0), Some(false)),
         "{r}"
     );
     assert_eq!(h.attrs(&id, MAILING)["status"], "draft");
@@ -606,23 +668,16 @@ fn render_batch_checks_in_portions_and_stores_no_message() {
         assert!(h.k.borrow().objects[&d].content.is_none());
     }
     assert!(!h.k.borrow().orders.iter().any(|(_, o)| o.to_string().contains("\"content\"") && o.to_string().contains(DELIVERY)));
-    // nothing pending: a further batch checks nothing
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
-    assert_eq!(r["rendered"], 0);
+    // nothing pending: a further check writes no row
+    let r = check(&h, &id).unwrap();
+    assert!(r.get("rendered").is_none(), "{r}");
 }
 
 #[test]
-fn render_batch_takes_at_most_25() {
+fn a_portion_checks_at_most_25() {
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(30));
-    for bad in [json!(26), json!(0), json!("5")] {
-        assert_eq!(
-            err_id(&render_batch(&h, &json!({ "id": id, "limit": bad })).unwrap_err()),
-            "massmail.bad_params",
-            "{bad}"
-        );
-    }
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    let r = check(&h, &id).unwrap();
     assert_eq!(
         (r["rendered"].as_u64(), r["left"].as_u64()),
         (Some(25), Some(5)),
@@ -639,14 +694,13 @@ fn render_batch_takes_at_most_25() {
 
 // Rows mail would refuse fail at their row.
 #[test]
-fn render_batch_fails_rows_mail_would_refuse() {
+fn the_check_fails_rows_mail_would_refuse() {
     // too large
     let h = Fake::new();
     let mut p = mailing_params();
     p["maxMailSizeKb"] = json!(1);
-    with_list(&h, &p, &list_of(1));
-    let id = h.of_type(MAILING)[0].clone();
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    let id = with_list(&h, &p, &list_of(1));
+    let r = check(&h, &id).unwrap();
     assert_eq!(r["failed"], 1);
     assert!(
         h.attrs(&deliveries(&h)[0], DELIVERY)["renderError"]
@@ -660,7 +714,7 @@ fn render_batch_fails_rows_mail_would_refuse() {
     let mut p = mailing_params();
     p["subject"] = json!("{{ funktion }}");
     let id = with_list(&h, &p, &list_of(1));
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     assert!(
         h.attrs(&deliveries(&h)[0], DELIVERY)["renderError"]
             .as_str()
@@ -684,7 +738,7 @@ fn render_batch_fails_rows_mail_would_refuse() {
         "image/svg+xml",
         Some("pic.svg"),
     );
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     let a = h.attrs(&deliveries(&h)[0], DELIVERY);
     assert_eq!(a["status"], "renderFailed", "{a:?}");
     assert!(
@@ -705,7 +759,7 @@ fn render_batch_fails_rows_mail_would_refuse() {
     let d = deliveries(&h)[0].clone();
     let o = h.k.borrow_mut().objects.remove(&d).unwrap();
     h.k.borrow_mut().objects.insert("bad\nkey".into(), o);
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     let a = h.attrs("bad\nkey", DELIVERY);
     assert_eq!(a["status"], "renderFailed");
     assert!(
@@ -725,7 +779,7 @@ fn render_batch_fails_rows_mail_would_refuse() {
         &p,
         &format!("{HEADER};datei\na@example.org;;A;B;;1;\nb@example.org;;B;C;;1;fehlt.pdf\n"),
     );
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    let r = check(&h, &id).unwrap();
     assert_eq!(
         (r["rendered"].as_u64(), r["failed"].as_u64()),
         (Some(1), Some(1)),
@@ -791,8 +845,8 @@ fn row_attachment_from_a_file_asset() {
         )
         .as_bytes(),
     );
+    // taken in the short way: rows created and checked within the call
     load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
-    render_batch(&h, &json!({ "id": id })).unwrap();
     let ds = deliveries(&h);
     let a = h.attrs(&ds[0], DELIVERY);
     assert_eq!(a["status"], "rendered", "{a:?}");
@@ -843,9 +897,9 @@ fn a_file_is_read_once_per_call() {
         csv.push_str(&format!("r{i}@example.org;;R;N;;1;plan.pdf\n"));
     }
     let up = h.upload(csv.as_bytes());
+    // the short way builds every mail twice (in memory, then with the ids of the rows)
     load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
-    assert_eq!(r["rendered"], 5);
+    assert_eq!(by_status(&h, "rendered").len(), 5);
     assert_eq!(h.content_reads.borrow()["f1"], 1);
     // the same parts give the same fingerprint, a row of its own gives another
     let hashes: Vec<Value> = deliveries(&h)
@@ -865,12 +919,12 @@ fn a_change_resets_rows_first_at_most_50_per_call() {
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(60));
     for _ in 0..3 {
-        render_batch(&h, &json!({ "id": id })).unwrap();
+        check(&h, &id).unwrap();
     }
     assert_eq!(by_status(&h, "rendered").len(), 60);
     let old = h.attrs(&id, MAILING)["renderedHash"].clone();
     set_attr(&h, &id, MAILING, "subject", json!("Neu für {{ vorname }}"));
-    let r = h.job(|h| render_batch(h, &json!({ "id": id }))).unwrap();
+    let r = h.job(|h| check(h, &id)).unwrap();
     assert_eq!(
         (
             r["restarted"].as_bool(),
@@ -889,9 +943,9 @@ fn a_change_resets_rows_first_at_most_50_per_call() {
             .iter()
             .all(|d| h.attrs(d, DELIVERY).get("partsHash").is_none())
     );
-    // nothing checked yet, the fingerprint stays the old one
-    assert_eq!(h.attrs(&id, MAILING)["renderedHash"], old);
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    // nothing checked yet: the fingerprint is empty until the next check
+    assert!(h.attrs(&id, MAILING).get("renderedHash").is_none());
+    let r = check(&h, &id).unwrap();
     // left counts the rows still to check, so a loop until left is 0 goes on
     assert_eq!(
         (r["reset"].as_u64(), r["left"].as_u64()),
@@ -899,7 +953,7 @@ fn a_change_resets_rows_first_at_most_50_per_call() {
         "{r}"
     );
     // now it checks again
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    let r = check(&h, &id).unwrap();
     assert_eq!(
         (r["rendered"].as_u64(), r["left"].as_u64()),
         (Some(25), Some(35)),
@@ -908,51 +962,49 @@ fn a_change_resets_rows_first_at_most_50_per_call() {
     assert_ne!(h.attrs(&id, MAILING)["renderedHash"], old);
 }
 
-// renderBatch reads only the rows it checks (after checkedSeq), as the carrier; progress reads only
+// A portion reads only the rows it checks (after checkedSeq), as the carrier; progress reads only
 // the rows that failed.
 #[test]
-fn render_batch_reads_only_the_next_rows() {
+fn a_portion_reads_only_the_next_rows() {
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(120));
     // the caller cannot read the rows: the module reads them as the carrier
     for d in deliveries(&h) {
         h.hidden.borrow_mut().insert(d);
     }
-    let before = h.reads_of(DELIVERY);
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
-    assert_eq!(
-        (r["rendered"].as_u64(), r["left"].as_u64()),
-        (Some(25), Some(95))
-    );
-    assert_eq!(h.reads_of(DELIVERY) - before, 25);
-    assert_eq!(h.attrs(&id, MAILING)["checkedSeq"], 25);
-    let before = h.reads_of(DELIVERY);
-    let r = render_batch(&h, &json!({ "id": id, "limit": 10 })).unwrap();
-    assert_eq!(r["left"], 85);
-    assert_eq!(h.reads_of(DELIVERY) - before, 10);
+    for (rendered, left) in [(25, 95), (25, 70)] {
+        let before = h.reads_of(DELIVERY);
+        let r = check(&h, &id).unwrap();
+        assert_eq!(
+            (r["rendered"].as_u64(), r["left"].as_u64()),
+            (Some(rendered), Some(left))
+        );
+        assert_eq!(h.reads_of(DELIVERY) - before, 25);
+    }
+    assert_eq!(h.attrs(&id, MAILING)["checkedSeq"], 50);
     // the rows checked are the ones in seq order
     let mut checked: Vec<u64> = by_status(&h, "rendered")
         .iter()
         .map(|d| h.attrs(d, DELIVERY)["seq"].as_u64().unwrap())
         .collect();
     checked.sort();
-    assert_eq!(checked, (1..=35).collect::<Vec<u64>>());
+    assert_eq!(checked, (1..=50).collect::<Vec<u64>>());
     let before = h.reads_of(DELIVERY);
     let p = progress(&h, &json!({ "id": id })).unwrap();
     assert_eq!(h.reads_of(DELIVERY), before);
     assert_eq!(
         p["deliveries"],
-        json!({ "pending": 85, "rendered": 35, "renderFailed": 0, "failed": 0 })
+        json!({ "pending": 70, "rendered": 50, "renderFailed": 0, "failed": 0 })
     );
     assert_eq!(
         (p["loaded"].as_u64(), p["checked"].as_u64()),
-        (Some(120), Some(35))
+        (Some(120), Some(50))
     );
 }
 
-// A row missing past the hook is noticed where renderBatch reads it.
+// A row missing past the hook is noticed where a portion reads it.
 #[test]
-fn a_missing_row_stops_render_batch() {
+fn a_missing_row_stops_the_check() {
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(30));
     let gone = deliveries(&h)
@@ -960,7 +1012,7 @@ fn a_missing_row_stops_render_batch() {
         .find(|d| h.attrs(d, DELIVERY)["seq"] == 7)
         .unwrap();
     h.k.borrow_mut().objects.remove(&gone);
-    let e = render_batch(&h, &json!({ "id": id })).unwrap_err();
+    let e = check(&h, &id).unwrap_err();
     assert_eq!(err_id(&e), "massmail.changed");
     assert!(e.contains("\"seq\":7"), "{e}");
     assert!(by_status(&h, "rendered").is_empty());
@@ -992,7 +1044,7 @@ fn the_time_budget_ends_a_call_early() {
     let id = with_list(&h, &mailing_params(), &list_of(10));
     // one second per reading of the clock: the start, then one reading per further row
     h.set_tick(chrono::Duration::seconds(1));
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    let r = check(&h, &id).unwrap();
     assert_eq!(
         (r["rendered"].as_u64(), r["left"].as_u64()),
         (Some(2), Some(8)),
@@ -1000,7 +1052,7 @@ fn the_time_budget_ends_a_call_early() {
     );
     // the budget used up at once: exactly one row, and left goes down
     h.set_tick(chrono::Duration::seconds(5));
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    let r = check(&h, &id).unwrap();
     assert_eq!(
         (r["rendered"].as_u64(), r["left"].as_u64()),
         (Some(1), Some(7)),
@@ -1012,7 +1064,7 @@ fn the_time_budget_ends_a_call_early() {
 fn every_job_writes_at_most_50_rows_and_the_mailing() {
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(30));
-    h.job(|h| render_batch(h, &json!({ "id": id }))).unwrap();
+    h.job(|h| check(h, &id)).unwrap();
     assert_eq!(*h.last_writes.borrow(), 26);
 }
 
@@ -1108,7 +1160,7 @@ fn headers_of_the_entry() {
 
 fn rendered(h: &Fake) -> String {
     let id = loaded(h);
-    render_batch(h, &json!({ "id": id })).unwrap();
+    check(h, &id).unwrap();
     id
 }
 
@@ -1151,27 +1203,26 @@ fn approve_needs_the_right_count_and_queues_nothing() {
 #[test]
 fn approve_refuses_unchecked_changed_and_four_eyes() {
     let h = Fake::new();
-    let id = loaded(&h);
+    let id = older(
+        &h,
+        &mailing_params(),
+        &String::from_utf8(ex("recipients.csv")).unwrap(),
+    );
     assert_eq!(
         err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
         "massmail.render_failed_rows"
     );
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     // a change after checking: the subject
     set_attr(&h, &id, MAILING, "subject", json!("Neu"));
     assert_eq!(
         err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
         "massmail.changed"
     );
-    // checking again: first the reset, then the check
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
-    assert_eq!(
-        (r["restarted"].as_bool(), r["reset"].as_u64()),
-        (Some(true), Some(2)),
-        "{r}"
-    );
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
-    assert_eq!(r["rendered"], 2, "{r}");
+    // checking again: two rows within the call of prepare
+    let r = check(&h, &id).unwrap();
+    assert_eq!(r["left"], 0, "{r}");
+    assert!(h.attrs(&id, MAILING).get("renderedHash").is_some());
     // a changed asset of the letterhead counts as well
     h.k.borrow_mut().objects.get_mut("as1").unwrap().content =
         Some((b"p { color: red }".to_vec(), "text/css".into()));
@@ -1179,8 +1230,8 @@ fn approve_refuses_unchecked_changed_and_four_eyes() {
         err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
         "massmail.changed"
     );
-    render_batch(&h, &json!({ "id": id })).unwrap();
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
+    check(&h, &id).unwrap();
     // and so does the sender address of the mailbox
     set_attr(
         &h,
@@ -1193,8 +1244,8 @@ fn approve_refuses_unchecked_changed_and_four_eyes() {
         err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
         "massmail.changed"
     );
-    render_batch(&h, &json!({ "id": id })).unwrap();
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
+    check(&h, &id).unwrap();
     set_attr(&h, &id, MAILING, "fourEyes", json!(true));
     assert_eq!(
         err_id(&approve(&h, &json!({ "id": id, "count": 2 })).unwrap_err()),
@@ -1263,7 +1314,7 @@ fn approve_counts_over_pages() {
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(520));
     for _ in 0..21 {
-        render_batch(&h, &json!({ "id": id })).unwrap();
+        check(&h, &id).unwrap();
     }
     let p = progress(&h, &json!({ "id": id })).unwrap();
     assert_eq!(p["deliveries"]["rendered"], 520, "{p}");
@@ -1474,11 +1525,11 @@ fn the_kernel_runs_check_row_and_the_module_passes_it() {
     h.hook(MAILING, "create", check_mailing);
     h.hook(MAILING, "update", check_mailing);
     let id = with_list(&h, &mailing_params(), &list_of(45));
-    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    while check(&h, &id).unwrap()["left"] != 0 {}
     assert_eq!(by_status(&h, "rendered").len(), 45);
     // a change resets the rows: the carrier writes them again
     set_attr(&h, &id, MAILING, "subject", json!("Neu für {{ vorname }}"));
-    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    while check(&h, &id).unwrap()["left"] != 0 {}
     assert_eq!(by_status(&h, "rendered").len(), 45);
     approve(&h, &json!({ "id": id, "count": 45 })).unwrap();
     let d = deliveries(&h)[0].clone();
@@ -1987,12 +2038,9 @@ fn approved_with(h: &Fake, params: &Value, csv: &str, setup: impl Fn(&Fake, &str
         .to_string();
     setup(h, &id);
     let up = h.upload(csv.as_bytes());
-    let mut r = load_recipients(h, &json!({ "id": id, "upload": up })).unwrap();
-    while r["left"].as_u64().unwrap() > 0 {
-        r = load_recipients(h, &json!({ "id": id })).unwrap();
-    }
-    while render_batch(h, &json!({ "id": id })).unwrap()["left"] != 0 {}
-    let n = r["rows"].clone();
+    load_recipients(h, &json!({ "id": id, "upload": up })).unwrap();
+    prepared(h, &id);
+    let n = h.attrs(&id, MAILING)["rows"].clone();
     approve(h, &json!({ "id": id, "count": n })).unwrap();
     id
 }
@@ -2129,7 +2177,7 @@ fn approve_refuses_missing_rows_and_a_list_being_loaded() {
     // a row deleted past the hook
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(30));
-    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    while check(&h, &id).unwrap()["left"] != 0 {}
     let gone = row_at(&h, &id, 12);
     h.k.borrow_mut().objects.remove(&gone);
     for count in [29, 30] {
@@ -2140,7 +2188,7 @@ fn approve_refuses_missing_rows_and_a_list_being_loaded() {
     // a second row under a number that is there
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(3));
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     let d = row_at(&h, &id, 2);
     let a = h.attrs(&d, DELIVERY);
     h.put("twin", "r1", DELIVERY, Value::Object(a));
@@ -3403,7 +3451,7 @@ fn sender_name_and_reply_addresses_are_checked_before_the_approval() {
     let id = rendered(&h);
     set_attr(&h, &id, MAILING, "replyTo", json!(["no-at"]));
     assert_eq!(
-        err_id(&render_batch(&h, &json!({ "id": id })).unwrap_err()),
+        err_id(&h.job(|h| check(h, &id)).unwrap_err()),
         "massmail.bad_params"
     );
     assert_eq!(
@@ -3509,7 +3557,7 @@ fn the_assets_of_a_mailing_are_bounded_before_they_are_read() {
     file_asset(&h, "big0", &id, "a.pdf", "attachment", &big);
     file_asset(&h, "big1", &id, "b.pdf", "attachment", &big);
     h.content_reads.borrow_mut().clear();
-    let e = render_batch(&h, &json!({ "id": id })).unwrap_err();
+    let e = check(&h, &id).unwrap_err();
     assert_eq!(err_id(&e), "massmail.too_many_parts", "{e}");
     assert!(h.content_reads.borrow().contains_key("big0"));
     assert!(!h.content_reads.borrow().contains_key("big1"));
@@ -3519,7 +3567,7 @@ fn the_assets_of_a_mailing_are_bounded_before_they_are_read() {
     );
     // within the limit it goes on
     h.k.borrow_mut().objects.remove("big1");
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
 
     // a per-row file above the size of a mail is not read
     let h = Fake::new();
@@ -3528,7 +3576,7 @@ fn the_assets_of_a_mailing_are_bounded_before_they_are_read() {
     let csv = "to;cc;vorname;nachname;funktion;datum;datei\na@example.org;;A;N;;1;huge.pdf\n";
     let id = with_list(&h, &p, csv);
     file_asset(&h, "huge", &id, "huge.pdf", "file", &vec![0u8; 3 << 20]);
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     let a = h.attrs(&row_at(&h, &id, 1), DELIVERY);
     assert_eq!(a["status"], "renderFailed", "{a:?}");
     assert!(!h.content_reads.borrow().contains_key("huge"));
@@ -4399,7 +4447,14 @@ fn the_declaration_requires_tasks() {
         assert!(mailing.contains(&format!("\"{s}\"")), "taskDue lacks {s}");
     }
     // every operation that syncs the task acts as the carrier
-    for op in ["renderBatch", "approve", "sendBatch"] {
+    for op in [
+        "loadRecipients",
+        "prepare",
+        "stepPrepare",
+        "failPrepare",
+        "approve",
+        "sendBatch",
+    ] {
         assert!(module.contains(&format!("{{ name: \"{op}\", impersonates: [\"system\"] }}")));
     }
 }
@@ -4456,7 +4511,7 @@ fn the_kernel_runs_check_mailing_on_the_task_and_passes_it() {
     h.hook(MAILING, "update", check_mailing);
     h.hook(MAILING, "delete", check_mailing);
     let id = with_list(&h, &mailing_params(), &list_of(3));
-    h.job(|h| render_batch(h, &json!({ "id": id }))).unwrap();
+    h.job(|h| check(h, &id)).unwrap();
     assert!(task_of(&h, &id).is_some());
     let m = h.attrs(&id, MAILING);
     *h.me.borrow_mut() = "acct-other".into();
@@ -4487,7 +4542,7 @@ fn sync_task_attaches_writes_and_detaches() {
     h.hook(MAILING, "create", check_mailing);
     h.hook(MAILING, "update", check_mailing);
     let id = with_list(&h, &mailing_params(), &list_of(3));
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    let r = check(&h, &id).unwrap();
     assert_eq!(r["task"], "attached", "{r}");
     let t = task_of(&h, &id).unwrap();
     assert_eq!(t["role"], "massmail:approver");
@@ -4606,7 +4661,7 @@ fn sync_task_leaves_what_it_cannot_write() {
             .unwrap()
             .clone(),
     );
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    let r = check(&h, &id).unwrap();
     assert_eq!(r["task"], "foreign", "{r}");
     assert_eq!(task_of(&h, &id).unwrap()["subject"], "mine");
     set_attr(&h, &id, TASK, "role", json!("tasks:other"));
@@ -4628,7 +4683,7 @@ fn sync_task_leaves_what_it_cannot_write() {
     let h = Fake::new();
     h.deny_system("create@tasks:Task");
     let id = with_list(&h, &mailing_params(), &list_of(2));
-    let r = h.job(|h| render_batch(h, &json!({ "id": id }))).unwrap();
+    let r = h.job(|h| check(h, &id)).unwrap();
     assert_eq!(r["task"], "denied", "{r}");
     assert!(task_of(&h, &id).is_none());
     assert_eq!(h.attrs(&id, MAILING)["checkedSeq"], 2);
@@ -4638,7 +4693,7 @@ fn sync_task_leaves_what_it_cannot_write() {
     p["room"] = json!("r9");
     let id = with_list(&h, &p, &list_of(2));
     assert_eq!(h.k.borrow().objects[&id].room, "r9");
-    let r = h.job(|h| render_batch(h, &json!({ "id": id }))).unwrap();
+    let r = h.job(|h| check(h, &id)).unwrap();
     assert_eq!(r["task"], "denied", "{r}");
     assert!(task_of(&h, &id).is_none());
     let r = h
@@ -4653,7 +4708,7 @@ fn sync_task_leaves_what_it_cannot_write() {
 fn two_syncs_attach_once() {
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(2));
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     let t = task::detach_ops(&id);
     h.order_as_system(&Value::Array(t)).unwrap();
     assert!(task_of(&h, &id).is_none());
@@ -4683,13 +4738,11 @@ fn without_attaching_in_the_order_only_task_due_is_written() {
     let id = with_list(&h, &mailing_params(), &list_of(2));
     // the main way: the carrier attaches, the commit check in the person's identity refuses it
     // and the whole job with it
-    let e = h
-        .job(|h| render_batch(h, &json!({ "id": id })))
-        .unwrap_err();
+    let e = h.job(|h| check(h, &id)).unwrap_err();
     assert_eq!(err_id(&e), "tasks.role_reserved");
     assert!(h.attrs(&id, MAILING).get("renderedHash").is_none());
     *h.commit_checks_role.borrow_mut() = false;
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     h.order_as_system(&Value::Array(task::detach_ops(&id)))
         .unwrap();
     *h.commit_checks_role.borrow_mut() = true;
@@ -4819,7 +4872,7 @@ fn system_orders_since(h: &Fake, from: usize) -> Vec<Value> {
 #[test]
 fn the_states_of_a_task_follow_the_mailing() {
     let h = Fake::new();
-    let id = with_list(&h, &mailing_params(), &list_of(3));
+    let id = older(&h, &mailing_params(), &list_of(3));
     let w = |h: &Fake| task::wanted(&h.get_as_system(&id).unwrap(), h.now());
     // loaded, not checked: the author checks
     let c = w(&h).unwrap();
@@ -4833,7 +4886,7 @@ fn the_states_of_a_task_follow_the_mailing() {
     assert!(w(&h).is_none());
     set_attr(&h, &id, MAILING, "loaded", json!(3));
     // checked: approve, to the role
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     let a = w(&h).unwrap();
     assert_eq!(
         (a.state.key(), a.state.role(), a.subject.as_str()),
@@ -4936,7 +4989,7 @@ fn a_change_after_the_check_asks_the_author_again() {
     let h = Fake::new();
     mailing_hooks(&h);
     let id = with_list(&h, &mailing_params(), &list_of(3));
-    let r = h.job(|h| render_batch(h, &json!({ "id": id }))).unwrap();
+    let r = h.job(|h| check(h, &id)).unwrap();
     assert_eq!(r["task"], "attached", "{r}");
     assert_eq!(task_of(&h, &id).unwrap()["role"], "massmail:approver");
     // the author changes the subject: in the same order, one write of the carrier empties the
@@ -4973,19 +5026,13 @@ fn a_change_after_the_check_asks_the_author_again() {
     // approve refuses and points to a new check
     let e = approve(&h, &json!({ "id": id, "count": 3 })).unwrap_err();
     assert_eq!(err_id(&e), "massmail.changed");
-    assert!(e.contains("renderBatch"), "{e}");
-    // the check again: the reset first (the task stays), then every row fails on the empty
+    assert!(e.contains("prepare"), "{e}");
+    // the check again, within the call of prepare for three rows: every row fails on the empty
     // subject; the author keeps the task, only its subject changes
-    let r = h.job(|h| render_batch(h, &json!({ "id": id }))).unwrap();
-    assert_eq!(r["restarted"], true, "{r}");
-    assert_eq!(task_of(&h, &id).unwrap()["subject"], "check_needed");
     let n = h.k.borrow().orders.len();
-    let r = h.job(|h| render_batch(h, &json!({ "id": id }))).unwrap();
-    assert_eq!(
-        (r["failed"].as_u64(), r["left"].as_u64()),
-        (Some(3), Some(0)),
-        "{r}"
-    );
+    let r = h.job(|h| check(h, &id)).unwrap();
+    assert_eq!(r["left"], 0, "{r}");
+    assert_eq!(by_status(&h, "renderFailed").len(), 3);
     assert_eq!(r["task"], "updated", "{r}");
     assert!(!orders_since(&h, n).contains("\"role\""));
     let t = task_of(&h, &id).unwrap();
@@ -4998,7 +5045,7 @@ fn a_change_after_the_check_asks_the_author_again() {
     h.job(|h| h.order(&json!([{ "op": "update", "id": id, "types": { MAILING: { "subject": "Einladung" } } }])))
         .unwrap();
     assert_eq!(task_of(&h, &id).unwrap()["subject"], "check_needed");
-    while h.job(|h| render_batch(h, &json!({ "id": id }))).unwrap()["left"] != 0 {}
+    while h.job(|h| check(h, &id)).unwrap()["left"] != 0 {}
     let t = task_of(&h, &id).unwrap();
     assert_eq!(
         (t["role"].as_str(), t["subject"].as_str()),
@@ -5018,7 +5065,7 @@ fn note_change_writes_once_and_only_for_a_change_of_the_mails() {
     let h = Fake::new();
     mailing_hooks(&h);
     let id = with_list(&h, &mailing_params(), &list_of(2));
-    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    while check(&h, &id).unwrap()["left"] != 0 {}
     let fp = h.attrs(&id, MAILING)["renderedHash"].clone();
     assert!(fp.is_string());
     let quiet = |op: Value, who: &str| {
@@ -5076,14 +5123,14 @@ fn note_change_writes_once_and_only_for_a_change_of_the_mails() {
     assert_eq!(a["status"], "draft");
     assert_eq!(task_of(&h, &id).unwrap()["subject"], "check_needed");
     // the letterhead unlinked counts as a change
-    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    while check(&h, &id).unwrap()["left"] != 0 {}
     assert_eq!(task_of(&h, &id).unwrap()["subject"], "approve · 2");
     h.job(|h| h.order(&json!([{ "op": "unlink", "id": id, "end": "letterhead" }])))
         .unwrap();
     assert!(h.attrs(&id, MAILING).get("renderedHash").is_none());
     assert_eq!(task_of(&h, &id).unwrap()["subject"], "check_needed");
     // fourEyes alone changes no mail, but the subject of the approval task
-    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    while check(&h, &id).unwrap()["left"] != 0 {}
     h.job(|h| {
         h.order(&json!([{ "op": "update", "id": id, "types": { MAILING: { "fourEyes": true } } }]))
     })
@@ -5113,7 +5160,7 @@ fn note_change_writes_as_the_carrier_without_calling_itself_again() {
     let h = Fake::new();
     mailing_hooks(&h);
     let id = with_list(&h, &mailing_params(), &list_of(1));
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     h.after_calls.borrow_mut().clear();
     h.job(|h| {
         h.order(&json!([{ "op": "update", "id": id, "types": { MAILING: { "preheader": "p" } } }]))
@@ -5138,7 +5185,7 @@ fn a_changed_asset_leaves_the_task_and_approve_refuses() {
     let h = Fake::new();
     mailing_hooks(&h);
     let id = with_list(&h, &mailing_params(), &list_of(2));
-    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    while check(&h, &id).unwrap()["left"] != 0 {}
     h.k.borrow_mut().objects.get_mut("as1").unwrap().content =
         Some((b"p { color: red }".to_vec(), "text/css".into()));
     assert_eq!(task_of(&h, &id).unwrap()["subject"], "approve · 2");
@@ -5158,13 +5205,13 @@ fn a_changed_asset_leaves_the_task_and_approve_refuses() {
 #[test]
 fn approve_needs_no_task_and_a_closed_task_opens_again() {
     let h = Fake::new();
-    let id = with_list(&h, &mailing_params(), &list_of(2));
+    let id = older(&h, &mailing_params(), &list_of(2));
     assert_eq!(task::sync_task(&h, &id).unwrap(), Outcome::Attached);
     set_attr(&h, &id, TASK, "status", json!("cancelled"));
     assert_eq!(task::sync_task(&h, &id).unwrap(), Outcome::Updated);
     assert_eq!(task_of(&h, &id).unwrap()["status"], "open");
     // without any task
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     h.order_as_system(&Value::Array(task::detach_ops(&id)))
         .unwrap();
     h.job(|h| approve(h, &json!({ "id": id, "count": 2 })))
@@ -5180,7 +5227,7 @@ fn approve_needs_no_task_and_a_closed_task_opens_again() {
             .unwrap()
             .clone(),
     );
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     let r = h
         .job(|h| approve(h, &json!({ "id": id, "count": 2 })))
         .unwrap();
@@ -5192,7 +5239,7 @@ fn approve_needs_no_task_and_a_closed_task_opens_again() {
     let mut p = mailing_params();
     p["fourEyes"] = json!(true);
     let id = with_list(&h, &p, &list_of(2));
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     assert_eq!(
         task_of(&h, &id).unwrap()["subject"],
         "approve · 2 · four-eyes"
@@ -5288,7 +5335,7 @@ fn a_further_cancel_detaches_the_task() {
     // never approved, with the approval task
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(2));
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     assert!(task_of(&h, &id).is_some());
     let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
     assert_eq!(r["more"], true, "{r}");
@@ -5304,9 +5351,9 @@ fn a_further_cancel_detaches_the_task() {
     );
     assert!(task_of(&h, &id).is_none());
     assert!(h.calls_of("mail:cancelCampaign").is_empty());
-    // without a task and anything handed over: more is false
+    // without a task, a preparation and anything handed over: more is false
     let h = Fake::new();
-    let id = with_list(&h, &mailing_params(), &list_of(2));
+    let id = new_mailing(&h, &mailing_params());
     let r = h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
     assert_eq!(r["more"], false, "{r}");
 
@@ -5348,9 +5395,18 @@ fn a_further_cancel_detaches_the_task() {
 #[test]
 fn progress_shows_the_task_and_the_new_counts() {
     let h = Fake::new();
+    // checked in part, as a loop of 0.2.0 left it
     let id = with_list(&h, &mailing_params(), &list_of(30));
-    render_batch(&h, &json!({ "id": id })).unwrap();
-    assert_eq!(h.attrs(&id, MAILING)["status"], "rendering");
+    check(&h, &id).unwrap();
+    {
+        let mut k = h.k.borrow_mut();
+        let o = k.objects.get_mut(&id).unwrap();
+        o.parts.remove(crate::task::PREPARING);
+        o.parts
+            .get_mut(MAILING)
+            .unwrap()
+            .insert("status".into(), json!("rendering"));
+    }
     let p = progress(&h, &json!({ "id": id })).unwrap();
     assert_eq!(
         (
@@ -5362,7 +5418,7 @@ fn progress_shows_the_task_and_the_new_counts() {
         "{p}"
     );
     assert!(p.get("task").is_none() && p.get("failedAckAt").is_none());
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     let p = progress(&h, &json!({ "id": id })).unwrap();
     assert_eq!(
         p["task"],
@@ -5421,7 +5477,7 @@ fn check_failed_counts_the_rows_that_failed() {
         csv.push_str(&format!("r{i}@example.org;;R{i};N;{f};1\n"));
     }
     let id = with_list(&h, &p, &csv);
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    let r = check(&h, &id).unwrap();
     assert_eq!(
         (r["failed"].as_u64(), r["left"].as_u64()),
         (Some(9), Some(5)),
@@ -5429,7 +5485,7 @@ fn check_failed_counts_the_rows_that_failed() {
     );
     assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 9);
     assert!(task_of(&h, &id).is_none());
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 10);
     let t = task_of(&h, &id).unwrap();
     assert_eq!(
@@ -5439,18 +5495,18 @@ fn check_failed_counts_the_rows_that_failed() {
     assert_eq!(ends(&h, &id, "assignees"), ["acct-author"]);
     // a restart sets the count to 0
     set_attr(&h, &id, MAILING, "preheader", json!("neu"));
-    let r = render_batch(&h, &json!({ "id": id })).unwrap();
+    let r = check(&h, &id).unwrap();
     assert_eq!(r["restarted"], true, "{r}");
     assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 0);
-    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    while check(&h, &id).unwrap()["left"] != 0 {}
     assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 10);
     // checked in part before the count existed: no count on the way, counted at the end
     let h = Fake::new();
     let id = with_list(&h, &p, &csv);
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     del_attr(&h, &id, MAILING, "checkFailed");
     assert!(task::wanted(&h.get_as_system(&id).unwrap(), h.now()).is_none());
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     assert_eq!(h.attrs(&id, MAILING)["checkFailed"], 10);
     assert_eq!(task_of(&h, &id).unwrap()["subject"], "rows_failed · 10/30");
 }
@@ -5462,7 +5518,7 @@ fn check_failed_counts_the_rows_that_failed() {
 fn a_change_of_role_in_both_places_of_attaching() {
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(2));
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     assert_eq!(task_of(&h, &id).unwrap()["role"], "massmail:approver");
     del_attr(&h, &id, MAILING, "renderedHash");
     let view = h.get_as_system(&id).unwrap();
@@ -5570,7 +5626,7 @@ fn watch_attaches_what_is_due_and_its_rule_fits_the_place_of_attaching() {
     h.job(|h| task::sync_task_with(h, &id, false).map(|o| json!(o.as_str())))
         .unwrap();
     *h.commit_checks_role.borrow_mut() = false;
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     h.order_as_system(&Value::Array(task::detach_ops(&id)))
         .unwrap();
     *h.commit_checks_role.borrow_mut() = true;
@@ -5841,7 +5897,7 @@ fn a_first_cancel_that_cannot_read_again_says_more() {
 fn cancel_leaves_a_blocked_task() {
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(2));
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
     h.k.borrow_mut()
         .objects
         .get_mut(&id)
@@ -5873,7 +5929,7 @@ fn note_change_with_a_foreign_task_writes_only_the_fingerprint() {
             .unwrap()
             .clone(),
     );
-    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    while check(&h, &id).unwrap()["left"] != 0 {}
     assert!(h.attrs(&id, MAILING)["renderedHash"].is_string());
     let n = h.k.borrow().orders.len();
     h.job(|h| {
@@ -5896,7 +5952,7 @@ fn a_note_change_that_loses_a_race_undoes_the_save() {
     let h = Fake::new();
     mailing_hooks(&h);
     let id = with_list(&h, &mailing_params(), &list_of(2));
-    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    while check(&h, &id).unwrap()["left"] != 0 {}
     let before = h.attrs(&id, MAILING);
     let save = |h: &Fake| {
         h.job(|h| {
@@ -6018,14 +6074,11 @@ fn put_list(h: &Fake, id: &str, bytes: &[u8], filename: &str) {
     );
 }
 
-/// A mailing created with `params`, the list `csv` taken in and its preparation asked for.
+/// A mailing created with `params` and the list `csv` taken in by `loadRecipients`, without the
+/// short way: the part hangs, nothing is read yet.
 fn accepted(h: &Fake, params: &Value, csv: &str) -> String {
-    let id = create_mailing(h, params).unwrap()["mailing"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    put_list(h, &id, csv.as_bytes(), "list.csv");
-    h.job(|h| prepare(h, &json!({ "id": id }))).unwrap();
+    let id = new_mailing(h, params);
+    h.job(|h| Ok(taken_in(h, &id, csv))).unwrap();
     assert!(has_preparing(h, &id));
     id
 }
@@ -6171,15 +6224,16 @@ fn step_prepare_loads_and_checks_2000_rows() {
     );
 }
 
+// The short way of loadRecipients and the portions give the same rows in the same order.
 #[test]
-fn step_prepare_orders_the_rows_as_load_recipients() {
+fn the_short_way_orders_the_rows_as_the_portions() {
     let h = Fake::new();
     let mut p = mailing_params();
     p["attachmentColumn"] = json!("datei");
     p["skipColumn"] = json!("senden");
     let files = ["c.pdf", "", "./a.pdf", "a.pdf", "b.pdf", ""];
     let mut csv = format!("{HEADER};datei;senden\n");
-    for i in 0..95 {
+    for i in 0..24 {
         let skip = if i % 19 == 7 { "nein" } else { "ja" };
         csv.push_str(&format!(
             "r{i}@example.org;;R{i};N{};;1;{};{skip}\n",
@@ -6187,16 +6241,21 @@ fn step_prepare_orders_the_rows_as_load_recipients() {
             files[i % files.len()]
         ));
     }
-    let old = with_list(&h, &p, &csv);
+    let short = new_mailing(&h, &p);
+    let up = h.upload(csv.as_bytes());
+    load_recipients(&h, &json!({ "id": short, "upload": up })).unwrap();
+    assert!(!has_preparing(&h, &short));
     let new = accepted(&h, &p, &csv);
     step_all(&h, &new);
-    let strip = |v: Vec<(u64, u64, Value)>| v;
-    assert_eq!(strip(rows_by_seq(&h, &old)), strip(rows_by_seq(&h, &new)));
-    assert_eq!(h.attrs(&new, MAILING)["skipped"], 5);
-    assert_eq!(
-        h.attrs(&new, MAILING)["columns"],
-        h.attrs(&old, MAILING)["columns"]
-    );
+    assert_eq!(rows_by_seq(&h, &short), rows_by_seq(&h, &new));
+    assert_eq!(h.attrs(&new, MAILING)["skipped"], 1);
+    for k in ["columns", "skipped", "rows", "listOptions", "listSha256"] {
+        assert_eq!(
+            h.attrs(&new, MAILING)[k],
+            h.attrs(&short, MAILING)[k],
+            "{k}"
+        );
+    }
 }
 
 // A portion repeated after a lost answer creates nothing twice; it writes at the version read.
@@ -6555,9 +6614,18 @@ fn the_filters_of_the_drone_follow_the_part() {
 #[test]
 fn the_preparation_does_not_write_rendering() {
     let h = Fake::new();
+    // checked in part, as a loop of 0.2.0 left it
     let id = with_list(&h, &mailing_params(), &list_of(30));
-    render_batch(&h, &json!({ "id": id })).unwrap();
-    assert_eq!(h.attrs(&id, MAILING)["status"], "rendering");
+    check(&h, &id).unwrap();
+    {
+        let mut k = h.k.borrow_mut();
+        let o = k.objects.get_mut(&id).unwrap();
+        o.parts.remove(crate::task::PREPARING);
+        o.parts
+            .get_mut(MAILING)
+            .unwrap()
+            .insert("status".into(), json!("rendering"));
+    }
     put_list(&h, &id, list_of(30).as_bytes(), "list.csv");
     let n = h.k.borrow().orders.len();
     h.job(|h| prepare(h, &json!({ "id": id }))).unwrap();
@@ -6588,8 +6656,8 @@ fn the_preparation_does_not_write_rendering() {
 fn the_done_portion_counts_failed_rows_of_an_older_draft() {
     let h = Fake::new();
     let id = with_list(&h, &mailing_params(), &list_of(30));
-    render_batch(&h, &json!({ "id": id })).unwrap();
-    render_batch(&h, &json!({ "id": id })).unwrap();
+    check(&h, &id).unwrap();
+    check(&h, &id).unwrap();
     let d = by_status(&h, "rendered")[0].clone();
     h.k.borrow_mut()
         .objects
@@ -6621,7 +6689,7 @@ fn prepare_checks_again_after_a_change_and_small_lists_at_once() {
     let h = Fake::new();
     mailing_hooks(&h);
     let id = with_list(&h, &mailing_params(), &list_of(60));
-    while render_batch(&h, &json!({ "id": id })).unwrap()["left"] != 0 {}
+    while check(&h, &id).unwrap()["left"] != 0 {}
     put_list(&h, &id, list_of(60).as_bytes(), "list.csv");
     h.job(|h| {
         h.order(&json!([{ "op": "update", "id": id, "types": { MAILING: { "subject": "Neu {{ vorname }}" } } }]))
@@ -6651,7 +6719,7 @@ fn prepare_checks_again_after_a_change_and_small_lists_at_once() {
     assert_eq!(step_all(&h, &id).len(), 1);
     assert!(!orders_since(&h, n).contains(DELIVERY));
     // up to 25 rows: checked within the call, without the part
-    let small = with_list(&h, &mailing_params(), &list_of(5));
+    let small = older(&h, &mailing_params(), &list_of(5));
     put_list(&h, &small, list_of(5).as_bytes(), "list.csv");
     let r = h.job(|h| prepare(h, &json!({ "id": small }))).unwrap();
     assert!(!has_preparing(&h, &small));
@@ -6713,7 +6781,7 @@ fn a_preparation_stalls_and_goes_with_a_cancelled_mailing() {
         chrono::DateTime::parse_from_rfc3339(AT).unwrap().into();
     h.set_now(t0);
     // a task of the module gives way to the preparation
-    let id = with_list(&h, &mailing_params(), &list_of(30));
+    let id = older(&h, &mailing_params(), &list_of(30));
     h.job(|h| task::sync_task(h, &id).map(|o| json!(o.as_str())))
         .unwrap();
     assert_eq!(task_of(&h, &id).unwrap()["subject"], "check_needed");
@@ -6790,4 +6858,278 @@ fn the_author_writes_between_portions() {
     h.locked.borrow_mut().clear();
     step_all(&h, &id);
     assert_eq!(h.attrs(&id, MAILING)["name"], "Anders");
+}
+
+// Taking a list in.
+
+/// The answer of `loadRecipients` has the same fields whichever way it went.
+fn answer_keys(r: &Value) -> Vec<String> {
+    let mut k: Vec<String> = r
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| *k != "task")
+        .cloned()
+        .collect();
+    k.sort();
+    k
+}
+
+// A content over 256 KiB is not read in the call: the part is attached and the answer is
+// `{mailing, prepare}`; without upload, `massmail.bad_params`. The content is taken first, then
+// size and SHA-256 come from the object view; `listSha256` is the kernel's value.
+#[test]
+fn a_large_list_is_taken_in_without_reading_it() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    let e = load_recipients(&h, &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.bad_params");
+    assert!(
+        e.contains("\"param\":\"upload\"") && e.contains("prepare"),
+        "{e}"
+    );
+    h.content_sizes
+        .borrow_mut()
+        .insert(id.clone(), crate::prepare::SHORT_LIST + 1);
+    let before = h.k.borrow().orders.len();
+    let up = h.upload(list_of(3).as_bytes());
+    let r = h
+        .job(|h| load_recipients(h, &json!({ "id": id, "upload": up })))
+        .unwrap();
+    assert_eq!(answer_keys(&r), ["mailing", "prepare"], "{r}");
+    assert_eq!(r["prepare"]["state"], "working");
+    assert!(
+        h.content_reads.borrow().get(&id).is_none(),
+        "the list was read"
+    );
+    assert!(has_preparing(&h, &id));
+    assert!(deliveries(&h).is_empty());
+    // first the content (by the caller), then the carrier's write
+    {
+        let k = h.k.borrow();
+        let o = &k.orders[before..];
+        assert!(!o[0].0 && o[0].1.to_string().contains("\"content\""));
+        assert!(o[1].0);
+    }
+    let view = h.view(&id).unwrap();
+    assert_eq!(
+        h.attrs(&id, MAILING)["listSha256"],
+        view["content"]["sha256"]
+    );
+    // over 16 MiB: taken in all the same, the first portion ends in list_too_large unread
+    let big = new_mailing(&h, &mailing_params());
+    h.content_sizes
+        .borrow_mut()
+        .insert(big.clone(), (16 << 20) + 1);
+    let up = h.upload(list_of(3).as_bytes());
+    h.job(|h| load_recipients(h, &json!({ "id": big, "upload": up })))
+        .unwrap();
+    let r = step(&h, &big).unwrap();
+    assert_eq!(r["prepare"]["error"]["error_id"], "massmail.list_too_large");
+    assert!(h.content_reads.borrow().get(&big).is_none());
+}
+
+// The short way: up to 25 rows are loaded and checked within the call, without the part, with the
+// task to approve; 26 rows are only taken in. The answer has the same fields both times.
+#[test]
+fn a_small_list_is_loaded_and_checked_within_the_call() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    let up = h.upload(list_of(25).as_bytes());
+    let r = h
+        .job(|h| load_recipients(h, &json!({ "id": id, "upload": up })))
+        .unwrap();
+    let a = h.attrs(&id, MAILING);
+    assert_eq!(
+        (
+            a["rows"].as_u64(),
+            a["loaded"].as_u64(),
+            a["checkedSeq"].as_u64(),
+            a["checkFailed"].as_u64()
+        ),
+        (Some(25), Some(25), Some(25), Some(0))
+    );
+    assert!(a["renderedHash"].is_string());
+    assert!(!has_preparing(&h, &id));
+    assert_eq!(r["prepare"]["state"], "none", "{r}");
+    assert_eq!(task_of(&h, &id).unwrap()["subject"], "approve · 25");
+    // the fingerprint is the one a check by hand would find: approve takes it
+    h.job(|h| approve(h, &json!({ "id": id, "count": 25, "autoSend": false })))
+        .unwrap();
+    // 26 rows: taken in only
+    let id26 = new_mailing(&h, &mailing_params());
+    let up = h.upload(list_of(26).as_bytes());
+    let r26 = h
+        .job(|h| load_recipients(h, &json!({ "id": id26, "upload": up })))
+        .unwrap();
+    assert!(has_preparing(&h, &id26));
+    assert!(h.attrs(&id26, MAILING).get("rows").is_none());
+    assert_eq!(r26["prepare"]["state"], "working");
+    assert_eq!(answer_keys(&r), answer_keys(&r26));
+}
+
+// The short way with a list that has errors: the part in its error state, no row. A read that
+// fails at an asset, or the time budget: only taken in, nothing of the short way written, the call
+// works.
+#[test]
+fn the_short_way_records_list_errors_and_leaves_the_rest_to_the_portions() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    let up = h.upload(format!("{HEADER}\nnot an address;;A;B;;1\n").as_bytes());
+    let r = h
+        .job(|h| load_recipients(h, &json!({ "id": id, "upload": up })))
+        .unwrap();
+    assert_eq!(r["prepare"]["state"], "failed", "{r}");
+    assert_eq!(r["prepare"]["error"]["error_id"], "massmail.bad_rows");
+    assert!(deliveries(&h).is_empty());
+    assert_eq!(
+        task_of(&h, &id).unwrap()["subject"],
+        "prepare_failed · massmail.bad_rows"
+    );
+    // an asset of the letterhead that cannot be read
+    let id = new_mailing(&h, &mailing_params());
+    h.content_errors
+        .borrow_mut()
+        .insert("as1".into(), kernel_error("rights.denied"));
+    let up = h.upload(list_of(3).as_bytes());
+    let r = h
+        .job(|h| load_recipients(h, &json!({ "id": id, "upload": up })))
+        .unwrap();
+    h.content_errors.borrow_mut().clear();
+    assert_eq!(r["prepare"]["state"], "working", "{r}");
+    assert!(has_preparing(&h, &id));
+    let a = h.attrs(&id, MAILING);
+    assert!(a.get("rows").is_none() && a.get("renderedHash").is_none());
+    assert!(deliveries(&h).is_empty());
+    // more than 2 s: one second per reading of the clock
+    let id = new_mailing(&h, &mailing_params());
+    let up = h.upload(list_of(3).as_bytes());
+    h.set_tick(chrono::Duration::seconds(1));
+    let r = h
+        .job(|h| load_recipients(h, &json!({ "id": id, "upload": up })))
+        .unwrap();
+    h.set_tick(chrono::Duration::zero());
+    assert_eq!(r["prepare"]["state"], "working", "{r}");
+    assert!(h.attrs(&id, MAILING).get("rows").is_none());
+    assert!(deliveries(&h).is_empty());
+}
+
+// A new list after the error state works; with rows created it is `massmail.already_loaded`;
+// `listOptions` carries the file name and media type; `listSha256` is the kernel's value.
+#[test]
+fn a_new_list_replaces_one_in_its_error_state() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    let up = h.upload(b"to;vorname\nanna@example.org;Anna\n");
+    load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap();
+    assert_eq!(h.attrs(&id, PREPARING)["prepareStatus"], "failed");
+    let csv = list_of(3);
+    let up = h.upload(csv.as_bytes());
+    let r = h
+        .job(|h| {
+            load_recipients(
+                h,
+                &json!({ "id": id, "upload": up, "filename": "liste.txt", "mediaType": "text/csv" }),
+            )
+        })
+        .unwrap();
+    assert_eq!(r["prepare"]["state"], "none", "{r}");
+    assert!(!has_preparing(&h, &id));
+    assert!(
+        task_of(&h, &id).unwrap()["subject"]
+            .as_str()
+            .unwrap()
+            .starts_with("approve")
+    );
+    let a = h.attrs(&id, MAILING);
+    let opts: Value = serde_json::from_str(a["listOptions"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (&opts["filename"], &opts["mediaType"], &opts["format"]),
+        (&json!("liste.txt"), &json!("text/csv"), &json!("csv"))
+    );
+    assert_eq!(a["listSha256"], h.view(&id).unwrap()["content"]["sha256"]);
+    assert_eq!(a["listSha256"], json!(sha256_hex(csv.as_bytes())));
+    let up = h.upload(csv.as_bytes());
+    assert_eq!(
+        err_id(&load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap_err()),
+        "massmail.already_loaded"
+    );
+    // taken in without the short way and its rows created by a portion: refused as well
+    let id = accepted(&h, &mailing_params(), &list_of(60));
+    step(&h, &id).unwrap();
+    let up = h.upload(csv.as_bytes());
+    assert_eq!(
+        err_id(&load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap_err()),
+        "massmail.already_loaded"
+    );
+    // a draft of 0.2.0 loaded in one call (no `loaded`) counts as loaded
+    let id = older(&h, &mailing_params(), &list_of(3));
+    {
+        let mut k = h.k.borrow_mut();
+        k.objects
+            .get_mut(&id)
+            .unwrap()
+            .parts
+            .get_mut(MAILING)
+            .unwrap()
+            .remove("loaded");
+    }
+    let up = h.upload(csv.as_bytes());
+    assert_eq!(
+        err_id(&load_recipients(&h, &json!({ "id": id, "upload": up })).unwrap_err()),
+        "massmail.already_loaded"
+    );
+}
+
+// renderBatch is gone: `massmail.unknown_operation` with the way instead, nothing written; no
+// write of the module sets the status `rendering` any more.
+#[test]
+fn render_batch_is_gone_and_nothing_writes_rendering() {
+    let h = Fake::new();
+    let id = loaded(&h);
+    let before = h.k.borrow().orders.len();
+    let e = render_batch(&h, &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.unknown_operation");
+    let v: Value = serde_json::from_str(&e).unwrap();
+    assert_eq!(v["status"], 400);
+    let hint = v["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("prepare") && hint.contains("stepPrepare"),
+        "{hint}"
+    );
+    assert_eq!(h.k.borrow().orders.len(), before);
+    // the whole way, from taking in to the hand-over and a stop: no write names `rendering`
+    let id = approved_n(&h, 60);
+    batch(&h, &id, json!({})).unwrap();
+    h.job(|h| cancel(h, &json!({ "id": id }))).unwrap();
+    let small = approved_n(&h, 3);
+    set_attr(&h, &small, MAILING, "subject", json!("Neu {{ vorname }}"));
+    let all: String =
+        h.k.borrow()
+            .orders
+            .iter()
+            .map(|(_, o)| o.to_string())
+            .collect();
+    assert!(!all.contains("\"rendering\""));
+    // and no code of the module writes it: the only places that name it read it
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    for f in [
+        "mailing.rs",
+        "prepare.rs",
+        "dispatch.rs",
+        "task.rs",
+        "watch.rs",
+        "entry.rs",
+    ] {
+        let text = std::fs::read_to_string(format!("{src}/{f}")).unwrap();
+        for (i, l) in text.lines().enumerate() {
+            if l.contains("\"rendering\"") {
+                assert!(
+                    !l.contains(": \"rendering\"") && !l.contains("json!(\"rendering\")"),
+                    "{f}:{}: {l}",
+                    i + 1
+                );
+            }
+        }
+    }
 }

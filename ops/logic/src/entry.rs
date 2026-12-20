@@ -1,5 +1,5 @@
 //! The entry of one row: what the module `mail` gets for one mail of a mailing (`items[]` of
-//! `mail:sendRendered`), built in one place for `preview`, `renderBatch` and the hand-over.
+//! `mail:sendRendered`), built in one place for `preview`, the check and the hand-over.
 //!
 //! The mail merge of the kernel (`i3cm_text::merge`) fills subject and body from the row and
 //! builds the parts (HTML, text, images); it has no I/O, clock or randomness, so the same inputs

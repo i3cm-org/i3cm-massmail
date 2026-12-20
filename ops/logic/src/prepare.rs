@@ -522,7 +522,7 @@ pub(crate) fn read_rows(
             ),
         )));
     }
-    let (rows, skipped) = mailing::list_rows(&table, opts, None)?;
+    let (rows, skipped) = mailing::list_rows(&table, opts);
     let mut bad: Vec<(usize, String)> = rows
         .iter()
         .filter_map(|r| row_problem(&r.row, opts, &m.attrs).map(|p| (r.line, p)))
@@ -624,7 +624,7 @@ fn load_portion(
             Ok(t) => t,
             Err(e) => return write_final(host, id, view, a, &unreadable(&opts.format, &e)),
         };
-    let (rows, _) = mailing::list_rows(&table, &opts, None)?;
+    let (rows, _) = mailing::list_rows(&table, &opts);
     let total = int(a, "rows").unwrap_or(0);
     if rows.len() as u64 != total {
         return write_final(
@@ -931,6 +931,311 @@ fn in_call(
         )))
     };
     Ok(work().unwrap_or(None))
+}
+
+/// The largest content `loadRecipients` reads to take the short way.
+pub const SHORT_LIST: u64 = 256 << 10;
+
+/// The media type a list is kept with when the call names none.
+fn media_of(format: &str) -> &'static str {
+    match format {
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "json" => "application/json",
+        _ => "text/csv",
+    }
+}
+
+/// What the short way of `loadRecipients` found, in memory and without a write.
+enum Short {
+    /// Nothing to keep: a larger content, more rows, a failed read, the time budget.
+    None,
+    /// A final error of the list.
+    Final(Final),
+    /// Every row read, checked and built; the mails are built again with the ids of the rows.
+    Rows(Box<Ready>),
+}
+
+/// A list the short way read, with what its mails are built from.
+struct Ready {
+    m: Loaded,
+    t: i3cm_text::merge::Template,
+    inp: entry::Inputs,
+    fp: String,
+    list: ReadList,
+}
+
+/// Whether the time budget of a check is spent since `start`.
+fn spent(host: &dyn Host, start: chrono::DateTime<chrono::Utc>) -> bool {
+    (host.now() - start).num_milliseconds() >= mailing::RENDER_BUDGET_MS
+}
+
+/// The short way of `loadRecipients`: the content read once as the carrier and everything
+/// computed in memory, without a write. An error of a read ends it (the caller takes it as
+/// [`Short::None`]); so does a list of more than [`IN_CALL_ROWS`] rows and the time budget.
+fn short_way(
+    host: &dyn Host,
+    id: &str,
+    sha: &str,
+    opts: &ListOptions,
+    start: chrono::DateTime<chrono::Utc>,
+) -> Result<Short, String> {
+    let bytes = host.content_as_system(id)?;
+    if sha256_hex(&bytes) != sha {
+        return Ok(Short::None);
+    }
+    let mut m = mailing::load(host, id, true)?;
+    // the fingerprint holds the list as it will be kept
+    m.attrs.insert("listSha256".into(), json!(sha));
+    let list = match read_rows(&m, &bytes, opts)? {
+        Ok(l) => l,
+        Err(f) => return Ok(Short::Final(f)),
+    };
+    if list.0.len() as u64 > IN_CALL_ROWS || spent(host, start) {
+        return Ok(Short::None);
+    }
+    mailing::check_call_values(m.attrs.iter().map(|(k, v)| (k.as_str(), v)))?;
+    let t = template(&m)?;
+    let inp = entry::inputs(host, &m, true)?;
+    let fp = fingerprint(&m, &inp, &sender(host, &m, true)?);
+    // every mail built once under a stand-in key: a row that cannot be built is a result of the
+    // check, a read that fails (an asset of a row) ends the short way
+    for r in &list.0 {
+        if spent(host, start) {
+            return Ok(Short::None);
+        }
+        if let Err(e) = entry::build(host, &m, &t, &inp, &r.row, "check")
+            && !error_id_of(&e).is_some_and(|i| i.starts_with("massmail."))
+        {
+            return Ok(Short::None);
+        }
+    }
+    if spent(host, start) {
+        return Ok(Short::None);
+    }
+    Ok(Short::Rows(Box::new(Ready {
+        m,
+        t,
+        inp,
+        fp,
+        list,
+    })))
+}
+
+/// The part attached with `values`, or, while it hangs, set to them (`null` empties).
+fn part_set(id: &str, hangs: bool, values: Value, after: &mut Value) -> Value {
+    if hangs {
+        return part_op(id, values, after);
+    }
+    let kept: Map<String, Value> = values
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    with_values(after, PREPARING, &values);
+    json!({ "op": "attach", "id": id, "type": PREPARING, "values": kept })
+}
+
+/// `loadRecipients {id, upload, filename?, mediaType?, format?, delimiter?, sheet?}`: takes a
+/// recipient list in. It does only what is bounded whatever the list holds, and refuses only what
+/// the caller can mend: no `upload` (`massmail.bad_params`), no right to write the mailing
+/// (`rights.denied`), no draft (`massmail.not_draft`), rows created already
+/// (`massmail.already_loaded`). A new list replaces one taken in before, as long as no row is
+/// created.
+///
+/// 1. The upload becomes the mailing's content, in the caller's identity.
+/// 2. The mailing is read again as the carrier; its view names `content.size` and
+///    `content.sha256`, which is kept as `listSha256`.
+/// 3. **Short way, in memory:** a content of at most 256 KiB is read once as the carrier and the
+///    list is read and checked; with at most 25 rows every mail is built as well. A larger
+///    content is not read. A read that fails, more rows, or more than 2 s end the short way
+///    without a trace.
+/// 4. As the carrier: `listSha256` and `listOptions` (`format`, `delimiter`, `sheet`, `filename`,
+///    `mediaType`), and `rows`, `columns`, `skipped`, `loaded`, `checkedSeq`, `checkFailed`,
+///    `renderedHash` emptied. Without the short way the part `massmail:Preparing` is attached
+///    (or set back) for the preparation in portions; a final error of the list found on the short
+///    way puts it into its error state (`prepareStatus: failed`, `prepareError`). When the short
+///    way holds, the rows are created and, at the version this gives, checked: the mails are
+///    built again with the ids of the rows, which are part of what is handed over. No part then.
+/// 5. The task follows in the same order.
+///
+/// Answers `{mailing, prepare, task?}` in every case; `progress` tells the rest.
+pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let start = host.now();
+    let id = id_param(params, "give the id of the mailing")?;
+    let Some(handle) = str_param(params, "upload") else {
+        return Err(bad(
+            "upload",
+            "upload is required",
+            "upload the list first (POST /v1/uploads) and give its handle; a list taken in is prepared without another call: follow it with progress, ask for it again with prepare",
+        ));
+    };
+    let m = mailing::load(host, &id, false)?;
+    let id = m.id.clone();
+    if !host.may(&id, &format!("write@{MAILING}"))? {
+        return Err(denied(&id));
+    }
+    if !is_draft(&m.attrs) {
+        return Err(error(
+            "massmail.not_draft",
+            "recipients are loaded only into a draft",
+            json!({ "id": id, "status": status_of(&m.attrs), "hint": "create a new mailing" }),
+        ));
+    }
+    if int(&m.attrs, "loaded")
+        .or_else(|| int(&m.attrs, "rows"))
+        .unwrap_or(0)
+        > 0
+    {
+        return Err(error(
+            "massmail.already_loaded",
+            "the rows of the mailing are created already",
+            json!({ "id": id, "hint": "create a new mailing for another list" }),
+        ));
+    }
+    let filename = str_param(params, "filename").unwrap_or_else(|| "recipients.csv".into());
+    let given_media = str_param(params, "mediaType");
+    let format = str_param(params, "format")
+        .unwrap_or_else(|| recipients::detect_format(&filename, given_media.as_deref()).into());
+    let media_type = given_media.unwrap_or_else(|| media_of(&format).into());
+    // first write: the list as the mailing's content, in the caller's identity
+    let content = vec![
+        json!({ "op": "content", "id": id, "mediaType": media_type, "filename": filename, "upload": handle }),
+    ];
+    let version = version_of(&m.view);
+    if version.is_null() {
+        host.order(&Value::Array(content))?;
+    } else {
+        let mut expect = Map::new();
+        expect.insert(id.clone(), version);
+        host.order(&json!({ "ops": content, "expectVersions": expect }))?;
+    }
+    // read again as the carrier: the kernel names size and SHA-256 of the content just taken
+    let view = host.get_as_system(&id).map_err(|_| not_a_mailing(&id))?;
+    let a = part(&view, MAILING).cloned().unwrap_or_default();
+    let size = view
+        .get("content")
+        .and_then(|c| c.get("size"))
+        .and_then(Value::as_u64);
+    let sha = match view
+        .get("content")
+        .and_then(|c| c.get("sha256"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => s.to_string(),
+        // a kernel that names no SHA-256: the content read once to compute it
+        None => sha256_hex(&host.content_as_system(&id)?),
+    };
+    let mut opts = reading_options(&a);
+    opts.format = format;
+    opts.delimiter = str_param(params, "delimiter").and_then(|d| d.chars().next());
+    opts.sheet = str_param(params, "sheet");
+    opts.filename = Some(filename);
+    opts.media_type = Some(media_type);
+    let taken = json!({
+        "format": opts.format, "delimiter": opts.delimiter.map(String::from), "sheet": opts.sheet,
+        "filename": opts.filename, "mediaType": opts.media_type,
+    })
+    .to_string();
+    let short = match size {
+        Some(s) if s <= SHORT_LIST => {
+            short_way(host, &id, &sha, &opts, start).unwrap_or(Short::None)
+        }
+        _ => Short::None,
+    };
+    let hangs = preparing(&view).is_some();
+    let now = host.now();
+    let mut after = view.clone();
+    let emptied = json!({
+        "listSha256": sha, "listOptions": taken, "rows": null, "columns": null, "skipped": null,
+        "loaded": null, "checkedSeq": null, "checkFailed": null, "renderedHash": null,
+    });
+    let (m, t, inp, fp, list) = match short {
+        Short::None => {
+            let ops = vec![
+                mailing_op(&id, &a, emptied, &mut after),
+                part_set(
+                    &id,
+                    hangs,
+                    json!({ "prepareSince": stamp(now), "prepareStatus": null, "prepareTries": null,
+                            "prepareRetryAfter": null, "prepareError": null }),
+                    &mut after,
+                ),
+            ];
+            let outcome = commit(host, &id, &view, ops, &after)?;
+            return Ok(answer(host, &id, &after, outcome, false));
+        }
+        Short::Final(f) => {
+            let ops = vec![
+                mailing_op(&id, &a, emptied, &mut after),
+                part_set(
+                    &id,
+                    hangs,
+                    json!({ "prepareSince": stamp(now), "prepareStatus": "failed", "prepareTries": null,
+                            "prepareRetryAfter": null, "prepareError": f.text() }),
+                    &mut after,
+                ),
+            ];
+            let outcome = commit(host, &id, &view, ops, &after)?;
+            return Ok(answer(host, &id, &after, outcome, false));
+        }
+        Short::Rows(r) => {
+            let Ready {
+                m,
+                t,
+                inp,
+                fp,
+                list,
+            } = *r;
+            (m, t, inp, fp, list)
+        }
+    };
+    // the short way holds: the rows created with the list's attributes, the part gone ...
+    let (rows, skipped, columns) = list;
+    let n = rows.len();
+    let room = room_of_mailing(host, &m)?;
+    let mut ops = row_ops(&id, &room, &rows, 0, n);
+    ops.push(mailing_op(
+        &id,
+        &a,
+        json!({ "listSha256": sha, "listOptions": opts.to_json(), "columns": columns, "rows": n,
+                "skipped": skipped, "loaded": n, "checkedSeq": 0, "checkFailed": 0,
+                "renderedHash": null }),
+        &mut after,
+    ));
+    if hangs {
+        ops.push(detach_op(&id, &mut after));
+    }
+    order_expecting(host, &id, &version_of(&view), ops)?;
+    // ... then the rows checked at the version this gave, with their ids, and the task in step
+    let view = host.get_as_system(&id).map_err(|_| not_a_mailing(&id))?;
+    let a = part(&view, MAILING).cloned().unwrap_or_default();
+    let created = rows_in(host, &id, 0, n as u64)?;
+    let (mut ops, ok, failed) = mailing::check_rows(host, &m, &t, &inp, &created, host.now());
+    let done = (ok + failed) as u64;
+    let mut after = view.clone();
+    ops.push(mailing_op(
+        &id,
+        &a,
+        json!({ "renderedHash": fp, "checkedSeq": done, "checkFailed": failed }),
+        &mut after,
+    ));
+    // a check cut short by the time budget is left to the preparation in portions
+    if done < n as u64 {
+        ops.push(part_set(
+            &id,
+            false,
+            json!({ "prepareSince": stamp(host.now()) }),
+            &mut after,
+        ));
+    }
+    let outcome = commit(host, &id, &view, ops, &after)?;
+    Ok(answer(host, &id, &after, outcome, false))
 }
 
 /// `checkPreparing` (hook, `hookOnly`, phase `before` of `create`, `update` and `delete` of

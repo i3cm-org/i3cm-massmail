@@ -7,16 +7,18 @@
 //! 1. `createMailing` stores the template (subject, body, letterhead, sender mailbox, address
 //!    columns); assets (images, stylesheets, fonts, attachments) are `massmail:Asset` objects,
 //!    part of the mailing or of a letterhead, written through the API.
-//! 2. `loadRecipients` reads the recipient list (CSV, XLSX, ODS, JSON), checks its columns
-//!    against the template and stores one row (`massmail:Delivery`) per recipient, at most 40 per
-//!    call, numbered by `seq` (rows naming the same file one after the other). Rows are fixed
-//!    once loaded: the hook `checkRow` refuses every create, change and delete of a row by anyone
-//!    but the module.
+//! 2. `loadRecipients` takes the recipient list (CSV, XLSX, ODS, JSON) in with one call (module
+//!    `prepare`): a list of at most 25 rows and 256 KiB is read, loaded and checked within the
+//!    call; any other gets the part `massmail:Preparing`, and `stepPrepare` reads it, checks its
+//!    columns against the template and stores one row (`massmail:Delivery`) per recipient, at most
+//!    40 per portion, numbered by `seq` (rows naming the same file one after the other). Rows
+//!    cannot be changed once loaded: the hook `checkRow` refuses every create, change and delete
+//!    of a row by anyone but the module.
 //! 3. `preview` builds the mail of one row and stores nothing.
-//! 4. `renderBatch` checks the rows, a limited number per call, until nothing is left: it builds
-//!    the entry each row would hand to the module `mail` (`entry`, with the kernel's mail merge
-//!    `i3cm_text::merge`) and records at the row whether it can be sent, its size and the
-//!    fingerprint of its parts. It stores no message.
+//! 4. The check, within `loadRecipients` and `prepare` for up to 25 rows, else in the portions of
+//!    `stepPrepare`, builds the entry each row would hand to the module `mail` (`entry`, with the
+//!    kernel's mail merge `i3cm_text::merge`) and records at the row whether it can be sent, its
+//!    size and the fingerprint of its parts. It stores no message. `renderBatch` is gone.
 //! 5. `approve` is the confirmation of a person: only when the list is loaded, every row was
 //!    checked and none failed, with the number of mails the approver saw, by a person allowed to
 //!    approve (profile `approver`; with `fourEyes` not the author, and only a mailing that names
@@ -24,7 +26,7 @@
 //!    the fingerprints of the rows in blocks of 20 (`rowHashes`) at the approval and makes the
 //!    approver the mailing's `dispatcher`. The state of a mailing (`status`, `createdBy`,
 //!    `renderedHash`, `approvedBy`, …) is written by the module only: the hook `checkMailing`
-//!    refuses it to everyone else, and a mailing past `rendering` cannot be changed at all. The
+//!    refuses it to everyone else, and an approved or cancelled mailing cannot be changed at all. The
 //!    hook `checkApproval` lets an approval stand only together with the state `approve` writes.
 //!    Unless `autoSend` is false, `approve` also creates a generator in the approver's identity
 //!    that calls `sendBatch` once a minute.
@@ -72,9 +74,9 @@ use serde_json::{Map, Value, json};
 pub use dispatch::send_batch;
 pub use mailing::{
     acknowledge, approve, cancel, check_approval, check_mailing, check_row, create_mailing,
-    load_recipients, note_change, preview, progress, render_batch,
+    note_change, preview, progress, render_batch,
 };
-pub use prepare::{check_preparing, fail_prepare, prepare, step_prepare};
+pub use prepare::{check_preparing, fail_prepare, load_recipients, prepare, step_prepare};
 pub use task::sync_task;
 pub use watch::watch;
 

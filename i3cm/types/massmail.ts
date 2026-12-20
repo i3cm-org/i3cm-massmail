@@ -36,7 +36,7 @@ export class Asset {
  * A mailing: one template sent to every row of a recipient list. The template is `subject` and
  * `body` (Markdown, HTML or text, `format`), with MiniJinja placeholders `{{ column }}` filled
  * from the row and escaped for the format; `letterhead` frames it. The content is the recipient
- * list as loaded (`loadRecipients`); `columns`, `rows`, `skipped` and `listSha256` describe it.
+ * list as taken in (`loadRecipients`); `columns`, `rows`, `skipped` and `listSha256` describe it.
  *
  * Sender: the address the module `mail` sends from for `mailbox` (the first that is set of
  * `sendFrom`, `smtpAccount` and `account`) with `fromName`; `mail` writes the sender headers
@@ -49,16 +49,18 @@ export class Asset {
  * the header `X-SES-CONFIGURATION-SET` with its value to each package handed to `mail`.
  * `maxMailSizeKb` (1 to 2048, default 2048) limits one mail as the module `mail` counts it.
  *
- * `status`: `draft` (template and list may still change; mails are checked), `rendering` (a
- * `renderBatch` left rows to check), `approved` (`approvedBy`, `approvedAt`) or `cancelled`.
+ * `status`: `draft` (template and list may still change; mails are checked), `approved`
+ * (`approvedBy`, `approvedAt`) or `cancelled`; `rendering` is no longer written and counts as a
+ * draft (drafts of 0.2.0 may carry it; every write of the module there sets `draft`).
  * `checkedSeq`: every row up to this `seq` is checked, every row after it is `pending`.
  * `renderedHash` is the fingerprint of everything the checked mails came from; a change of
- * template, letterhead, assets, list, mailbox or its sender address makes `approve` refuse and the
- * next `renderBatch` start over. With `fourEyes` the author may not approve; once on, it stays on.
- * The list is loaded in portions: `loaded` counts the rows created so far (complete when it is
- * `rows`), `listOptions` keeps, as JSON, the reading options of the list and the column settings
- * (`toColumns`, `ccColumns`, `bccColumns`, `skipColumn`, `attachmentColumn`) of the first call;
- * while the list is being loaded these columns cannot change. When it is
+ * template, letterhead, assets, list, mailbox or its sender address makes `approve` refuse;
+ * `prepare` asks for a new check, which starts over. With `fourEyes` the author may not approve; once on, it stays on.
+ * The rows are created in portions: `loaded` counts the rows created so far (complete when it is
+ * `rows`), `listOptions` keeps, as JSON, the reading options the list was taken in with
+ * (`format`, `delimiter`, `sheet`, `filename`, `mediaType`) and, once it is read, the column
+ * settings (`toColumns`, `ccColumns`, `bccColumns`, `skipColumn`, `attachmentColumn`); while the
+ * list is being loaded these columns cannot change. When it is
  * approved, `dispatcher` is the account of the person who approved it, the only one that hands
  * it over (`sendBatch`; `mail` checks it as well), and `sender` the sender address of the mailbox
  * at that time; `handedSeq` says how far the rows are handed over (every row up to this `seq` is
@@ -84,8 +86,8 @@ export class Asset {
  * is built to leave attaching to `watch` (one of the states of its task); the module as delivered
  * attaches the task in the operation itself and never writes it. While the part
  * `massmail:Preparing` hangs, the list is being prepared (`rows`, `columns` and `skipped` are
- * missing until the list is read); the preparation does not write the status `rendering`, and its
- * writes at a mailing in `rendering` set `draft`.
+ * missing until the list is read); `loadRecipients` attaches it to every list that is not loaded
+ * and checked within the call.
  */
 @ns("massmail")
 @hasContent()
