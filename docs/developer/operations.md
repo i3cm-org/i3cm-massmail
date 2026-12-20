@@ -94,7 +94,7 @@ Notes:
   reset, left}` with `left` the rows still to check; the calls after it check again. A loop until
   `left` is 0 covers both.
 - **`approve`** is accepted only from an account of a person (`base:PersonAccount`) who may
-  create a `massmail:Approval` (else `rights.denied`, status 400, with the hint to ask for
+  create a `massmail:Approval` (else `rights.denied`, status 404, with the hint to ask for
   `massmail:approver`), and only on a `draft` whose list is loaded completely
   (`massmail.loading`) and whose rows are exactly the ones loaded, numbered 1 to `rows` with each
   number once (`massmail.changed`), all checked, none failed, with an unchanged fingerprint and a

@@ -44,7 +44,7 @@ Nothing is handed over for sending until a person approves the mailing:
   "toColumns": ["to"], "fourEyes": true}`; `approve` by its author then answers
   `massmail.four_eyes`.
 - **Without `approver`.** `approve` by a person who may not create a `massmail:Approval` answers
-  the kernel's `rights.denied` (status 400), with the hint to ask for `massmail:approver`.
+  the kernel's `rights.denied` (status 404), with the hint to ask for `massmail:approver`.
 - **What is fixed after approval.** An approved or cancelled mailing, and which mailbox and
   letterhead it uses, cannot change. The content of the letterhead, its assets and the mailing's
   assets are not frozen: anyone with `author` can still change them, but then the mailing stops
