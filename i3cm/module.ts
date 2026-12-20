@@ -1,4 +1,6 @@
-import type { CarrierDef, FilterDef, HookDef, OperationDef, ProfileDef, ScheduleDef } from "@i3cm/lib";
+import type {
+  CarrierDef, FilterDef, HookDef, OperationDef, ProfileDef, ScheduleDef,
+} from "@i3cm/lib";
 
 /**
  * The massmail module: one template sent to every row of a recipient list. The module keeps the
@@ -149,7 +151,9 @@ export const filters: Record<string, FilterDef> = {
  *   `scheduled` time the kernel adds); no section starts after 4 s and no mailing is written after
  *   7 s. It sets `handRestingSince` of an approved mailing whose generator rests, empties it when
  *   the generator runs again or is gone, and brings the task in step, at most one write per
- *   mailing, without expected versions (system); answers `{candidates, visited, written, left}`.
+ *   mailing, without expected versions (system); leaves out, and counts in `skipped`, a mailing it
+ *   cannot read or the carrier may not write; answers `{candidates, visited, written, skipped,
+ *   left}`.
  *   A write that fails discards the whole run, which passes the error on unchanged;
  * - `noteChange` (hook only, phase after): see the tasks below;
  * - `checkMailing` (hook only): for everyone but the carrier, and for values under any type key
@@ -195,6 +199,13 @@ export const operations: OperationDef[] = [
 ];
 
 /**
+ * `watch` every hour, as the module's carrier `system`; the one schedule of the module. The rule
+ * fits the place where tasks are attached in the code (`ATTACH_IN_ORDER`): `FREQ=HOURLY` while the
+ * operations attach them, `FREQ=MINUTELY;INTERVAL=10` while only `watch` does.
+ */
+export const schedules: ScheduleDef[] = [ { op: "watch", rrule: "FREQ=HOURLY" } ];
+
+/**
  * Tasks: while a person has to act on a mailing, the module attaches `tasks:Task` to it with a
  * responsible role, as the carrier, and detaches it when the cause is gone: `check_needed`
  * (`massmail:author`, the author assigned) for a loaded draft not checked since its last change,
@@ -214,12 +225,6 @@ export const operations: OperationDef[] = [
  * approval is checked at the end of the order that creates it, against the state of its mailing
  * (see `checkApproval`).
  */
-/**
- * `watch` every hour, as the module's carrier `system`; the one schedule of the module. The rule
- * fits the place where tasks are attached in the code (`ATTACH_IN_ORDER`): `FREQ=HOURLY` while the
- * operations attach them, `FREQ=MINUTELY;INTERVAL=10` while only `watch` does.
- */
-export const schedules: ScheduleDef[] = [ { op: "watch", rrule: "FREQ=HOURLY" } ];
 
 export const hooks: HookDef[] = [
   { type: "massmail:Mailing", on: "create", phase: "before", op: "checkMailing" },

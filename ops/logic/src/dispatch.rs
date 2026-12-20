@@ -332,7 +332,9 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         if failed > 0 {
             values["failedRows"] = json!(failed_before + failed);
         }
-        // the hand-over moves again: a generator found resting is no longer the state
+        // the hand-over moves again: a generator found resting is no longer the state. This
+        // covers `resume` too: a call that succeeds always moves the pointer, but for
+        // `handed >= rows`, where `more` is false and nothing is set going again
         if attr_str(a, "handRestingSince").is_some() {
             values["handRestingSince"] = Value::Null;
         }

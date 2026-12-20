@@ -5582,7 +5582,7 @@ fn watch_attaches_what_is_due_and_its_rule_fits_the_place_of_attaching() {
     let r = watch_at(&h, AT).unwrap();
     assert_eq!(
         r,
-        json!({ "candidates": 2, "visited": 2, "written": 2, "left": 0 })
+        json!({ "candidates": 2, "visited": 2, "written": 2, "skipped": 0, "left": 0 })
     );
     let t = task_of(&h, &id).unwrap();
     assert_eq!(
@@ -5645,7 +5645,7 @@ fn watch_notices_a_resting_generator() {
     let r = watch_at(&h, AT).unwrap();
     assert_eq!(
         r,
-        json!({ "candidates": 1, "visited": 1, "written": 0, "left": 0 })
+        json!({ "candidates": 1, "visited": 1, "written": 0, "skipped": 0, "left": 0 })
     );
     rest(&h);
     let n = h.k.borrow().orders.len();
@@ -5714,7 +5714,7 @@ fn watch_works_in_sections_within_its_budget() {
     let r = watch_at(&h, AT).unwrap();
     assert_eq!(
         r,
-        json!({ "candidates": 1203, "visited": 1203, "written": 0, "left": 0 })
+        json!({ "candidates": 1203, "visited": 1203, "written": 0, "skipped": 0, "left": 0 })
     );
     // 37 candidates; a clock that moves 400 ms per reading lets only the first section run
     let h = Fake::new();
@@ -5744,7 +5744,7 @@ fn watch_works_in_sections_within_its_budget() {
     let r = watch_at(&h, AT).unwrap();
     assert_eq!(
         r,
-        json!({ "candidates": 37, "visited": 10, "written": 0, "left": 27 })
+        json!({ "candidates": 37, "visited": 10, "written": 0, "skipped": 0, "left": 27 })
     );
     // 300 ms: the second section starts at 3.3 s and runs; the third would start at 6.9 s
     h.set_tick(chrono::Duration::milliseconds(300));
@@ -5909,4 +5909,84 @@ fn a_note_change_that_loses_a_race_undoes_the_save() {
     assert_eq!(h.attrs(&id, MAILING)["body"], "Hallo {{ vorname }}");
     assert!(empty(&h, &id, "renderedHash"));
     assert_eq!(task_of(&h, &id).unwrap()["subject"], "check_needed");
+}
+
+// One mailing does not stop the schedule: a mailing the carrier may not write and a mailing it
+// cannot read are left out and counted; a passing conflict on reading still fails the run.
+#[test]
+fn watch_leaves_out_what_it_cannot_read_or_write() {
+    let h = Fake::new();
+    let ids: Vec<String> = (0..3).map(|i| put_handing(&h, i, "resting")).collect();
+    h.deny_system(&format!("{}:write@massmail:Mailing", ids[1]));
+    let r = watch_at(&h, AT).unwrap();
+    assert_eq!(
+        r,
+        json!({ "candidates": 3, "visited": 3, "written": 2, "skipped": 1, "left": 0 })
+    );
+    assert!(empty(&h, &ids[1], "handRestingSince") && task_of(&h, &ids[1]).is_none());
+    assert!(!empty(&h, &ids[0], "handRestingSince") && !empty(&h, &ids[2], "handRestingSince"));
+    // a read that fails for good: left out
+    let h = Fake::new();
+    let ids: Vec<String> = (0..3).map(|i| put_handing(&h, i, "resting")).collect();
+    h.system_get_errors
+        .borrow_mut()
+        .insert(ids[0].clone(), kernel_error("rights.denied"));
+    let r = watch_at(&h, AT).unwrap();
+    assert_eq!(
+        (r["written"].as_u64(), r["skipped"].as_u64()),
+        (Some(2), Some(1)),
+        "{r}"
+    );
+    // a passing conflict on reading goes out unchanged, and nothing of the run stays
+    h.system_get_errors
+        .borrow_mut()
+        .insert(ids[0].clone(), kernel_error("tenant.busy"));
+    for id in &ids[1..] {
+        del_attr(&h, id, MAILING, "handRestingSince");
+    }
+    let e = watch_at(&h, AT).unwrap_err();
+    assert_eq!(err_id(&e), "tenant.busy");
+    assert!(empty(&h, &ids[1], "handRestingSince"));
+    for c in watch::PASSING {
+        assert!(watch::passing(&kernel_error(c)), "{c}");
+    }
+    assert!(!watch::passing(&kernel_error("rights.denied")));
+}
+
+// A mailing in two lists is one candidate; a second list with more than 500 hits is read to its
+// end as well.
+#[test]
+fn watch_counts_a_mailing_once_and_reads_every_list_to_its_end() {
+    let h = Fake::new();
+    // in @handingOver and in @ownTasks (a task of the module left for its structure)
+    let both = put_handing(&h, 0, "active");
+    let blocked = |h: &Fake, id: &str| {
+        let mut k = h.k.borrow_mut();
+        let o = k.objects.get_mut(id).unwrap();
+        o.parts.insert(
+            TASK.into(),
+            json!({ "role": "massmail:author", "subject": "x", "status": "open" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        o.refs.insert("parent".into(), vec!["mb1".into()]);
+    };
+    blocked(&h, &both);
+    // 501 more in @ownTasks only
+    for i in 1..=501 {
+        let id = format!("t{i:04}");
+        h.put(
+            &id,
+            "r1",
+            MAILING,
+            json!({ "name": "n", "status": "draft" }),
+        );
+        blocked(&h, &id);
+    }
+    let r = watch_at(&h, AT).unwrap();
+    assert_eq!(
+        r,
+        json!({ "candidates": 502, "visited": 502, "written": 0, "skipped": 0, "left": 0 })
+    );
 }

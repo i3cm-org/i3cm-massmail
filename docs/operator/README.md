@@ -32,6 +32,8 @@ massmail-logic` in `ops/`.
 |---|---|---|
 | A `mail:Mailbox` per sender | every mailing | The first of its `sendFrom`, `smtpAccount` and `account` that is set is the sender address; it must be an address |
 
+The module declares one schedule (`watch`, hourly); nothing is to be set up for it.
+
 The module itself holds no credentials and opens no network connection. It hands the approved
 mails to the `mail` module (`mail:sendRendered`); queueing, sending and retrying belong to `mail`
 and its drone.

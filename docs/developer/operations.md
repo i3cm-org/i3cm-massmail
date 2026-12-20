@@ -26,7 +26,7 @@ person's identity; the person may also call it by hand. A mailing is stopped
 | `approve` | `id`, `count` (the number of checked mails the caller looked at); optional `autoSend` (`true` or `false`, default `true`) | `{mailing, approved, dispatcher, generator?, task?}`: creates the approval in the caller's identity, with `autoSend` a generator in the caller's identity, and sets the mailing to `approved` with the caller as `dispatcher` *(system)*; queues nothing |
 | `sendBatch` | `id`; optional `limit` (default and at most 20), `giveUp`, `resume` (`true` or `false`, default `false`) | `{mailing, status, handed, existing, failed, handedSeq, rows, more, results, resumed?, task?}`: hands the next rows to `mail:sendRendered` in one package (caller), then moves `handedSeq` behind them and counts the rows that failed in `failedRows` *(system)*; call until `more` is false. At a cancelled mailing: `{mailing, status: "cancelled", cancelled, more}`, see [stopping](#stopping-in-two-steps) |
 | `cancel` | `id` | first call: `{mailing, status: "cancelled", handedSeq, more}`, writes only the status of the mailing *(system)*; every further call: `{mailing, status: "cancelled", cancelled, more, task?}`, cancels up to 50 mails at `mail` (caller), once nothing is left there removes the generator, and, whatever `more` says, detaches the task *(system)*; see [stopping](#stopping-in-two-steps) |
-| `watch` | none (the kernel adds `scheduled`) | the module's [hourly check](#the-hourly-check-watch), run by the kernel as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{candidates, visited, written, left}` |
+| `watch` | none (the kernel adds `scheduled`) | the module's [hourly check](#the-hourly-check-watch), run by the kernel as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{candidates, visited, written, skipped, left}` |
 | `acknowledge` | `id` | `{mailing, acknowledged, task?}`: at an approved mailing whose rows are all handed over and some failed, records `failedAckAt` *(system)*, which ends the task `rows_not_handed`; `acknowledged: false` and nothing written otherwise |
 
 Notes:
@@ -331,7 +331,8 @@ false`, then `sendBatch {id, limit}`).
    every row up to the pointer failed), when the mailing names a generator, which only a further
    `cancel` (or a run of the generator) removes, or when a [task](#tasks) of the module hangs at
    it, which a further `cancel` detaches. The first call leaves the task as it is. `more` is
-   true as well when the mailing cannot be read again after the write: a further call finds out. A first
+   true as well when the mailing cannot be read again after the write: a further call finds out.
+   A first
    `cancel` that meets a `sendBatch` writing the mailing at the same time fails with
    `version.changed` or `order.retry`: repeat it.
 2. **Every further `cancel`** (the mailing is `cancelled`) calls `mail:cancelCampaign {mailbox,
@@ -341,7 +342,8 @@ false`, then `sendBatch {id, limit}`).
    is true, and on `version.changed` or `order.retry` (a mail was reported meanwhile). When `mail`
    answers `more: false`, the call removes the mailing's generator and clears `generator`
    *(system)*, at the version of the mailing read after the call of `mail`. Then, whatever `more`
-   says, it detaches the task of the mailing, if one hangs *(system)*. A mailing that was never approved has no mails at `mail`:
+   says, it detaches the task of the mailing, if one hangs *(system)*. A mailing that was never
+   approved has no mails at `mail`:
    the call answers `cancelled: 0, more: false` without calling `mail`, and detaches the task as
    well. An error of `mail` is passed on, and the stop of step 1 stands.
 
@@ -449,8 +451,11 @@ The first row that applies counts; "draft" includes `rendering`, and "every row 
   - `check_needed`: with the check of the mailing (`renderBatch` until `left` is 0), which leads
     to `rows_failed` or `approve`;
   - `rows_failed`: with a new check after a change of the template, the letterhead or the files
-    (a change runs `noteChange`, which gives `check_needed`, and the check then ends without failed
-    rows); it never ends with an approval, which `approve` refuses while rows failed;
+    (a change of a template or recipient attribute, the mailbox or the letterhead link runs
+    `noteChange`, which gives `check_needed`, and the check then ends without failed rows; a change
+    of the letterhead's own values or of an asset runs no hook, and the next `renderBatch` starts
+    over by itself, as the fingerprint changed); it never ends with an approval, which `approve`
+    refuses while rows failed;
   - `approve`: with the approval (`approve`), or with a change of the draft (`check_needed`);
   - `handover_stopped`: when the generator runs again (`sendBatch` with `resume: true`, or resumed
     by a tenant administrator) or is gone; a `sendBatch` that moves the pointer empties
@@ -488,15 +493,19 @@ candidates stays the same, every candidate is in the first section of a run with
 **Writes.** Each candidate is read afresh as the carrier and written at most once, only where
 something changes, in one order with its task, **without `expectVersions`**: a `version.changed`
 would discard the whole run (see below). A write on a state that changed meanwhile is set right by
-the next call that brings the task in step. The answer is `{candidates, visited, written, left}`;
-`left` counts the candidates not visited.
+the next call that brings the task in step. A candidate the run cannot read (but for a passing
+conflict, see below) or that the carrier may not write is left out and counted in `skipped`: a
+single such mailing would otherwise fail every run and let the schedule rest. The answer is
+`{candidates, visited, written, skipped, left}`; `left` counts the candidates not visited.
 
 **One run is one order.** The kernel gives a schedule no sections of their own: a write of the run
 that fails (a lock someone holds on the mailing; an attach at the same moment as an operation's)
-discards everything the run wrote, for other mailings too. The run passes the error on unchanged.
-`lock.held`, `version.changed`, `order.retry` and `tenant.busy` count as passing conflicts of a
-generator: the kernel runs the occurrence again while it is due, and does not count it toward
-the three failures after which a generator rests (see [known limits](#known-limits)).
+discards everything the run wrote, for other mailings too, and the kernel answers the run with the
+first error of that write, whether the module catches it or not. The run passes errors on
+unchanged. A schedule is a generator of the module at the kernel: `lock.held`, `lock.expired`,
+`version.changed`, `order.retry` and `tenant.busy` count as passing conflicts, the kernel runs the
+occurrence again while it is due and does not count it toward the three failures after which a
+generator rests; any other error counts (see [known limits](#known-limits)).
 
 Module code cannot read the locks of an object, so the run does not leave out a mailing someone
 holds locked.
@@ -575,7 +584,8 @@ None of the hooks can be called as an operation (`hookOnly`).
 
 - **Tasks in the lists of `tasks`.** A task of a mailing shows in the task views without an action;
   closing it there is refused (`tasks.status_reserved`). It ends when its cause is gone, at the
-  next call of the module that changes the state of the mailing (see [tasks](#tasks)).
+  next call of the module that changes the state of the mailing, or at the hourly check (see
+  [tasks](#tasks)).
 - **What no call of the module sees.** A change of an asset, of the letterhead's own values or of
   the mailbox's sender address reaches no hook: the task `approve` stays until the next
   `renderBatch` (which starts over), and `approve` refuses meanwhile with `massmail.changed`.
@@ -588,9 +598,18 @@ None of the hooks can be called as an operation (`hookOnly`).
   reaches it, and so holds back the tasks of other mailings that only the check sets, until the
   lock ends or a call brings that mailing's task in step. With few candidates every run reaches
   it. A run that fails otherwise than by a passing conflict counts as a failure of the schedule;
-  after three in a row the kernel lets the schedule rest until a tenant administrator resumes it.
+  after three in a row the kernel lets the schedule rest until a tenant administrator resumes it
+  ([the hourly check](../tenant-admin/README.md#the-approval), for tenant administrators). A
+  mailing the run cannot read or may not write is left out (`skipped`); a single mailing whose
+  write the kernel refuses lastingly for another reason still lets the schedule rest.
+- **Locked mailings.** Module code cannot read the locks of an object, so the check cannot leave a
+  locked mailing out.
+- **A changing number of candidates.** The start of a run moves by 10 among the candidates as they
+  are at that run; while their number changes from run to run, that every candidate is reached
+  within ⌈candidates / 10⌉ runs is not guaranteed.
 - **The hourly check writes without a version check.** It may attach a task at the same moment as
-  an operation (attached twice); the next call that brings the task in step sets it right. Its
+  an operation: one of the two writes fails, or the task is written twice; the next call that
+  brings the task in step sets it right. Its
   write may make a concurrent run of a generator fail once with `version.changed` or
   `order.retry`, which the generator repeats.
 - **A list loaded and not checked yet** wants `check_needed`, but nothing brings the task in step

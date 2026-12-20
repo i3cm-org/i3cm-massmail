@@ -34,7 +34,7 @@ once a minute in packages, in the identity of the person who approved, each mail
 against the approval; that person may also hand over by hand. A mailing is stopped in two steps:
 the first `cancel` stops the hand-over at once; mails already queued at `mail` keep going out
 until further calls (or the generator) cancel them there. `progress` shows the rows, the generator and the mails at `mail` by state.
-While a person has to act on a mailing (check a loaded or changed draft, fix rows that failed,
+While a person has to act on a mailing (check a draft changed after its check, fix rows that failed,
 approve a checked draft, look after a hand-over that stopped or rows that failed at it), the module
 attaches a task of the module `tasks` (`tasks:Task`) to it, with the responsible role
 `massmail:author` or `massmail:approver`, and detaches it as soon as the state of the mailing no

@@ -266,7 +266,8 @@ Each mail is now a `mail:Mail` in the mailbox's room, with `campaign` the id of 
 call checks the rows and the mailing's fingerprint against the approval and builds every mail
 again; a change after the approval (also of a letterhead or an asset) stops it with
 `massmail.changed` and nothing goes out. An error such as `module.timeout`,
-`version.changed` or `order.retry` wrote nothing and the same call is repeated; which errors to repeat is in
+`version.changed` or `order.retry` wrote nothing and the same call is repeated; which errors to
+repeat is in
 [operations](operations.md#rules-for-the-caller). A row `mail` refused is `failed`, with the
 reason in `error`, and is found with the filter `handFailed`.
 

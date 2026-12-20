@@ -34,11 +34,20 @@
 //!
 //! **One run is one order.** The kernel gives a schedule no sections of their own: a write that
 //! fails (a lock someone holds, an attach at the same moment as an operation's) discards
-//! everything the run wrote, for other mailings too, whether or not the module catches the error.
-//! The run therefore passes the error on unchanged; a passing conflict (`lock.held`,
-//! `version.changed`, `order.retry`, …) does not count as a failure of the schedule, and the
-//! kernel runs the occurrence again while it is due. A mailing whose write fails lastingly
-//! discards every run that reaches it.
+//! everything the run wrote, for other mailings too, whether or not the module catches the error;
+//! the kernel then answers the run with the first error of the failed write in any case. The run
+//! passes errors on unchanged all the same: a failed read is not replaced by the kernel, and so
+//! the `error_id` the kernel sees is the same either way. A passing conflict (`lock.held`,
+//! `lock.expired`, `version.changed`, `order.retry`, `tenant.busy`) does not count as a failure
+//! of the schedule, and the kernel runs the occurrence again while it is due. A mailing whose
+//! write fails lastingly discards every run that reaches it.
+//!
+//! **One mailing does not stop the schedule.** Any other error counts as a failure, and after
+//! three failures in a row the kernel lets the schedule rest, for every mailing of the tenant. So
+//! a run leaves out a mailing it cannot read (any error but a passing conflict) and a mailing the
+//! carrier may not write (`may_as_system`, `write@massmail:Mailing`), and counts them as
+//! `skipped`; a passing conflict on reading goes out unchanged. A write the kernel refuses for
+//! another reason still fails the run, and three such runs let the schedule rest.
 //!
 //! Module code cannot read the locks of an object, so a run does not leave locked mailings out.
 
@@ -106,6 +115,8 @@ pub struct Run {
     pub visited: Vec<String>,
     /// The mailings written.
     pub written: Vec<String>,
+    /// The candidates visited but left out: not readable, or not writable by the carrier.
+    pub skipped: Vec<String>,
 }
 
 impl Run {
@@ -114,6 +125,7 @@ impl Run {
             "candidates": self.candidates.len(),
             "visited": self.visited.len(),
             "written": self.written.len(),
+            "skipped": self.skipped.len(),
             "left": self.candidates.len() - self.visited.len(),
         })
     }
@@ -194,22 +206,46 @@ fn with_attr(view: &Value, t: &str, k: &str, v: Value) -> Value {
     out
 }
 
+/// The conflicts the kernel counts as passing for a schedule: no failure, the run comes again.
+pub const PASSING: [&str; 5] = [
+    "lock.held",
+    "lock.expired",
+    "version.changed",
+    "order.retry",
+    "tenant.busy",
+];
+
+/// Whether an error is one of the passing conflicts.
+pub fn passing(e: &str) -> bool {
+    crate::mailing::error_id_of(e).is_some_and(|id| PASSING.contains(&id.as_str()))
+}
+
+/// What a visit did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Visit {
+    Nothing,
+    Written,
+    Skipped,
+}
+
 /// One candidate: read afresh as the carrier, what is needed decided, written at most once and
-/// without `expectVersions`. True when it wrote.
+/// without `expectVersions`. A candidate that cannot be read (but for a passing conflict, which
+/// goes out) or that the carrier may not write is left out.
 fn visit(
     host: &dyn Host,
     id: &str,
     now: chrono::DateTime<chrono::Utc>,
     generators: Option<&BTreeMap<String, String>>,
-) -> Result<bool, String> {
+) -> Result<Visit, String> {
     let view = match host.get_as_system(id) {
         Ok(v) => v,
-        Err(e) if e.contains("object.not_found") => return Ok(false),
-        Err(e) => return Err(e),
+        Err(e) if e.contains("object.not_found") => return Ok(Visit::Nothing),
+        Err(e) if passing(&e) => return Err(e),
+        Err(_) => return Ok(Visit::Skipped),
     };
     // a task of the module's role at something that is no mailing: not the module's to write
     let Some(a) = part(&view, MAILING) else {
-        return Ok(false);
+        return Ok(Visit::Nothing);
     };
     let mut ops = Vec::new();
     let mut after = view.clone();
@@ -225,10 +261,17 @@ fn visit(
     let (task_ops, _) = task::plan(host, id, &after, true);
     ops.extend(task_ops);
     if ops.is_empty() {
-        return Ok(false);
+        return Ok(Visit::Nothing);
+    }
+    // a write the carrier may not make would fail every run that reaches the mailing
+    if !host
+        .may_as_system(id, &format!("write@{MAILING}"))
+        .unwrap_or(false)
+    {
+        return Ok(Visit::Skipped);
     }
     host.order_as_system(&Value::Array(ops))?;
-    Ok(true)
+    Ok(Visit::Written)
 }
 
 /// `watch` with the place of attaching given (its interval follows from it).
@@ -276,8 +319,10 @@ pub fn run(host: &dyn Host, params: &Value, attach_in_order: bool) -> Result<Run
             }
             run.visited.push(id.clone());
             // an error fails the run as it is: the kernel would discard it anyway
-            if visit(host, id, now, generators.as_ref())? {
-                run.written.push(id.clone());
+            match visit(host, id, now, generators.as_ref())? {
+                Visit::Written => run.written.push(id.clone()),
+                Visit::Skipped => run.skipped.push(id.clone()),
+                Visit::Nothing => {}
             }
         }
     }
@@ -285,7 +330,8 @@ pub fn run(host: &dyn Host, params: &Value, attach_in_order: bool) -> Result<Run
 }
 
 /// `watch` (schedule, as the carrier `system`; the kernel adds `scheduled`): one run over the
-/// candidates, see the module documentation above. Answers `{candidates, visited, written, left}`.
+/// candidates, see the module documentation above. Answers `{candidates, visited, written,
+/// skipped, left}`.
 /// Anyone but the carrier gets `massmail.module_only`.
 pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     run(host, params, ATTACH_IN_ORDER).map(|r| r.answer())

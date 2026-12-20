@@ -21,7 +21,8 @@ Each profile says whom it is for (`assign`): `reader`, `author` and `approver` a
 (`mail:mailboxUser`, assigned as the documentation of `mail` describes). The state of a mailing and
 its rows is written by the module's operations only. For the rows that takes a hook (`checkRow`): a
 row is a part of its mailing, and the rights on the mailing reach it, so `author` alone would let a
-person change rows. Rows are fixed once loaded; a mistake in the list needs a new mailing. Deleting
+person change rows. Rows are fixed once loaded, the rows cannot be changed; a mistake in the list
+needs a new mailing. Deleting
 a mailing deletes its rows.
 
 ## The approval
@@ -70,10 +71,17 @@ Nothing is handed over for sending until a person approves the mailing:
 - **A resting generator.** After three failed runs in a row the kernel lets a generator rest, for
   example when something was changed after the approval. `progress` shows it: `handedSeq` stands
   still and `generatorState` is `resting`. Within an hour the module's hourly check notices it and
-  gives the person who approved the task `handover_stopped`. That person then calls `sendBatch` by hand
+  gives the person who approved the task `handover_stopped`. That person then calls `sendBatch` by
+  hand
   (its error names the cause) and sets the generator going again with `resume: true`, or cancels
   the mailing. As tenant administrator you see the notice of a failing generator
   (`GET /v1/generators/notices` of the kernel) and may resume it there; you cannot remove it.
+- **The hourly check.** The module declares one schedule, `watch`, which the kernel runs every
+  hour as a generator of the module: it notices resting generators (`handover_stopped`) and
+  brings tasks in step that no call did. Like every generator it rests after three failed runs
+  in a row; then no `handover_stopped` appears any more. Runs that fail on a lock or another
+  passing conflict do not count. You see its notice under `GET /v1/generators/notices` and set it
+  going again with `POST /v1/generators/{id}/resume`.
 - **Failed rows.** A row `mail` refused at the hand-over is `failed` (filter `handFailed`) and is
   not sent later; its recipients are reached only by a new mailing. Once every row is handed over,
   the person who approved (or an author) accepts the failed rows with `acknowledge {id}`, which
@@ -112,7 +120,7 @@ assigned). No profile of `tasks` is needed for that: whoever holds `massmail:rea
 | Task | When | Responsible role | Assigned | What to do |
 |---|---|---|---|---|
 | `check_needed` | a loaded and checked draft was changed after its check (see below for a list never checked) | `massmail:author` | the author (`createdBy`) | call `renderBatch` until `left` is 0 |
-| `rows_failed` | every mail of a draft is checked and some failed | `massmail:author` | the author | find the rows with the filter `renderFailed`; the reason is in `renderError`. Fix the template, the letterhead or the file and check again (`renderBatch` until `left` is 0). If the fault is in the list itself, the rows are fixed: create a new mailing, and stop this one with `cancel` twice |
+| `rows_failed` | every mail of a draft is checked and some failed | `massmail:author` | the author | find the rows with the filter `renderFailed`; the reason is in `renderError`. Fix the template, the letterhead or the file and check again (`renderBatch` until `left` is 0). If the fault is in the list itself, the rows are fixed: create a new mailing, and stop this one: call `cancel` until `more` is false |
 | `approve` | every mail of a draft is checked and none failed | `massmail:approver` | nobody: everyone holding the role sees it | a person holding `massmail:approver` looks at the mails (`preview`) and calls `approve` |
 | `handover_stopped` | the generator of an approved mailing rests, as the hourly check of the module (`watch`) finds it, up to an hour later | `massmail:approver` | the person who approved (`dispatcher`) | see "A resting generator" above: `sendBatch` by hand, then `resume: true`, or stop the mailing |
 | `rows_not_handed` | every row is handed over, some failed, and nobody acknowledged them | `massmail:approver` | the person who approved | look at the rows with the filter `handFailed`, then call `acknowledge {id}` |
@@ -125,7 +133,8 @@ letterhead's own values or of the mailbox's sender address, the task `approve` s
 The subject of a task is short and names no content of the mailing, for example `check_needed`,
 `rows_failed · 3/2000`, `approve · 2000` or `approve · 2000 · four-eyes` (the author may not
 approve) or `rows_not_handed · 3/2000`; open the mailing it hangs at to see more. The task
-`rows_not_handed` ends when the person who approved, or an author, calls `acknowledge`. Whoever may read tasks sees these lines, also without the
+`rows_not_handed` ends when the person who approved, or an author, calls `acknowledge`. Whoever
+may read tasks sees these lines, also without the
 right to read the mailing. A mailing outside the room `massmail` (or a room below it) gets no task,
 because the module's rights at tasks hold there only. Holders of `author` and `approver` may work
 on a task (status `in_progress` or `waiting`, notes); `done` and `cancelled` are refused by
