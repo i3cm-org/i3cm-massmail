@@ -17,8 +17,8 @@ use serde_json::{Map, Value, json};
 
 use crate::entry::{self, Entry, HEADER_SES_CONFIGURATION_SET, MAX_ENTRY_BYTES};
 use crate::mailing::{
-    self, BLOCK, block_hash, cancelled_answer, delivery_values, first_misfit, handed_of,
-    limit_param, order_expecting, rows_where, seq_of, status_of, version_of,
+    self, BLOCK, block_hash, cancel_at_mail, delivery_values, error_id_of, first_misfit, handed_of,
+    limit_param, order_expecting, remove_generator, rows_where, seq_of, status_of, version_of,
 };
 use crate::*;
 
@@ -145,28 +145,6 @@ fn flag(params: &Value, k: &str, hint: &str) -> Result<bool, String> {
     }
 }
 
-fn error_id_of(e: &str) -> Option<String> {
-    serde_json::from_str::<Value>(e)
-        .ok()?
-        .get("error_id")?
-        .as_str()
-        .map(String::from)
-}
-
-/// Removes the mailing's generator, if it has one; true if the mailing names one, whose
-/// attribute `generator` the caller then clears in its write of the mailing. A generator already
-/// gone (`generator.not_found`) counts as removed.
-fn remove_generator(host: &dyn Host, a: &Map<String, Value>) -> Result<bool, String> {
-    let Some(g) = attr_str(a, "generator") else {
-        return Ok(false);
-    };
-    match host.generator(&json!({ "action": "remove", "id": g })) {
-        Ok(_) => Ok(true),
-        Err(e) if error_id_of(&e).as_deref() == Some("generator.not_found") => Ok(true),
-        Err(e) => Err(e),
-    }
-}
-
 /// Sets a resting generator of the mailing going again; false if the mailing names none, or it is
 /// gone.
 fn resume_generator(host: &dyn Host, a: &Map<String, Value>) -> Result<bool, String> {
@@ -190,7 +168,8 @@ fn bad_answer(id: &str, what: &str) -> String {
 
 /// `sendBatch {id, limit?, giveUp?, resume?}`: hands the next rows of an approved mailing over to
 /// `mail`, at most `limit` (20, also the most), in one call of `mail:sendRendered` in the
-/// caller's identity. The mailing's generator calls it once a minute with `{id}` alone.
+/// caller's identity. The mailing's generator calls it once a minute with `{id}` (and the
+/// `scheduled` the kernel adds).
 ///
 /// 1. The mailing is read in the caller's identity; the caller must be its `dispatcher`, the
 ///    person who approved it (`massmail.not_dispatcher`). A `cancelled` mailing is only cancelled
@@ -255,20 +234,10 @@ pub fn send_batch(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": id, "hint": "the person who approved the mailing calls sendBatch" }),
         ));
     }
-    // a stopped mailing: only cancelling at `mail`, until nothing is left; then the generator goes
+    // a stopped mailing: only cancelling at `mail`, until nothing is left; then the generator
+    // goes. `giveUp` and `resume` do not apply
     if status_of(&seen.attrs) == "cancelled" {
-        let r = host.call(
-            "mail:cancelCampaign",
-            &json!({ "mailbox": seen.mailbox, "campaign": id }),
-        )?;
-        let out = cancelled_answer(&id, &r)?;
-        if out["more"] == json!(false) && remove_generator(host, &seen.attrs)? {
-            let clear = vec![
-                json!({ "op": "update", "id": id, "types": { MAILING: { "generator": null } } }),
-            ];
-            order_expecting(host, &id, &version_of(&seen.view), clear)?;
-        }
-        return Ok(out);
+        return cancel_at_mail(host, &seen);
     }
     // from here on read as the carrier
     let m = mailing::load(host, &id, true)?;

@@ -1110,6 +1110,20 @@ fn count(host: &dyn Host, id: &str, state: &str) -> Result<u64, String> {
     Ok(rows_where(host, &format!("mailingId = '{id}' and status = '{state}'"))?.len() as u64)
 }
 
+/// The state of a generator of the module as the kernel lists it, `{state, failures}`; `None`
+/// when it is not listed (gone) or the list cannot be read: that is no error of `progress`.
+fn generator_state(host: &dyn Host, g: &str) -> Option<Value> {
+    let list = host.generator(&json!({ "action": "list" })).ok()?;
+    let found = items(&list)
+        .0
+        .into_iter()
+        .find(|x| x.get("id").and_then(Value::as_str) == Some(g))?;
+    Some(json!({
+        "state": found.get("state").cloned().unwrap_or(Value::Null),
+        "failures": found.get("failures").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 /// The states of a mail at `mail` that `progress {mails: true}` counts.
 const MAIL_STATES: [&str; 4] = ["queued", "sent", "failed", "cancelled"];
 
@@ -1135,7 +1149,8 @@ fn count_mails(host: &dyn Host, campaign: &str, state: &str) -> Result<u64, Stri
 
 /// `progress {id, mails?}`: the rows of a mailing by state, and its own state: `loaded`,
 /// `checked`, `handedSeq` (every row up to it is handed over or failed), `handed` (`handedSeq`
-/// less the rows that failed at the hand-over), `dispatcher` and `generator`. Reads only the rows
+/// less the rows that failed at the hand-over), `dispatcher`, `generator` and, while the kernel
+/// lists that generator, `generatorState` (`{state, failures}`). Reads only the rows
 /// that failed: rows after `checkedSeq` are `pending`, the rows up to it are checked. With
 /// `mails: true` also `mails: {queued, sent, failed, cancelled}`, the mails of the mailing at
 /// `mail` (`campaign` is the mailing's id) by `sendStatus`, counted in the caller's identity.
@@ -1173,6 +1188,9 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "dispatcher": a.get("dispatcher"), "deliveries": by,
     });
     if let Some(g) = attr_str(a, "generator") {
+        if let Some(st) = generator_state(host, &g) {
+            out["generatorState"] = st;
+        }
         out["generator"] = json!(g);
     }
     if mails {
@@ -1622,7 +1640,9 @@ pub(crate) fn check_call_values<'a>(
 /// - create and update: `maxMailSizeKb` only from 1 to 2048, `replyTo` and `fromName` as `mail`
 ///   takes them (`massmail.bad_params`);
 /// - link or unlink of `mailbox` or `letterhead`: only while the mailing is in `draft` or
-///   `rendering`.
+///   `rendering`;
+/// - delete (also detaching the type `massmail:Mailing`): not while the mailing names a
+///   generator (`massmail.mailing_fixed`), which only the module can remove.
 pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if host.is_system()? {
         return Ok(json!({}));
@@ -1719,6 +1739,19 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
         }
         Some("update") if named || !values.is_empty() => change(current(host)?)?,
+        // a mailing whose generator still runs is not deleted: nobody but the module could
+        // remove that generator any more
+        Some("delete") => {
+            if let Some(cur) = current(host)?
+                && attr_str(&cur, "generator").is_some()
+            {
+                return Err(error(
+                    "massmail.mailing_fixed",
+                    "the mailing is being handed over by a generator and cannot be deleted",
+                    json!({ "id": id, "hint": "cancel it and call cancel again until more is false, which removes the generator; then delete it" }),
+                ));
+            }
+        }
         Some("link" | "unlink") => {
             if let Some(cur) = current(host)?
                 && !editable(&cur)
@@ -1843,12 +1876,14 @@ fn may_cancel(host: &dyn Host, m: &Loaded) -> Result<bool, String> {
 ///   `mail` is not called: the stop must always succeed, and a failed call would take it back.
 ///   From then on `sendBatch` hands nothing over, `mail` takes no further mail of the mailing, and
 ///   its queued mails no longer move into the send window. Answers `{mailing, status, handedSeq,
-///   more}`; `more` is true when rows were handed over already.
+///   more}`; `more` is true when the pointer `handedSeq` has moved.
 /// - **Every further call** (the mailing is `cancelled`): exactly one `mail:cancelCampaign
 ///   {mailbox, campaign}` in the caller's identity, which cancels up to 50 queued mails of the
 ///   mailing; answers `{mailing, status, cancelled, more}`. Call it again while `more` is true,
-///   and on `version.changed`. A mailing that was never approved has no mails at `mail`: the call
-///   answers `cancelled` 0 and `more` false without calling `mail`.
+///   and on `version.changed`. When `mail` has nothing left (`more` false), the mailing's
+///   generator is removed and `generator` cleared (as the carrier), so that a generator resting
+///   after the stop does not stay behind. A mailing that was never approved has no mails at
+///   `mail`: the call answers `cancelled` 0 and `more` false without calling `mail`.
 ///
 /// While the mailing's generator runs, it does the second step by itself (`sendBatch`) and then
 /// removes itself. The caller needs write on the mailing or must be its `dispatcher`.
@@ -1865,11 +1900,7 @@ pub fn cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 json!({ "mailing": id, "status": "cancelled", "cancelled": 0, "more": false }),
             );
         }
-        let r = host.call(
-            "mail:cancelCampaign",
-            &json!({ "mailbox": m.mailbox, "campaign": id }),
-        )?;
-        return cancelled_answer(&id, &r);
+        return cancel_at_mail(host, &m);
     }
     let update =
         vec![json!({ "op": "update", "id": id, "types": { MAILING: { "status": "cancelled" } } })];
@@ -1878,9 +1909,51 @@ pub fn cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({ "mailing": id, "status": "cancelled", "handedSeq": handed, "more": handed > 0 }))
 }
 
+/// The `error_id` of an error, if it is one of JSON.
+pub(crate) fn error_id_of(e: &str) -> Option<String> {
+    serde_json::from_str::<Value>(e)
+        .ok()?
+        .get("error_id")?
+        .as_str()
+        .map(String::from)
+}
+
+/// Removes the mailing's generator, if it has one; true if the mailing names one, whose
+/// attribute `generator` the caller then clears in its write of the mailing. A generator already
+/// gone (`generator.not_found`) counts as removed; any other error aborts the caller.
+pub(crate) fn remove_generator(host: &dyn Host, a: &Map<String, Value>) -> Result<bool, String> {
+    let Some(g) = attr_str(a, "generator") else {
+        return Ok(false);
+    };
+    match host.generator(&json!({ "action": "remove", "id": g })) {
+        Ok(_) => Ok(true),
+        Err(e) if error_id_of(&e).as_deref() == Some("generator.not_found") => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// The second step of a stop, for a further `cancel` and for `sendBatch` at a cancelled mailing:
+/// one `mail:cancelCampaign {mailbox, campaign}` in the caller's identity; when `mail` has
+/// nothing left (`more` false), the mailing's generator is removed and `generator` cleared, as the
+/// carrier at the version of the mailing read. Answers `{mailing, status, cancelled, more}`.
+pub(crate) fn cancel_at_mail(host: &dyn Host, m: &Loaded) -> Result<Value, String> {
+    let r = host.call(
+        "mail:cancelCampaign",
+        &json!({ "mailbox": m.mailbox, "campaign": m.id }),
+    )?;
+    let out = cancelled_answer(&m.id, &r)?;
+    if out["more"] == json!(false) && remove_generator(host, &m.attrs)? {
+        let clear = vec![
+            json!({ "op": "update", "id": m.id, "types": { MAILING: { "generator": null } } }),
+        ];
+        order_expecting(host, &m.id, &version_of(&m.view), clear)?;
+    }
+    Ok(out)
+}
+
 /// The answer to a call that cancelled at `mail`: `{mailing, status, cancelled, more}` from the
 /// answer of `mail:cancelCampaign`; an answer without them is `massmail.bad_answer`.
-pub(crate) fn cancelled_answer(id: &str, r: &Value) -> Result<Value, String> {
+fn cancelled_answer(id: &str, r: &Value) -> Result<Value, String> {
     match (
         r.get("cancelled").and_then(Value::as_u64),
         r.get("more").and_then(Value::as_bool),

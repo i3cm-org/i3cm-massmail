@@ -153,10 +153,16 @@ pub(crate) struct Fake {
     during: RefCell<BTreeMap<String, VecDeque<SideEffect>>>,
     /// Subtypes: the type each extends.
     supers: RefCell<BTreeMap<String, String>>,
+    /// Changes of a second order that committed during the running job: made again after the job
+    /// is undone.
+    committed: RefCell<Vec<Committed>>,
 }
 
 /// A change of the kernel made while a call runs.
 pub(crate) type SideEffect = Box<dyn Fn(&Fake)>;
+
+/// A change a second order committed while a job ran.
+type Committed = std::rc::Rc<dyn Fn(&Fake)>;
 
 /// An operation as the kernel gives it to a hook: an attach in the shape of a create,
 /// `{"op": "attach", "id", "types": {T: values}}`, every other one as it is.
@@ -213,6 +219,7 @@ impl Fake {
             events: RefCell::new(vec![]),
             during: RefCell::new(BTreeMap::new()),
             supers: RefCell::new(BTreeMap::new()),
+            committed: RefCell::new(vec![]),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -331,7 +338,8 @@ impl Fake {
         *self.tick.borrow_mut() = step;
     }
 
-    /// Answer the next `call` of `op` with `answer` instead of the fake's own behaviour.
+    /// Answer the next `call` of `op` with `answer` instead of the fake's own behaviour (`op`
+    /// `generator`: the next `generator` request).
     pub fn answer(&self, op: &str, answer: Result<Value, String>) {
         self.answers
             .borrow_mut()
@@ -348,6 +356,16 @@ impl Fake {
             .entry(op.into())
             .or_default()
             .push_back(Box::new(f));
+    }
+
+    /// Before the next `call` of `op`, a second order commits `f`: the change stays when the
+    /// running job is undone.
+    pub fn during_call_committed(&self, op: &str, f: impl Fn(&Fake) + 'static) {
+        let f: Committed = std::rc::Rc::new(f);
+        self.during_call(op, move |h| {
+            f(h);
+            h.committed.borrow_mut().push(f.clone());
+        });
     }
 
     /// The calls of one operation, their parameters in order.
@@ -388,6 +406,13 @@ impl Fake {
             // keep what records the test reads (orders are kept for inspection)
             let orders = std::mem::take(&mut self.k.borrow_mut().orders);
             *self.k.borrow_mut() = Kernel { orders, ..before };
+        }
+        // what a second order committed meanwhile stays, whatever became of this job
+        let committed = std::mem::take(&mut *self.committed.borrow_mut());
+        if out.is_err() {
+            for f in committed {
+                f(self);
+            }
         }
         out
     }
@@ -873,21 +898,29 @@ impl Fake {
     }
 
     /// `mail:cancelCampaign`: queued mails of the campaign become `cancelled`, 50 per call. As
-    /// `mail`: the mailing's `dispatcher` may at any status, anyone who may create mails at the
-    /// mailbox once the mailing is `cancelled`; else `mail.not_campaign_dispatcher` (404).
+    /// `mail`: the caller may create mails at the mailbox (`mail.not_sender`, 404), and is the
+    /// mailing's `dispatcher` or the mailing is `cancelled` (`mail.not_campaign_dispatcher`, 404).
     fn cancel_campaign(&self, p: &Value) -> Result<Value, String> {
         let campaign = p["campaign"]
             .as_str()
             .ok_or_else(|| mail_bad("campaign is required", json!({})))?;
         let mailbox = p["mailbox"].as_str().unwrap_or_default();
+        // as mail: the right to create mails at the mailbox first, for everyone
+        if !self.may(mailbox, "create@mail:Mail")? {
+            return Err(mail_error(
+                "mail.not_sender",
+                404,
+                "you may not queue mails in this mailbox",
+                json!({ "mailbox": mailbox }),
+            ));
+        }
         let m = self
             .view(campaign)
             .ok()
             .and_then(|v| part(&v, MAILING).cloned())
             .unwrap_or_default();
         let dispatcher = attr_str(&m, "dispatcher") == Some(self.me());
-        let stopped = attr_str(&m, "status").as_deref() == Some("cancelled")
-            && self.may(mailbox, "create@mail:Mail")?;
+        let stopped = attr_str(&m, "status").as_deref() == Some("cancelled");
         if !dispatcher && !stopped {
             return Err(mail_error(
                 "mail.not_campaign_dispatcher",
@@ -1220,6 +1253,14 @@ impl Host for Fake {
     }
     fn generator(&self, request: &Value) -> Result<Value, String> {
         self.generator_requests.borrow_mut().push(request.clone());
+        let given = self
+            .answers
+            .borrow_mut()
+            .get_mut("generator")
+            .and_then(VecDeque::pop_front);
+        if let Some(a) = given {
+            return a;
+        }
         // a change of the kernel meanwhile, as `during_call` for the operation `generator`
         let effect = self
             .during
@@ -1236,6 +1277,7 @@ impl Host for Fake {
                 let id = format!("gen{}", k.next);
                 let mut g = request.clone();
                 g["state"] = json!("active");
+                g["failures"] = json!(0);
                 g["identity"] = json!(self.me());
                 k.generators.insert(id.clone(), g);
                 Ok(json!({ "id": id }))
@@ -1253,6 +1295,10 @@ impl Host for Fake {
                 {
                     g[n] = v.clone();
                 }
+                // activating clears the failures, as the kernel does
+                if request["state"] == "active" {
+                    g["failures"] = json!(0);
+                }
                 Ok(json!({}))
             }
             "remove" => {
@@ -1265,7 +1311,7 @@ impl Host for Fake {
             "list" => Ok(Value::Array(
                 k.generators
                     .iter()
-                    .map(|(id, g)| json!({ "id": id, "state": g["state"], "name": g["name"] }))
+                    .map(|(id, g)| json!({ "id": id, "state": g["state"], "failures": g["failures"], "name": g["name"] }))
                     .collect(),
             )),
             other => Err(error(

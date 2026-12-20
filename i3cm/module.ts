@@ -81,8 +81,8 @@ export const filters: Record<string, FilterDef> = {
  *   after a change of the mailing a call first only sets up to 50 checked rows back to `pending`
  *   (`restarted`, `left` the rows still to check);
  * - `progress {id, mails?}`: rows by status, `loaded`, `checked`, `handedSeq`, `handed`,
- *   `dispatcher`, `generator`; with `mails: true` also the mails of the mailing at `mail` by
- *   `sendStatus`, counted in the caller's identity;
+ *   `dispatcher`, `generator` and its `generatorState`; with `mails: true` also the mails of
+ *   the mailing at `mail` by `sendStatus`, counted in the caller's identity;
  * - `approve {id, count, autoSend?}`: only when the list is loaded, all rows are checked, none
  *   failed, nothing changed, `fromName` and `replyTo` are values `mail` takes, `count` is their
  *   number, the mailbox has a sender address and the caller may create mails in its room at
@@ -102,7 +102,8 @@ export const filters: Record<string, FilterDef> = {
  *   anything over; `resume` sets a resting generator going again;
  * - `cancel {id}`: by a writer of the mailing or its `dispatcher`; the first call sets the
  *   mailing to `cancelled` (system), writes no rows and does not call `mail`; every further call
- *   calls `mail:cancelCampaign` once (caller) and answers its `cancelled` and `more`;
+ *   calls `mail:cancelCampaign` once (caller) and answers its `cancelled` and `more`; when
+ *   `more` is false it removes the generator (system);
  * - `checkMailing` (hook only): for everyone but the carrier, and for values under any type key
  *   of the operation (the kernel files them under the type that defines them), a new mailing is a
  *   `draft` that names the caller in `createdBy`; a type attached to an object that is a mailing
@@ -112,7 +113,9 @@ export const filters: Record<string, FilterDef> = {
  *   `handedSeq`, `handedAt` and `generator` are written by the module only; `fourEyes` cannot be
  *   switched off; an approved or cancelled mailing, its mailbox and its letterhead cannot change
  *   (`massmail.mailing_fixed`); while the list is being loaded the address columns, `skipColumn`
- *   and `attachmentColumn` cannot change (`massmail.loading`);
+ *   and `attachmentColumn` cannot change (`massmail.loading`); a mailing that names a generator
+ *   is not deleted, nor its type detached (`massmail.mailing_fixed`): cancel it until `more` is
+ *   false first, which removes the generator;
  * - `checkRow` (hook only): rows are created, changed, deleted and linked to their mailing by the
  *   module only, in every state of the mailing (`massmail.module_only`); rows deleted with their
  *   mailing run no hook;
@@ -139,7 +142,8 @@ export const operations: OperationDef[] = [
 ];
 
 /**
- * The state of a mailing is the module's; an approved mailing is fixed (see `checkMailing`). Rows
+ * The state of a mailing is the module's; an approved mailing is fixed, and one with a generator
+ * is not deleted (see `checkMailing`). Rows
  * are the module's (see `checkRow`); attaching and detaching the type run the same hooks. An
  * approval is checked at the end of the order that creates it, against the state of its mailing
  * (see `checkApproval`).
@@ -147,6 +151,7 @@ export const operations: OperationDef[] = [
 export const hooks: HookDef[] = [
   { type: "massmail:Mailing", on: "create", phase: "before", op: "checkMailing" },
   { type: "massmail:Mailing", on: "update", phase: "before", op: "checkMailing" },
+  { type: "massmail:Mailing", on: "delete", phase: "before", op: "checkMailing" },
   { type: "massmail:Mailing", on: "link", end: "mailbox", phase: "before", op: "checkMailing" },
   { type: "massmail:Mailing", on: "unlink", end: "mailbox", phase: "before", op: "checkMailing" },
   { type: "massmail:Mailing", on: "link", end: "letterhead", phase: "before", op: "checkMailing" },
