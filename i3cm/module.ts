@@ -135,7 +135,8 @@ export const filters: Record<string, FilterDef> = {
  *   to `cancelled` (system), writes no rows, detaches no task and does not call `mail` (`more` is
  *   true as well while a task of the module hangs); every further call calls
  *   `mail:cancelCampaign` once (caller) and answers its `cancelled` and `more`; when `more` is
- *   false it removes the generator (system); then it detaches the task (system). `mail` before 0.15 takes that call from the
+ *   false it removes the generator (system); then, whatever `more` says, it detaches the task
+ *   (system). `mail` before 0.15 takes that call from the
  *   `dispatcher` only, `mail` 0.15 and later from anyone who may send from the mailbox and read the
  *   mailing. The first call does not hold back mails queued at `mail`: call again at once;
  * - `acknowledge {id}`: by the `dispatcher` or a writer of the mailing; at an approved mailing

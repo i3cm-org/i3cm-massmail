@@ -76,11 +76,11 @@ export class Asset {
  * `checkFailed` counts the rows checked up to `checkedSeq` whose mail cannot be built
  * (`renderFailed`); `failedRows` the rows that failed when they were handed over (refused by
  * `mail` or given up); `failedAckAt` when someone accepted them (`acknowledge`), which ends the
- * task about them. `handRestingSince` is the time since which the mailing's generator was found
- * resting; while it is set the approver has a task, and a `sendBatch` that moves the pointer
- * clears it. An empty `renderedHash` at a draft whose rows are loaded means: not checked, or
+ * task about them. `handRestingSince` is the time since which the hourly check `watch` found the
+ * mailing's generator resting; while it is set the approver has a task; `watch` clears it when the
+ * generator runs again or is gone, and so does a `sendBatch` that moves the pointer. An empty `renderedHash` at a draft whose rows are loaded means: not checked, or
  * changed since the check (the hook `noteChange` empties it). `taskDue` names the task a mailing
- * waits for when the module is built to leave attaching to a later run (one of the states of its
+ * waits for when the module is built to leave attaching to `watch` (one of the states of its
  * task; `prepare_failed` and `prepare_stalled` are reserved for a preparation not built yet); the
  * module as delivered attaches the task in the operation itself and never writes it.
  */

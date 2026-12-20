@@ -98,9 +98,8 @@ createMailing ──► draft ──loadRecipients … (40 rows per call)──�
 7. **Cancel.** `cancel` stops a mailing at any time, in two steps; the author and the person who
    approved may call it. The first call writes only the status of the mailing and does not call
    `mail`, so no refusal of `mail` can undo it (repeat it on `version.changed` or `order.retry`):
-nothing more is
-   handed over. Mails already queued at `mail` keep going out until they are cancelled: every
-   further call (and every run of the generator) cancels up to 50 of them with
+   nothing more is handed over. Mails already queued at `mail` keep going out until they are
+   cancelled: every further call (and every run of the generator) cancels up to 50 of them with
    `mail:cancelCampaign`, until `more` is false, so the caller calls `cancel` again at once. With
    `mail` before 0.15 only the dispatcher can make these further calls, with `mail` 0.15 and later
    anyone who may send from the mailbox and read the mailing. The call that gets `more: false`
@@ -133,7 +132,12 @@ task run in one order of the kernel, the whole call is rolled back, a hand-over 
 `mail:sendRendered` included: nothing is written, and the call is repeated. A change a person makes
 to the template, the recipients, the mailbox or the letterhead of a checked draft reaches the hook
 `noteChange`, which empties `renderedHash` and turns the task `approve` into `check_needed` for
-the author, in one write of the carrier.
+the author, in one write of the carrier. What no call changes is the business of the module's one
+schedule, `watch`, which runs every hour as the carrier
+([0021](decisions/0021-one-hourly-check-no-schedule-per-mailing.md)): it notices a resting
+generator (`handRestingSince`, the task `handover_stopped` for the dispatcher) and brings in step
+the tasks no call did, at most one write per mailing, without `expectVersions`. A run is one order
+of the kernel; a write of it that fails discards the whole run.
 
 The rows are the module's too, and here the rights alone do not hold: a row is a part of its
 mailing, and on kernel 0.12 the rights on a whole reach its parts, so whoever may write a mailing

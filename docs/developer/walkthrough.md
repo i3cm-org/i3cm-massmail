@@ -230,6 +230,7 @@ pop progress "{\"id\": \"$MAILING\", \"mails\": true}"
 {"mailing": "<mailing id>", "status": "approved", "rows": 2, "loaded": 2, "checked": 2,
  "handedSeq": 2, "handed": 2, "dispatcher": "<account of the person>",
  "deliveries": {"pending": 0, "rendered": 2, "renderFailed": 0, "failed": 0},
+ "checkFailed": 0, "failedRows": 0,
  "mails": {"queued": 1, "sent": 1, "failed": 0, "cancelled": 0}}
 ```
 
@@ -264,13 +265,14 @@ Each mail is now a `mail:Mail` in the mailbox's room, with `campaign` the id of 
 `campaignKey` the id of its row; `mail` and its sending drone send it. Before each package the
 call checks the rows and the mailing's fingerprint against the approval and builds every mail
 again; a change after the approval (also of a letterhead or an asset) stops it with
-`massmail.changed` and nothing goes out. An error such as `module.timeout` or
-`version.changed` wrote nothing and the same call is repeated; which errors to repeat is in
+`massmail.changed` and nothing goes out. An error such as `module.timeout`,
+`version.changed` or `order.retry` wrote nothing and the same call is repeated; which errors to repeat is in
 [operations](operations.md#rules-for-the-caller). A row `mail` refused is `failed`, with the
 reason in `error`, and is found with the filter `handFailed`.
 
 When the generator fails three times in a row, the kernel lets it rest: `handedSeq` in
-`progress` stops moving, and `generatorState` says `resting`. The person calls `sendBatch` by
+`progress` stops moving, and `generatorState` says `resting`; within an hour the module's
+hourly check gives the person the task `handover_stopped`. The person calls `sendBatch` by
 hand; its error is the cause. A row that fails even alone with `"limit": 1` is given up (it
 becomes `failed`, nothing is handed over for it):
 

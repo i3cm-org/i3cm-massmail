@@ -69,12 +69,15 @@ Nothing is handed over for sending until a person approves the mailing:
   one.
 - **A resting generator.** After three failed runs in a row the kernel lets a generator rest, for
   example when something was changed after the approval. `progress` shows it: `handedSeq` stands
-  still and `generatorState` is `resting`. The person who approved then calls `sendBatch` by hand
+  still and `generatorState` is `resting`. Within an hour the module's hourly check notices it and
+  gives the person who approved the task `handover_stopped`. That person then calls `sendBatch` by hand
   (its error names the cause) and sets the generator going again with `resume: true`, or cancels
   the mailing. As tenant administrator you see the notice of a failing generator
   (`GET /v1/generators/notices` of the kernel) and may resume it there; you cannot remove it.
 - **Failed rows.** A row `mail` refused at the hand-over is `failed` (filter `handFailed`) and is
-  not sent later; its recipients are reached only by a new mailing.
+  not sent later; its recipients are reached only by a new mailing. Once every row is handed over,
+  the person who approved (or an author) accepts the failed rows with `acknowledge {id}`, which
+  ends the task `rows_not_handed`.
 - **Cancelling.** The author (`author`) and the person who approved the mailing may call `cancel`.
   The first call stops the hand-over at once: nothing more is handed over. **It does not hold back
   the mails already handed to `mail`:** they keep going out at the send rate of the mailbox until a
@@ -106,13 +109,18 @@ closes it by hand. It shows in the views of `tasks` (`open`, `roles`; `mine` for
 assigned). No profile of `tasks` is needed for that: whoever holds `massmail:reader` (and so
 `author` or `approver`) reads the tasks of mailings.
 
-| Task | When | Responsible role | Assigned |
-|---|---|---|---|
-| `check_needed` | a loaded draft is not checked, or was changed after its check | `massmail:author` | the author (`createdBy`) |
-| `rows_failed` | every mail of a draft is checked and some failed | `massmail:author` | the author |
-| `approve` | every mail of a draft is checked and none failed | `massmail:approver` | nobody: everyone holding the role sees it |
-| `handover_stopped` | the generator of an approved mailing rests (once a check of the module finds it; not in this version) | `massmail:approver` | the person who approved (`dispatcher`) |
-| `rows_not_handed` | every row is handed over, some failed, and nobody acknowledged them | `massmail:approver` | the person who approved |
+| Task | When | Responsible role | Assigned | What to do |
+|---|---|---|---|---|
+| `check_needed` | a loaded and checked draft was changed after its check (see below for a list never checked) | `massmail:author` | the author (`createdBy`) | call `renderBatch` until `left` is 0 |
+| `rows_failed` | every mail of a draft is checked and some failed | `massmail:author` | the author | find the rows with the filter `renderFailed`; the reason is in `renderError`. Fix the template, the letterhead or the file and check again (`renderBatch` until `left` is 0). If the fault is in the list itself, the rows are fixed: create a new mailing, and stop this one with `cancel` twice |
+| `approve` | every mail of a draft is checked and none failed | `massmail:approver` | nobody: everyone holding the role sees it | a person holding `massmail:approver` looks at the mails (`preview`) and calls `approve` |
+| `handover_stopped` | the generator of an approved mailing rests, as the hourly check of the module (`watch`) finds it, up to an hour later | `massmail:approver` | the person who approved (`dispatcher`) | see "A resting generator" above: `sendBatch` by hand, then `resume: true`, or stop the mailing |
+| `rows_not_handed` | every row is handed over, some failed, and nobody acknowledged them | `massmail:approver` | the person who approved | look at the rows with the filter `handFailed`, then call `acknowledge {id}` |
+
+A list that was loaded and never checked does not get `check_needed` in this version: nothing
+brings the task in step before the first `renderBatch`. After a change of an asset, of the
+letterhead's own values or of the mailbox's sender address, the task `approve` stays, and
+`approve` refuses with `massmail.changed` until the mails are checked again.
 
 The subject of a task is short and names no content of the mailing, for example `check_needed`,
 `rows_failed · 3/2000`, `approve · 2000` or `approve · 2000 · four-eyes` (the author may not

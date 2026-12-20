@@ -1,0 +1,27 @@
+# 0021 — One hourly check, no schedule per mailing
+
+- Status: accepted
+- Date: 2026-12-20
+
+## Context
+
+Two states of a mailing change without a call of the module: the kernel lets a generator rest after three failed runs, and a task the operations could not bring in step stays as it was. A module may declare schedules, which the kernel runs as the module's carrier. With kernel 0.12.8 a run of a schedule is one order of 10 seconds: it has no sections with an order of their own, and a write that fails discards everything the run wrote, even when the module code catches the error.
+
+## Decision
+
+1. The module declares one schedule, `watch`, every hour (`FREQ=HOURLY`). There is no schedule per mailing.
+2. Its candidates are the mailings of three named filters (`handingOver`, `ownTasks`, `taskDue`), read to the end, ordered by id. It sets `handRestingSince` of an approved mailing whose generator rests, which brings the task `handover_stopped` to the dispatcher, empties it when the generator runs again or is gone, and brings any task in step that is not the wanted one.
+3. A run visits the candidates in sections of 10. No section starts after 4 seconds, and no mailing is written after 7 seconds, which leaves a margin to the 10 seconds of the order.
+4. A run starts at the candidate (number of the run × 10) modulo the number of candidates, the number being the scheduled time divided by the interval. Nothing is stored between runs: the module has no object per tenant to keep a pointer at, a pointer would be one more write in every run, and a discarded run would lose it and start again at the same mailing. The time moves on also after a discarded run.
+5. A run writes each mailing at most once, only where something changes, and without `expectVersions`, its task included: a `version.changed` would discard the whole run. It passes a failed write on unchanged, so that the kernel counts a passing conflict as such.
+6. While the operations attach tasks themselves, `watch` only catches up. The build switch of [0020](0020-tasks-follow-the-state-of-the-mailing.md) point 7 moves attaching to `watch`; the rule of the schedule then becomes `FREQ=MINUTELY;INTERVAL=10`, and both are switched together.
+
+## Alternatives considered
+
+- **A schedule per mailing:** the kernel's generators would carry the module's bookkeeping, one more object to create, keep and remove per mailing.
+- **A stored pointer:** see point 4.
+- **Every minute:** the check would write and read a lot for states that change rarely; and each write competes with a running generator of the same mailing.
+
+## Consequences
+
+The task `handover_stopped` appears up to an hour after the generator came to rest, later when there are more candidates than a run visits; within ⌈candidates / 10⌉ runs every candidate is reached while the list stays the same. A mailing whose write fails lastingly (held under a person's lock) discards every run that reaches it and holds back what the run would set at other mailings; module code cannot read locks to leave such a mailing out. A run writing without a version check may attach a task at the same moment as an operation; the next sync sets it right. This ends once the kernel gives schedules sections with an order of their own.

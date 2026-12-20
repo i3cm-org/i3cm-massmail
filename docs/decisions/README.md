@@ -30,3 +30,4 @@ New records start from [the template](0000-template.md).
 | [0018](0018-a-generator-hands-over.md) | A generator hands over, and removes itself | accepted |
 | [0019](0019-stopping-in-two-steps.md) | A mailing is stopped in two steps, also by its dispatcher | accepted |
 | [0020](0020-tasks-follow-the-state-of-the-mailing.md) | Tasks follow the state of the mailing | accepted |
+| [0021](0021-one-hourly-check-no-schedule-per-mailing.md) | One hourly check, no schedule per mailing | accepted |
