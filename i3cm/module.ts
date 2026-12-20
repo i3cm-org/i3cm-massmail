@@ -36,10 +36,14 @@ export const profiles: Profile[] = [
    * (`check_needed`, `rows_failed`). Needs `mail:mailboxUser` (read on the mailbox) as well. The
    * state of a mailing (`status`, `createdBy`, `renderedHash`, `approvedBy`, …) stays the
    * module's (hook `checkMailing`), and an approved mailing cannot be changed. Works on the task of
-   * a mailing (status, notes), which the module attaches and detaches.
+   * a mailing (status, notes), which the module attaches and detaches. Deletes a draft while
+   * its list is being prepared: the kernel asks for `delete` at every type of the object, so the
+   * profile holds it at `massmail:Preparing`; the hook `checkPreparing` still refuses to detach
+   * the part alone.
    */
   { name: "author", assign: "person", includes: ["massmail:reader"], rights: [
     { sign: "+", art: ["create", "write", "delete"], types: ["massmail:Mailing", "massmail:Letterhead", "massmail:Asset"], room: "massmail" },
+    { sign: "+", art: ["delete"], types: ["massmail:Preparing"], room: "massmail" },
     { sign: "+", art: ["write"], types: ["tasks:Task"], room: "massmail" } ] },
   /**
    * Approves mailings (`approve` creates a `massmail:Approval` in the approver's identity). Only

@@ -261,17 +261,58 @@ fn detach_op(id: &str, after: &mut Value) -> Value {
     json!({ "op": "detach", "id": id, "type": PREPARING })
 }
 
+/// Whether task ops attach the task or write its values: then the hooks of `tasks` check the end
+/// state of the order.
+fn writes_task(ops: &[Value]) -> bool {
+    ops.iter().any(|o| {
+        (o["op"] == "attach" && o["type"] == task::TASK)
+            || (o["op"] == "update" && o["types"].get(task::TASK).is_some())
+    })
+}
+
 /// One order of the carrier at the version of `view`: `ops`, and the task brought in step for the
-/// mailing as `after` shows it.
+/// mailing as `after` shows it. The hooks of `tasks` read the mailing in the identity of the
+/// caller, and the account of the operations drone sees it only through the part: so the task is
+/// detached before the part, and when the task is attached or written while the part would go
+/// with the same order, for a caller who may not read the mailing, the part stays for one more
+/// portion, which then only detaches it (`after` is set back to show it).
 fn commit(
     host: &dyn Host,
     id: &str,
     view: &Value,
     mut ops: Vec<Value>,
-    after: &Value,
+    after: &mut Value,
 ) -> Result<Outcome, String> {
     let (t, outcome) = task::plan(host, id, after, ATTACH_IN_ORDER);
-    ops.extend(t);
+    let leaving = ops
+        .iter()
+        .position(|o| o["op"] == "detach" && o["type"] == PREPARING);
+    match leaving {
+        Some(i)
+            if writes_task(&t)
+                && !host.may(id, &format!("read@{MAILING}")).unwrap_or(false) =>
+        {
+            ops.remove(i);
+            let p = preparing(view).cloned().unwrap_or_default();
+            if let (Some(kept), Some(parts)) = (
+                view["parts"]
+                    .as_array()
+                    .and_then(|ps| ps.iter().find(|p| p["type"] == PREPARING))
+                    .cloned(),
+                after.get_mut("parts").and_then(Value::as_array_mut),
+            ) {
+                parts.push(kept);
+            }
+            ops.push(part_op(id, refreshed(&p, host.now()), after));
+            ops.extend(t);
+        }
+        Some(i) => {
+            let d = ops.remove(i);
+            ops.extend(t);
+            ops.push(d);
+        }
+        None => ops.extend(t),
+    }
     if !ops.is_empty() {
         order_expecting(host, id, &version_of(view), ops)?;
     }
@@ -323,7 +364,7 @@ fn open(host: &dyn Host, id: &str) -> Result<(String, Value), String> {
 fn settle(host: &dyn Host, id: &str, view: &Value, with_more: bool) -> Result<Value, String> {
     let mut after = view.clone();
     let ops = vec![detach_op(id, &mut after)];
-    let outcome = commit(host, id, view, ops, &after)?;
+    let outcome = commit(host, id, view, ops, &mut after)?;
     Ok(answer(host, id, &after, outcome, with_more))
 }
 
@@ -345,7 +386,7 @@ fn write_final(
     if status_of(a) == "rendering" {
         ops.push(mailing_op(id, a, json!({}), &mut after));
     }
-    let outcome = commit(host, id, view, ops, &after)?;
+    let outcome = commit(host, id, view, ops, &mut after)?;
     Ok(answer(host, id, &after, outcome, true))
 }
 
@@ -603,7 +644,7 @@ fn list_portion(
     ));
     let p = preparing(view).cloned().unwrap_or_default();
     ops.push(part_op(id, refreshed(&p, now), &mut after));
-    let outcome = commit(host, id, view, ops, &after)?;
+    let outcome = commit(host, id, view, ops, &mut after)?;
     Ok(answer(host, id, &after, outcome, true))
 }
 
@@ -653,7 +694,7 @@ fn load_portion(
     ops.push(mailing_op(id, a, json!({ "loaded": to }), &mut after));
     let p = preparing(view).cloned().unwrap_or_default();
     ops.push(part_op(id, refreshed(&p, now), &mut after));
-    let outcome = commit(host, id, view, ops, &after)?;
+    let outcome = commit(host, id, view, ops, &mut after)?;
     Ok(answer(host, id, &after, outcome, true))
 }
 
@@ -702,7 +743,7 @@ fn check_portion(
             &mut after,
         ));
         ops.push(part_op(id, refreshed(&p, start), &mut after));
-        let outcome = commit(host, id, view, ops, &after)?;
+        let outcome = commit(host, id, view, ops, &mut after)?;
         let mut out = answer(host, id, &after, outcome, true);
         out["reset"] = json!(reset.len());
         return Ok(out);
@@ -717,7 +758,7 @@ fn check_portion(
             ops.push(mailing_op(id, a, json!({}), &mut after));
         }
         ops.push(detach_op(id, &mut after));
-        let outcome = commit(host, id, view, ops, &after)?;
+        let outcome = commit(host, id, view, ops, &mut after)?;
         return Ok(answer(host, id, &after, outcome, true));
     }
     let next = rows_in(
@@ -748,7 +789,7 @@ fn check_portion(
     } else {
         ops.push(part_op(id, refreshed(&p, start), &mut after));
     }
-    let outcome = commit(host, id, view, ops, &after)?;
+    let outcome = commit(host, id, view, ops, &mut after)?;
     let mut out = answer(host, id, &after, outcome, true);
     out["rendered"] = json!(ok);
     out["failed"] = json!(failed_now);
@@ -815,7 +856,7 @@ pub fn fail_prepare(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if status_of(&a) == "rendering" {
         ops.push(mailing_op(&id, &a, json!({}), &mut after));
     }
-    let outcome = commit(host, &id, &view, ops, &after)?;
+    let outcome = commit(host, &id, &view, ops, &mut after)?;
     Ok(answer(host, &id, &after, outcome, false))
 }
 
@@ -895,7 +936,7 @@ pub fn prepare(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
         },
     }
-    let outcome = commit(host, &id, &view, ops, &after)?;
+    let outcome = commit(host, &id, &view, ops, &mut after)?;
     Ok(answer(host, &id, &after, outcome, false))
 }
 
@@ -1177,7 +1218,7 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
                     &mut after,
                 ),
             ];
-            let outcome = commit(host, &id, &view, ops, &after)?;
+            let outcome = commit(host, &id, &view, ops, &mut after)?;
             return Ok(answer(host, &id, &after, outcome, false));
         }
         Short::Final(f) => {
@@ -1191,7 +1232,7 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
                     &mut after,
                 ),
             ];
-            let outcome = commit(host, &id, &view, ops, &after)?;
+            let outcome = commit(host, &id, &view, ops, &mut after)?;
             return Ok(answer(host, &id, &after, outcome, false));
         }
         Short::Rows(r) => {
@@ -1244,7 +1285,7 @@ pub fn load_recipients(host: &dyn Host, params: &Value) -> Result<Value, String>
             &mut after,
         ));
     }
-    let outcome = commit(host, &id, &view, ops, &after)?;
+    let outcome = commit(host, &id, &view, ops, &mut after)?;
     Ok(answer(host, &id, &after, outcome, false))
 }
 

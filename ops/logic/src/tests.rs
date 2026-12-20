@@ -6257,10 +6257,95 @@ fn only_the_module_writes_the_part_of_the_preparation() {
             }
         });
     }
-    // the author deletes the whole draft with the part
+    // the author deletes the whole draft with the part; the kernel asks for `delete` at every type
+    // of the object, so the profile holds it at the part, and the hook refuses only a lone detach
     h.job(|h| h.order(&json!([{ "op": "delete", "id": id }])))
         .unwrap();
     assert!(!h.k.borrow().objects.contains_key(&id));
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../i3cm");
+    let module = std::fs::read_to_string(format!("{root}/module.ts")).unwrap();
+    let author = &module[module.find("{ name: \"author\"").unwrap()..];
+    let author = &author[..author.find("] },").unwrap()];
+    assert!(
+        author.contains("{ sign: \"+\", art: [\"delete\"], types: [\"massmail:Preparing\"], room: \"massmail\" }"),
+        "{author}"
+    );
+    as_account(&h, "acct-author", || {
+        let e = check_preparing(
+            &h,
+            &json!({ "phase": "before", "on": "delete", "type": PREPARING, "id": other,
+                     "op": { "op": "detach", "id": other, "type": PREPARING } }),
+        )
+        .unwrap_err();
+        assert_eq!(err_id(&e), "massmail.module_only");
+        check_preparing(
+            &h,
+            &json!({ "phase": "before", "on": "delete", "type": PREPARING, "id": other,
+                     "op": { "op": "delete", "id": other } }),
+        )
+        .unwrap();
+    });
+}
+
+// The hooks of `tasks` read the mailing in the identity of the order, and the account of the
+// operations drone sees it only through the part. The portion that checks the last row therefore
+// brings the task in step with the part still hanging, and the next portion only detaches the
+// part. A person who may read the mailing gets both in one portion. A cancelled mailing loses its
+// task before the part.
+#[test]
+fn the_drone_finishes_a_preparation_it_sees_only_through_the_part() {
+    let h = Fake::new();
+    h.sees_only
+        .borrow_mut()
+        .insert("acct-drone".into(), PREPARING.into());
+    let id = accepted(&h, &mailing_params(), &list_of(60));
+    h.denied.borrow_mut().push("read@massmail:Mailing".into());
+    let answers = as_account(&h, "acct-drone", || step_all(&h, &id));
+    let last = answers.last().unwrap();
+    assert_eq!(last["more"], false, "{answers:?}");
+    let before = &answers[answers.len() - 2];
+    assert_eq!(before["more"], true);
+    assert_eq!(before["task"], "attached");
+    assert!(last.get("task").is_none(), "{last}");
+    assert!(!has_preparing(&h, &id));
+    assert_eq!(h.attrs(&id, MAILING)["checkedSeq"], 60);
+    assert_eq!(task_of(&h, &id).unwrap()["subject"], "approve · 60");
+    // the same last portion in one order would have been refused by the hook of `tasks`
+    let other = accepted(&h, &mailing_params(), &list_of(60));
+    h.denied.borrow_mut().retain(|d| d != "read@massmail:Mailing");
+    let e = as_account(&h, "acct-drone", || {
+        loop {
+            match step(&h, &other) {
+                Ok(r) if r["more"] == true => continue,
+                Ok(r) => break Ok(r),
+                Err(e) => break Err(e),
+            }
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err_id(&e), "object.not_found");
+    // by a person who may read the mailing: done in one portion
+    let mine = accepted(&h, &mailing_params(), &list_of(60));
+    let answers = step_all(&h, &mine);
+    assert_eq!(answers.last().unwrap()["task"], "attached");
+    assert!(!has_preparing(&h, &mine));
+    // a cancelled mailing: the task goes before the part, so the drone may take both off
+    h.denied.borrow_mut().push("read@massmail:Mailing".into());
+    let c = accepted(&h, &mailing_params(), &list_of(60));
+    as_account(&h, "acct-drone", || {
+        for _ in 0..3 {
+            assert_eq!(step(&h, &c).unwrap()["more"], true);
+        }
+    });
+    set_attr(&h, &c, MAILING, "status", json!("cancelled"));
+    h.job(|h| {
+        h.order_as_system(&json!([{ "op": "attach", "id": c, "type": task::TASK,
+            "values": { "subject": "x", "status": "open", "role": "massmail:author", "origin": "massmail" } }]))
+    })
+    .unwrap();
+    let r = as_account(&h, "acct-drone", || step(&h, &c)).unwrap();
+    assert_eq!(r["more"], false);
+    assert!(!has_preparing(&h, &c) && task_of(&h, &c).is_none());
 }
 
 // 2000 rows in portions of 40 and 25; `more` is always a boolean; the last portion detaches the

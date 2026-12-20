@@ -218,6 +218,11 @@ pub(crate) struct Fake {
     /// Orders of someone else that run, as the carrier, right before the next orders of the
     /// carrier, one per order: a concurrent operation wrote between a read and a write.
     pub system_order_races: RefCell<VecDeque<Value>>,
+    /// Accounts that see an object only through one type of it (the account of the operations
+    /// drone: `massmail:Preparing`). The hooks of `tasks` read the object in the identity of the
+    /// order: a commit check of a task attached or written, and the check before a task is
+    /// detached, answer `object.not_found` when that type is gone for such a caller.
+    pub sees_only: RefCell<BTreeMap<String, String>>,
     /// Objects whose `get_as_system` fails with this error.
     pub system_get_errors: RefCell<BTreeMap<String, String>>,
     /// Objects whose content cannot be read, with the error.
@@ -311,6 +316,7 @@ impl Fake {
             locked: RefCell::new(BTreeSet::new()),
             system_order_errors: RefCell::new(VecDeque::new()),
             system_order_races: RefCell::new(VecDeque::new()),
+            sees_only: RefCell::new(BTreeMap::new()),
             system_get_errors: RefCell::new(BTreeMap::new()),
             content_errors: RefCell::new(BTreeMap::new()),
             content_sizes: RefCell::new(BTreeMap::new()),
@@ -670,6 +676,26 @@ impl Fake {
     fn run_commit_hooks(&self) -> Result<(), String> {
         let hooks = self.commit_hooks.borrow().clone();
         let events = std::mem::take(&mut *self.events.borrow_mut());
+        // `tasks:checkRule` reads the end state in the identity of the order
+        if let Some(seen) = self.sees_only.borrow().get(&self.me()) {
+            for (on, types, id) in &events {
+                if (on == "create" || on == "update")
+                    && types.iter().any(|t| t == TASK_TYPE)
+                    && !self
+                        .k
+                        .borrow()
+                        .objects
+                        .get(id)
+                        .is_some_and(|o| o.parts.contains_key(seen))
+                {
+                    return Err(error(
+                        "object.not_found",
+                        "not found",
+                        json!({ "id": id, "hook": "tasks:checkRule" }),
+                    ));
+                }
+            }
+        }
         let mut done = BTreeSet::new();
         for (on, types, id) in &events {
             for (i, (t, hon, f)) in hooks.iter().enumerate() {
@@ -1047,6 +1073,17 @@ impl Fake {
                     let id = resolve(&names, op["id"].as_str().unwrap());
                     let t = op["type"].as_str().unwrap().to_string();
                     let o = k.objects.get_mut(&id).ok_or("no object")?;
+                    // the check of `tasks` before a task is detached reads in the order's identity
+                    if t == TASK_TYPE
+                        && let Some(seen) = self.sees_only.borrow().get(&self.me())
+                        && !o.parts.contains_key(seen)
+                    {
+                        return Err(error(
+                            "object.not_found",
+                            "not found",
+                            json!({ "id": id, "hook": "tasks:checkRule" }),
+                        ));
+                    }
                     if t == TASK_TYPE
                         && let Some(end) = TASK_TYPE_ENDS
                             .iter()
