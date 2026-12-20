@@ -10,9 +10,10 @@ Some errors of a list end its preparation: it cannot be read, columns are missin
 ## Decision
 
 1. `stepPrepare` writes a final error of the list itself: `prepareStatus: failed` and `prepareError` at the part, the task `prepare_failed` to the author, in the order of the portion. It answers 2xx with `more: false`, so the drone ends its work without a report. No row is created.
-2. `prepareError` is `<error_id>: <description>`, at most 2000 characters. It names line numbers and column names only, never a value of the list, also where `loadRecipients` names the address it refuses.
-3. Passing errors (a failed read, the time of the order, the kernel, a lost race) are answered as errors and write nothing; the drone repeats the portion or reports it with `failPrepare`. An `errorId` given there outside `^[a-z0-9_.]{1,64}$` is kept as `massmail.unknown`, so that the subject of the task stays a code.
-4. A content larger than 16 MiB is recognised from `content.size` and not read.
+2. `prepareError` is `<error_id>: <description>`, at most 2000 characters. It names line numbers and column names only, never a value of the list, also where the check names the address it refuses.
+3. Errors of the template, the sender address or the assets are not final errors of the list: the portion fails with them like with a passing error, the drone reports them, and the third try, about three minutes later, puts the part into its error state with them. A person calling `stepPrepare` by hand gets them at once.
+4. Passing errors (a failed read, the time of the order, the kernel, a lost race) are answered as errors and write nothing; the drone repeats the portion or reports it with `failPrepare`. An `errorId` given there outside `^[a-z0-9_.]{1,64}$` is kept as `massmail.unknown`, so that the subject of the task stays a code.
+5. A content larger than 16 MiB is recognised from `content.size` and not read.
 
 ## Alternatives considered
 
@@ -21,4 +22,4 @@ Some errors of a list end its preparation: it cannot be read, columns are missin
 
 ## Consequences
 
-The way out of the error state is a corrected mailing and `prepare`, or a new mailing. A person working by hand sees the error in the answer and in `progress` (`prepare.error`), not as an HTTP error.
+The way out of the error state is a new list with `loadRecipients` while no row is created, a corrected mailing and `prepare`, or a new mailing. `loadRecipients` records the final errors of a small list the same way ([0024](0024-a-list-is-taken-in-not-checked-at-the-door.md)). A list of more than 2000 rows ends in `massmail.too_many_rows`. A person working by hand sees the error in the answer and in `progress` (`prepare.error`), not as an HTTP error.

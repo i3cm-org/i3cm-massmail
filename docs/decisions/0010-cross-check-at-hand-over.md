@@ -9,7 +9,7 @@ With the hand-over to `mail` ([0005](0005-a-thin-layer-over-mail.md)) the module
 
 ## Decision
 
-1. `renderBatch` builds the parts of every row for checking and keeps a hash of them at the row (`partsHash`): subject, To, Cc, Bcc, text, HTML, the images, the attachments and the headers, exactly as they would go to `mail`.
+1. `renderBatch` (since 0.3.0: the check of the preparation) builds the parts of every row for checking and keeps a hash of them at the row (`partsHash`): subject, To, Cc, Bcc, text, HTML, the images, the attachments and the headers, exactly as they would go to `mail`.
 2. `sendBatch` builds the parts again and compares the hash. On a difference, or when a row can no longer be built, the whole call fails (`massmail.changed`, `massmail.render_failed`) and nothing is handed over.
 3. The sender address of the mailbox at the time of the approval is kept at the mailing and compared before every package, and the fingerprint of the mailing (template, letterhead, assets, list, mailbox and sender address) is computed again and compared with the approval's.
 4. Attachments go to `mail` by id and `mail` reads them during the call. Their media type is part of `partsHash`, and after the call every attachment must still be at the version it was hashed at; otherwise the call fails and the mails queued in it are discarded with the order.

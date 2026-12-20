@@ -115,25 +115,26 @@ a package (with 120 KB, 12 of 20). A file per recipient is an asset of `role` `f
 
 ```sh
 LIST=$(upload recipients.csv text/csv)
-r=$(op loadRecipients "{\"id\": \"$MAILING\", \"upload\": \"$LIST\", \"filename\": \"recipients.csv\"}")
-echo "$r"
-# the first call creates at most 40 rows; the following calls, without upload, the next 40
-while [ "$(echo "$r" | jq -r .left)" != 0 ]; do
-  r=$(op loadRecipients "{\"id\": \"$MAILING\"}"); echo "$r"
-  echo "$r" | jq -e .error_id >/dev/null && break   # stop on an error
-done
+op loadRecipients "{\"id\": \"$MAILING\", \"upload\": \"$LIST\", \"filename\": \"recipients.csv\"}"
 ```
 
 ```json
-{"mailing": "<mailing id>", "rows": 2, "loaded": 2, "left": 0, "skipped": 0,
- "columns": ["to", "cc", "vorname", "nachname", "funktion", "datum"],
- "fields": ["datum", "funktion", "nachname", "vorname"]}
+{"mailing": "<mailing id>", "prepare": {"state": "none"}, "task": "attached"}
 ```
 
-The sample has two rows, so one call loads them. With a longer list, `rows` is the total,
-`loaded` the rows created so far; until `left` is 0 the address columns, `skipColumn` and
-`attachmentColumn` cannot change and `renderBatch` answers `massmail.loading`. Rows are numbered
-(`seq`) with rows that name no per-row file first, then by file, then by line.
+`loadRecipients` is called once. The sample has two rows, so it takes the short way: within the
+call the module reads the list, creates both rows and checks both mails, and attaches the task
+`approve` for the holders of `massmail:approver`. `prepare.state` `none` says there is nothing
+left to prepare. A list of more than 25 rows (or more than 256 KiB) is only taken in: the answer
+is `{"mailing": …, "prepare": {"state": "working", "phase": "list", "since": …}}`, and the
+operations drone of i3cm-drones prepares it in portions (see 5). A list with an error is taken in
+as well: `prepare.state` is `failed`, and `prepare.error` names the cause by line number and
+column, for example `{"error_id": "massmail.missing_columns", "description": "the list lacks the
+column(s) datum; …"}`; call `loadRecipients` again with a corrected list.
+
+Rows are numbered (`seq`) with rows that name no per-row file first, then by file, then by line.
+While the rows are being created the address columns, `skipColumn` and `attachmentColumn` cannot
+change.
 
 ## 4. `preview`
 
@@ -150,34 +151,23 @@ no finished message: `mail` writes it at the hand-over.
 Line 1 is the header of the list, so the first recipient is line 2. Without `line` the first
 loaded line is taken; `"row": {"to": "x@example.org", …}` previews values of your own.
 
-## 5. `renderBatch` and `progress`
+## 5. `progress`, and a longer list
 
 ```sh
-while :; do
-  r=$(op renderBatch "{\"id\": \"$MAILING\"}"); echo "$r" >&2
-  [ "$(echo "$r" | jq -r .left)" = 0 ] && break
-  echo "$r" | jq -e .error_id >/dev/null && break   # stop on an error
-done
 op progress "{\"id\": \"$MAILING\"}"
 ```
 
 ```json
-{"mailing": "<mailing id>", "rendered": 2, "failed": 0, "left": 0, "task": "attached"}
 {"mailing": "<mailing id>", "status": "draft", "rows": 2, "loaded": 2, "checked": 2,
  "handedSeq": 0, "handed": 0, "dispatcher": null,
  "deliveries": {"pending": 0, "rendered": 2, "renderFailed": 0, "failed": 0},
- "checkFailed": 0, "failedRows": 0,
+ "checkFailed": 0, "failedRows": 0, "prepare": {"state": "none"},
  "task": {"state": "approve", "subject": "approve · 2", "role": "massmail:approver"}}
 ```
 
-Each call checks at most 25 rows and stores no message; `left` is the number of rows still to
-check. After a change of the template, the letterhead, an asset or the mailbox the next calls
-answer `{"restarted": true, "reset": …, "left": …}` while they set the rows back, with `left`
-again the rows still to check; the loop above simply goes on until every row is checked again.
-With the last row the module attaches the task `approve` for the holders of `massmail:approver`
-(`task: "attached"`); a change of the template, the recipients, the mailbox or the letterhead
-afterwards turns it into `check_needed` for the author until the mails are checked again. With
-rows that failed the task is `rows_failed`, for the author.
+The check stores no message. A change of the template, the recipients, the mailbox or the
+letterhead afterwards turns the task into `check_needed` for the author; `prepare` asks for the
+new check. With rows that failed the task is `rows_failed`, for the author.
 
 A row that could not be checked is `renderFailed` and carries the reason in `renderError`; list
 them with the filter:
@@ -187,33 +177,40 @@ curl -sS -H "$AUTH" --get "$SERVER/v1/types/massmail:Delivery/objects" \
   --data-urlencode "where=@massmail:renderFailed and mailingId = '$MAILING'"
 ```
 
-Nothing can be approved while one row fails. Fix the template or the assets and check again. A
+Nothing can be approved while one row fails. Fix the template or the assets and call `prepare`. A
 row itself cannot be changed: rows are written by the module only (`massmail.module_only`), so a
 mistake in the list needs a new mailing with a corrected list.
 
-### The same with `prepare` and `stepPrepare`
+### A longer list: the preparation, by the drone or by hand
 
-Instead of the loop over `renderBatch`, `prepare` checks a list of up to 25 rows within the call,
-and otherwise marks the mailing for the operations drone of i3cm-drones, which works through it
-in portions with `stepPrepare`. Without the drone, the same loop by hand:
+A list that did not take the short way is prepared by the operations drone of i3cm-drones, which
+calls `stepPrepare` portion by portion; follow it with `progress` until `prepare.state` is `none`
+(or `failed`). Without the drone, anyone who may write the mailing runs the same loop by hand:
 
 ```sh
-op prepare "{\"id\": \"$MAILING\"}"
 while :; do
   r=$(op stepPrepare "{\"id\": \"$MAILING\"}"); echo "$r" >&2
   [ "$(echo "$r" | jq -r .more)" = true ] || break
 done
 ```
 
+A list of 60 rows gives these answers, one per portion (the first reads the list and creates 40
+rows, the second the last 20, then 25, 25 and 10 rows are checked):
+
 ```json
-{"mailing": "<mailing id>", "prepare": {"state": "none"}}
-{"error_id": "massmail.not_preparing", "description": "the mailing is not being prepared", …}
+{"mailing": "<mailing id>", "more": true, "prepare": {"state": "working", "phase": "load", "since": "2026-12-04T12:00:01Z"}}
+{"mailing": "<mailing id>", "more": true, "prepare": {"state": "working", "phase": "check", "since": "2026-12-04T12:00:03Z"}}
+{"mailing": "<mailing id>", "more": true, "prepare": {"state": "working", "phase": "check", "since": "2026-12-04T12:00:05Z"}, "rendered": 25, "failed": 0}
+{"mailing": "<mailing id>", "more": true, "prepare": {"state": "working", "phase": "check", "since": "2026-12-04T12:00:07Z"}, "rendered": 25, "failed": 0}
+{"mailing": "<mailing id>", "more": false, "prepare": {"state": "none"}, "rendered": 10, "failed": 0, "task": "attached"}
 ```
 
-Here the two rows are checked already and nothing changed, so `prepare` writes no row and
-`stepPrepare` finds nothing to do (`massmail.not_preparing`, which ends the loop); after a change it
-would check them again within the call. A list that cannot be used ends in the error
-state: the answer carries `more: false` and `prepare.error`, and `progress` shows the same.
+`phase` names the work the next portion does. A list that cannot be used ends in the error
+state: the answer carries `more: false` and `prepare` `{"state": "failed", "error": {…}}`, and
+`progress` shows the same. A portion that lost a race with another write (`version.changed`,
+`order.retry`, `lock.held`) is simply repeated. When the mails must be checked again after a
+change, `prepare` asks for it: up to 25 rows are checked within that call, more are left to the
+drone or to the loop above.
 
 ## 6. `approve`
 

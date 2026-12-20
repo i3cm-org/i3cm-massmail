@@ -10,7 +10,8 @@ The tables describe what is built.
 
 ## `massmail:Mailing`
 
-One template sent to every row of a recipient list. Its content is the recipient list as loaded.
+One template sent to every row of a recipient list. Its content is the recipient list as taken in
+by `loadRecipients`.
 A mailing may also carry a `tasks:Task` part, written by the module only (see
 [tasks](operations.md#tasks)); its values (`status`, `subject`, …) are the task's, not the
 mailing's.
@@ -36,13 +37,13 @@ mailing's.
 | `redirectTo` | string? | Test mode: every mail goes to this one address, its subject marked `[TEST to …]`; the original recipients go into the header `X-Massmail-Original-Recipients` (at most 900 characters, cut at an address) |
 | `maxMailSizeKb` | int? | Largest mail in KiB, 1 to 2048 (default 2048, also checked when changed), counted as `mail` counts it, see [limits](../architecture.md#limits) |
 | `fourEyes` | boolean? | The author may not approve; once on, it stays on |
-| `status` | `draft` \| `rendering` \| `approved` \| `cancelled`, indexed *(module)* | `rendering` while `renderBatch` has rows left to check (the [preparation](operations.md#preparing-a-list-in-portions) never writes it, and its writes set `draft`); it counts as a draft everywhere (`approve` takes it, `progress` shows it as `draft`, the hook `noteChange` writes `draft`); `approved` stays while and after the rows are handed over; see [architecture](../architecture.md#the-life-of-a-mailing) |
+| `status` | `draft` \| `rendering` \| `approved` \| `cancelled`, indexed *(module)* | `rendering` is no longer written; it stays declared for drafts of 0.2.0, whose check went on in a loop. It counts as a draft everywhere, and every write of the module at such a mailing sets `draft` (`approve` takes it, `progress` shows it as `draft`, the hook `noteChange` writes `draft`); `approved` stays while and after the rows are handed over; see [architecture](../architecture.md#the-life-of-a-mailing) |
 | `createdBy` | string *(module)* | Account that created the mailing; every create must name the caller here |
-| `columns`, `rows`, `skipped`, `listSha256` | *(module)* | The loaded list: its columns, rows used, rows skipped, SHA-256 of the content. While the list is [prepared](operations.md#preparing-a-list-in-portions), `columns`, `rows` and `skipped` stay empty until its first portion has read it |
+| `columns`, `rows`, `skipped`, `listSha256` | *(module)* | The list: its columns, rows used, rows skipped, and the SHA-256 of the content as the kernel names it when `loadRecipients` takes it in. While the list is [prepared](operations.md#preparing-a-list-in-portions), `columns`, `rows` and `skipped` stay empty until its first portion has read it |
 | `loaded` | int? *(module)* | Rows created so far; the list is loaded completely when it equals `rows` |
-| `listOptions` | string? *(module)* | JSON: the reading options of the first `loadRecipients` (`format`, `delimiter`, `sheet`) and the column settings then (`toColumns`, `ccColumns`, `bccColumns`, `skipColumn`, `attachmentColumn`); the following calls read the list with these |
-| `renderedHash` | string *(module)* | Fingerprint of everything the built mails came from. Empty at a draft whose rows are loaded: not checked yet, or changed since the check (the hook `noteChange` empties it); `approve` refuses then (`massmail.changed`) and the next `renderBatch` starts over |
-| `checkedSeq` | int? *(module)* | Every row up to this `seq` is checked, every row after it is `pending`; `renderBatch` moves it |
+| `listOptions` | string? *(module)* | JSON: the reading options `loadRecipients` took the list in with (`format`, `delimiter`, `sheet`, `filename`, `mediaType`), and, once the list is read, the column settings used then (`toColumns`, `ccColumns`, `bccColumns`, `skipColumn`, `attachmentColumn`); the following portions read the list with these |
+| `renderedHash` | string *(module)* | Fingerprint of everything the built mails came from. Empty at a draft whose rows are loaded: not checked yet, or changed since the check (the hook `noteChange` empties it); `approve` refuses then (`massmail.changed`), `prepare` asks for a new check, and its first portion starts over |
+| `checkedSeq` | int? *(module)* | Every row up to this `seq` is checked, every row after it is `pending`; the check of the preparation moves it |
 | `approvedBy`, `approvedAt` | *(module)* | Who approved, when |
 | `dispatcher` | string? *(module)* | Set by `approve`: the account of the person who approved, the only one that may hand the mails over (`sendBatch`); `mail:sendRendered` checks it |
 | `sender` | string? *(module)* | Set by `approve`: the sender address of the mailbox at the approval; `sendBatch` hands nothing over while the mailbox gives another one |
@@ -60,7 +61,9 @@ mailing's.
 
 The [preparation](operations.md#preparing-a-list-in-portions) of a mailing's list: a part attached
 to the mailing (`@requires(Mailing)`) while the list is read, loaded and checked in portions, or
-while the preparation is in its error state. The module alone attaches, writes and detaches it
+while the preparation is in its error state. `loadRecipients` attaches it to every list that does
+not take its short way (more than 25 rows or 256 KiB), and in its error state to a small list with
+a final error. The module alone attaches, writes and detaches it
 (hook `checkPreparing`); the portion that checks the last row detaches it, and so do `cancel` and
 the hourly check at a cancelled mailing. Its attributes start with `prepare` because the filters
 of the type (`needsPrepare`, `readyToPrepare`, `preparing`) name them alone, and none may share
@@ -70,9 +73,9 @@ it.
 
 | Attribute | Type | Meaning |
 |---|---|---|
-| `prepareSince` | time, indexed *(module)* | Since when the preparation is open; set anew by every portion that works and by `prepare`. Older than 60 minutes without error state: the task `prepare_stalled` |
-| `prepareTries` | integer?, indexed *(module)* | Tries reported as failed in a row (`failPrepare`); a portion that works empties it |
-| `prepareRetryAfter` | time?, indexed *(module)* | The earliest next try after a `retry`: now + 60 s × tries |
+| `prepareSince` | datetime, indexed *(module)* | Since when the preparation is open; set anew by every portion that works and by `prepare`. Older than 60 minutes without error state: the task `prepare_stalled` |
+| `prepareTries` | int?, indexed *(module)* | Tries reported as failed in a row (`failPrepare`); a portion that works empties it |
+| `prepareRetryAfter` | datetime?, indexed *(module)* | The earliest next try after a `retry`: now + 60 s × tries |
 | `prepareError` | string? *(module)* | The last error, `<error_id>: <description>`, at most 2000 characters; it names line numbers and column names, never a value of the list |
 | `prepareStatus` | `failed`?, indexed *(module)* | Empty while the preparation is worked through; `failed` in its error state (a final error of the list, `failPrepare` with `failed`, or the third try), with the task `prepare_failed` |
 

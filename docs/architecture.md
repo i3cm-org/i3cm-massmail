@@ -18,8 +18,9 @@ The module depends on the kernel modules `base` (accounts), `mail` (the mailbox 
 sent from) and `tasks` (the task a mailing carries while a person has to act on it). It sends
 nothing itself and holds no credentials.
 
-Versions: this state of the module is `0.2.0`; `0.1.0` was the version with its own sending
-queue and the SES events. It needs kernel 0.12.8: the profiles say whom they are for (`assign`),
+Versions: this state of the module is `0.3.0`; `0.2.0` loaded a list in calls of 40 rows and
+checked it with `renderBatch` ([CHANGELOG](../CHANGELOG.md)), `0.1.0` had its own sending queue
+and the SES events. It needs kernel 0.12.8: the profiles say whom they are for (`assign`),
 and on 0.12 the rights of a mailing reach its rows, which the hook `checkRow` answers. It needs
 `tasks` 0.7.0-alpha.11 or later, which takes a task with a responsible role from another module's
 carrier. It needs
@@ -29,11 +30,15 @@ and the right to create mails at a mailbox without an assignment at its room.
 ## The life of a mailing
 
 ```text
-createMailing ──► draft ──loadRecipients … (40 rows per call)──► one Delivery per row (pending, numbered seq)
+createMailing ──► draft ──loadRecipients (once)──► up to 25 rows: rows created and checked in the call
+                    │                              more: part massmail:Preparing attached
+                    │
+                    ├─ stepPrepare … (operations drone, or by hand): read the list, create the rows
+                    │  (40 per portion), check them (25 per portion) ──► the part detached
                     │
                     ├─ preview (any row, nothing stored)
                     │
-                    └─ renderBatch … ──► every row checked (rendered or renderFailed); status rendering until then
+                    └─ every row checked (rendered or renderFailed); prepare asks for a new check
                                              │
                     approve (a person) ──────┘  creates the Approval and a generator,
                                              │  mailing approved, dispatcher = the approver
@@ -50,25 +55,28 @@ createMailing ──► draft ──loadRecipients … (40 rows per call)──�
    placeholders `{{ column }}`, see [developer/templates.md](developer/templates.md)), the mailbox
    it is sent from, optionally a letterhead and the recipient settings. It checks the template and
    the sender address first and returns the columns the template uses.
-2. **Load the list.** `loadRecipients` reads an uploaded list (CSV, XLSX, ODS or JSON, at most
-   2000 rows and 16 MiB), checks that every column the template and the settings name exists and
-   that every row has valid addresses, and stores the list as the content of the mailing. It then
-   creates one `massmail:Delivery` per row, at most 40 per call; the caller repeats the call until
-   `left` is 0. The rows are numbered `seq`: rows that name no per-row file first, then by the file
-   they name, within that by line, so that rows with the same file follow each other. The first
-   call keeps the reading options and the column settings (`listOptions`); the following calls
-   read the stored list with them, and these columns cannot change until the list is loaded. A
-   list with a bad row is refused as a whole; the error names the lines.
-3. **Check.** `renderBatch` checks the rows in `seq` order, at most 25 per call, and moves the
-   pointer `checkedSeq` behind them: it reads only those rows, builds each as one entry for `mail`
-   (subject, recipients, HTML and text part, inline images, attachments, headers), checks it against
-   the rules of `mail` and keeps the subject, the size and a hash of the parts (`partsHash`) at the
-   row. It stores **no message**: `mail` writes the message when the row is handed over. A row that
-   `mail` would refuse fails at its row (`renderFailed`). While rows are left to check the mailing
-   is `rendering`, then `draft` again. The mailing keeps a fingerprint (`renderedHash`) of
-   everything the mails are built from, the sender address included; when any of it changes, the
-   next calls first set the checked rows back to `pending`, at most 50 per call from the pointer
-   down, before they check again.
+2. **Take the list in.** `loadRecipients` is called once with an uploaded list (CSV, XLSX, ODS
+   or JSON, at most 2000 rows and 16 MiB) and stores it as the content of the mailing, keeping the
+   SHA-256 the kernel names (`listSha256`) and the reading options (`listOptions`). It refuses
+   only what the caller can mend (no upload, no right, no draft, rows created already); an error
+   in the list is recorded as the error state of the preparation, by line number and column. A
+   list of at most 25 rows and 256 KiB takes a short way: read, loaded and checked within the
+   call. Any other list is marked for the preparation: the part `massmail:Preparing` is attached,
+   and the operations drone works through it with `stepPrepare`, or a person does by hand. See
+   [developer/operations.md](developer/operations.md#taking-a-list-in).
+3. **Prepare.** Each portion of `stepPrepare` does one bounded piece: the first reads the list,
+   checks every column the template and the settings name and every address, and creates the
+   first 40 rows; the next create 40 more; then the rows are checked in `seq` order, at most 25
+   per portion, moving the pointer `checkedSeq` behind them. The rows are numbered `seq`: rows
+   that name no per-row file first, then by the file they name, within that by line. Checking a
+   row builds it as one entry for `mail` (subject, recipients, HTML and text part, inline images,
+   attachments, headers), checks it against the rules of `mail` and keeps the subject, the size
+   and a hash of the parts (`partsHash`) at the row. It stores **no message**: `mail` writes the
+   message when the row is handed over. A row that `mail` would refuse fails at its row
+   (`renderFailed`). The mailing keeps a fingerprint (`renderedHash`) of everything the mails are
+   built from, the sender address included; when any of it changes, `prepare` asks for a new
+   check, and its first portion sets the checked rows back to `pending`, at most 50 per portion
+   from the pointer down, before it checks again. The status `rendering` is no longer written.
 4. **Preview.** `preview` builds the entry of one row and returns its parts and size without
    storing anything.
 5. **Approve.** `approve` is given by a person, never by an agent or a drone. It is accepted only
@@ -171,8 +179,9 @@ approval. An approval made by hand is refused. See
 |---|---|
 | Rows per mailing | 2000 |
 | Size of the recipient list | 16 MiB |
-| Rows created per `loadRecipients` | 40 |
-| Rows checked per `renderBatch` | default and at most 25, at least 1; the call stops after about 2 seconds |
+| Rows loaded and checked within `loadRecipients` or `prepare` | 25 (and a list of at most 256 KiB); more go to the preparation |
+| Rows created per portion of `stepPrepare` | 40 |
+| Rows checked per portion of `stepPrepare` | 25; the portion stops after about 2 seconds |
 | Rows reset per call after a change | 50 |
 | Rows handed over per `sendBatch` | default and at most 20, at least 1; at most 2 MiB, one per-row file per package; the call stops building after about 2 seconds |
 | Runs of the generator | one per minute, one package each: 20 rows a minute; one mail a minute when every row names its own file |
@@ -186,9 +195,9 @@ approval. An approval made by hand is refused. See
 
 - **Time per call.** The kernel gives an order of module code 10 seconds (`module.timeout`) and
   aborts it as a whole after that; an aborted call wrote nothing and can be repeated. Every call
-  writes at most 50 rows and the mailing: `loadRecipients` 40 rows, `renderBatch` 25, the reset
-  50, `sendBatch` the rows `mail` refused (at most 20). `renderBatch` reads only the rows it
-  checks, `sendBatch` the blocks of 20 its package lies in (at most 40 rows); `approve` is the one
+  writes at most 50 rows and the mailing: a portion of `stepPrepare` 40 rows to create, 25 to
+  check or 50 to reset, `loadRecipients` and `prepare` 25, `sendBatch` the rows `mail` refused (at
+  most 20). A portion of `stepPrepare` reads only the rows it checks, `sendBatch` the blocks of 20 its package lies in (at most 40 rows); `approve` is the one
   operation that reads every row of a mailing. Every call that builds mails reads all assets
   again, at most 8 MiB, and the per-row file of its package, at most one mail's size; so the work
   before the first mail of a call is bounded, and every call builds at least one.
@@ -200,8 +209,8 @@ several calls; the times depend on the installation):
 
 | What | Time |
 |---|---|
-| `loadRecipients`, 40 rows | about 0.6 s |
-| `renderBatch`, 25 rows | about 0.4 s |
+| loading 40 rows (measured with 0.2.0, the same work as a portion of `stepPrepare`) | about 0.6 s |
+| checking 25 rows (measured with 0.2.0, the same work as a portion of `stepPrepare`) | about 0.4 s |
 | `approve`, 2000 rows | 0.8 s |
 | `sendBatch`, 20 rows | about 3 s |
 | `sendBatch`, 1 row with its own file | about 0.7 s |

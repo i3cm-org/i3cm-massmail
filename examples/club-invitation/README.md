@@ -27,8 +27,9 @@ bring Markdown or HTML of its own. Both appear in the mail exactly as typed.
 ## Use it
 
 [docs/developer/walkthrough.md](../../docs/developer/walkthrough.md) takes this folder through
-every call: the letterhead with its two assets, `createMailing`, `loadRecipients`, `preview`,
-`renderBatch`, the approval by a person and the hand-over with `sendBatch`. A subject for it:
+every call: the letterhead with its two assets, `createMailing`, `loadRecipients` (which loads and
+checks the two rows within the call), `preview`, `progress`, the approval by a person and the
+hand-over with `sendBatch`. A subject for it:
 `Einladung zum Jahrestreffen, {{ vorname }}`.
 
 How templates, letterheads and lists are written is in

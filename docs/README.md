@@ -20,11 +20,11 @@ The kernel's own documentation explains objects, rooms, profiles, operations and
 
 ## What is built and what comes later
 
-The pages describe what is built, version `0.2.0` of the module, for kernel 0.12.8, `tasks`
-0.7.0-alpha.11 and `mail` 0.13.6 or later (`0.1.0` was the version with its own sending queue and
-the SES events):
-mailings, letterheads and assets; loading the recipient list in portions of 40 rows, with rows
-that only the module writes; checking every mail as an entry for `mail` with the kernel's mail
+The pages describe what is built, version `0.3.0` of the module, for kernel 0.12.8, `tasks`
+0.7.0-alpha.11 and `mail` 0.13.6 or later, with the operations drone of i3cm-drones 0.4.0 or later
+for lists of more than 25 rows (changes against `0.2.0`: [CHANGELOG](../CHANGELOG.md)):
+mailings, letterheads and assets; taking the recipient list in with one call and preparing it in
+portions (read, rows created, mails checked), with rows that only the module writes; checking every mail as an entry for `mail` with the kernel's mail
 merge (`i3cm-text`, feature `merge`), without storing a message; previews; approval by a person,
 bound to what was checked and to the rows; handing the approved mails to the `mail` module
 (`mail:sendRendered`) in packages, in the identity of the person who approved, each mail checked

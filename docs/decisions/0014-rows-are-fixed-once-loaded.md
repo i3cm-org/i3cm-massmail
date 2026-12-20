@@ -1,6 +1,6 @@
 # 0014 — Rows are fixed once loaded
 
-- Status: accepted
+- Status: accepted; point 4 superseded by [0024](0024-a-list-is-taken-in-not-checked-at-the-door.md)
 - Date: 2026-12-07
 
 ## Context
@@ -24,3 +24,5 @@ A row (`massmail:Delivery`) is a part of its mailing. On kernel 0.12 the rights 
 ## Consequences
 
 The rows an approval was given for are the rows that are handed over, as far as the kernel runs the hook. The check at hand-over against the hashes of the approval stays as a second line. A wrong value in a single row needs a new mailing. Loading takes one call per 40 rows (50 calls for 2000 rows).
+
+Note (0.3.0): `loadRecipients` is called once and the rows are created by the portions of `stepPrepare`, 40 per portion, with the same options and numbering ([0024](0024-a-list-is-taken-in-not-checked-at-the-door.md)). A second list is taken as long as no row is created.

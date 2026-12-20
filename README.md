@@ -28,20 +28,26 @@ counts as that person).
 
 **State.** The module is a thin layer over the `mail` module. The mails are checked with the
 kernel's mail merge (`i3cm-text`, feature `merge`); the module stores no message and has no
-sending queue of its own. The list is loaded in portions of 40 rows, and its rows can be written
-by the module only. The approval creates a generator that hands the mails to `mail:sendRendered`
+sending queue of its own. `loadRecipients` takes a list in with one call: a list of at most 25
+rows is loaded and checked within that call; a longer one is prepared in portions (read, rows
+created, mails checked) by the operations drone of
+[i3cm-drones](https://github.com/i3cm-org/i3cm-drones) (0.4.0 or later, required for lists of more
+than 25 rows) or by a person calling `stepPrepare`; `progress` shows how far it got. Its rows can
+be written by the module only. The approval creates a generator that hands the mails to `mail:sendRendered`
 once a minute in packages, in the identity of the person who approved, each mail checked again
 against the approval; that person may also hand over by hand. A mailing is stopped in two steps:
 the first `cancel` stops the hand-over at once; mails already queued at `mail` keep going out
 until further calls (or the generator) cancel them there. `progress` shows the rows, the generator and the mails at `mail` by state.
-While a person has to act on a mailing (check a draft changed after its check, fix rows that failed,
+While a person has to act on a mailing (mend a list whose preparation failed or stalled, check a
+draft changed after its check, fix rows that failed,
 approve a checked draft, look after a hand-over that stopped or rows that failed at it), the module
 attaches a task of the module `tasks` (`tasks:Task`) to it, with the responsible role
 `massmail:author` or `massmail:approver`, and detaches it as soon as the state of the mailing no
 longer asks for it; nobody closes it by hand.
-Module version `0.2.0` (`0.1.0` had its own sending queue and recorded the SES events), for
-kernel 0.12.8, `tasks` 0.7.0-alpha.11 and `mail` 0.13.6 or later; see
-[the breaking changes](docs/developer/operations.md#breaking-changes-against-010). Events of the
+Module version `0.3.0`, for kernel 0.12.8, `tasks` 0.7.0-alpha.11 and `mail` 0.13.6 or later.
+It breaks clients of `0.2.0`: `loadRecipients` is called once and `renderBatch` is gone; see
+[CHANGELOG.md](CHANGELOG.md) and
+[the breaking changes](docs/developer/operations.md#breaking-changes-against-020). Events of the
 provider (SES) are recorded by a separate module, `mail-ses`, which this module neither requires
 nor calls. Making the letterhead an object shared with single mails is a later milestone
 ([docs/architecture.md](docs/architecture.md#later-milestones)).

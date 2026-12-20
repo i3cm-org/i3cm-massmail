@@ -23,8 +23,8 @@ New records start from [the template](0000-template.md).
 | [0011](0011-the-module-freezes-nothing.md) | The module freezes nothing | accepted |
 | [0012](0012-no-svg-images.md) | SVG images are refused | accepted |
 | [0013](0013-no-suppression-list-yet.md) | No suppression list yet | proposed (open) |
-| [0014](0014-rows-are-fixed-once-loaded.md) | Rows are fixed once loaded | accepted |
-| [0015](0015-checking-moves-by-a-pointer.md) | Checking moves by a pointer | accepted |
+| [0014](0014-rows-are-fixed-once-loaded.md) | Rows are fixed once loaded | accepted (point 4 superseded by [0024](0024-a-list-is-taken-in-not-checked-at-the-door.md)) |
+| [0015](0015-checking-moves-by-a-pointer.md) | Checking moves by a pointer | accepted (carried by `stepPrepare` since [0024](0024-a-list-is-taken-in-not-checked-at-the-door.md)) |
 | [0016](0016-the-approval-fingerprints-the-rows.md) | The approval fingerprints the rows | accepted |
 | [0017](0017-handing-over-moves-by-a-pointer.md) | Handing over moves by a pointer | accepted |
 | [0018](0018-a-generator-hands-over.md) | A generator hands over, and removes itself | accepted |
@@ -33,3 +33,5 @@ New records start from [the template](0000-template.md).
 | [0021](0021-one-hourly-check-no-schedule-per-mailing.md) | One hourly check, no schedule per mailing | accepted |
 | [0022](0022-one-step-operation-for-drone-and-hand.md) | One step operation for the drone and for the hand | accepted |
 | [0023](0023-final-list-errors-are-recorded-by-the-module.md) | Final errors of a list are recorded by the module | accepted |
+| [0024](0024-a-list-is-taken-in-not-checked-at-the-door.md) | A list is taken in, not checked at the door | accepted |
+| [0025](0025-the-status-rendering-is-no-longer-written.md) | The status `rendering` is no longer written | accepted |

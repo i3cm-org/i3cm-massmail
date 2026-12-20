@@ -107,10 +107,13 @@ Every row needs at least one To address. A mailing needs `toColumns` or `to`.
 | XLSX, XLS, ODS | The first row of the first sheet (or of `sheet`) is the header |
 | JSON | A flat array of objects; the keys are the columns |
 
-Empty rows are left out. The list has at most 2000 rows and 16 MiB. A list with one unusable row
-(a bad address, no To address) is refused as a whole and the error names the lines; fix them or
-mark them in the skip column. The list is loaded in calls of 40 rows (`loadRecipients` until
-`left` is 0). Once loaded, rows are fixed: a mistake in a row needs a new mailing.
+Empty rows are left out. The list has at most 2000 rows and 16 MiB. `loadRecipients` takes a list
+in with one call; a list with one unusable row (a bad address, no To address) is not loaded: its
+preparation stops in the error state, which names the lines (`prepare.error` in `progress`). Fix
+them or mark them in the skip column, and call `loadRecipients` again with the corrected list. A
+list of up to 25 rows is loaded within the call, a longer one in portions of 40 rows
+([preparing](operations.md#preparing-a-list-in-portions)). Rows cannot be changed once they are
+loaded: a mistake in a row needs a new mailing.
 
 ## Changes against version 0.1.0
 
