@@ -22,10 +22,13 @@ person's identity; the person may also call it by hand. A mailing is stopped
 | `loadRecipients` | first call: `id`, `upload`; optional `filename` (default `recipients.csv`), `mediaType`, `format` (`csv`, `xlsx`, `ods`, `json`; else from name and type), `delimiter`, `sheet`. Following calls: `id` only | `{mailing, rows, loaded, left, skipped, columns, fields}`; creates at most 40 rows per call *(system)*, call until `left` is 0 |
 | `preview` | `id`; optional `line` (of the list) or `row` (an object of column → value). With neither, the first row of the loaded list | `{subject, html, text, images, to, cc, bcc, attachments, size, warnings}`; nothing is stored |
 | `renderBatch` | `id`; optional `limit` (default and at most 25) | `{mailing, rendered, failed, left, task?}`; call until `left` is 0 *(system)*. After a change: `{mailing, restarted: true, reset, left, task?}`. `task` says what became of the [task](#tasks) of the mailing, when anything; the task is brought in step with the last row, after a restart, and while a task of the module hangs |
-| `progress` | `id`; optional `mails` (`true` or `false`, default `false`) | `{mailing, status, rows, loaded, checked, handedSeq, handed, dispatcher, generator?, generatorState?, deliveries, checkFailed, failedRows, failedAckAt?, handRestingSince?, task?, mails?}`: rows loaded, rows checked (`checkedSeq`), the hand-over pointer, the rows handed over (`handedSeq` less the rows that failed at the hand-over), the dispatcher, the generator while there is one with its `state` (`active` or `resting`) and `failures` in a row, the number of rows per status (`pending`, `rendered`, `renderFailed`, `failed`), the rows that failed at the check and at the hand-over, and the [task](#tasks) of the module as `{state, subject, role}` while one hangs (read as the carrier; when that read fails, `task` is left out and `progress` answers all the same); `status` `rendering` is shown as `draft`; with `mails: true` also `mails: {queued, sent, failed, cancelled}`, the mails of the mailing at `mail` by sending state |
+| `prepare` | `id` | `{mailing, prepare, task?}`: asks for the [preparation](#preparing-a-list-in-portions) of a draft with a list taken in (`listSha256`), or takes it up again after its error state; up to 25 loaded rows are checked within the call, otherwise the part `massmail:Preparing` is attached *(system)* |
+| `stepPrepare` | `id` | `{mailing, more, prepare, task?, reset?, rendered?, failed?}`: the next portion of the [preparation](#preparing-a-list-in-portions) *(system)*; call until `more` is not `true`. A final error of the list is written at the part and answered with `more: false` |
+| `failPrepare` | `id`, `status` (`retry` or `failed`), `errorId`, `description` | `{mailing, prepare, task?}`: reports a portion that failed; counts the tries, and with `failed` or the third try puts the preparation into its error state *(system)* |
+| `progress` | `id`; optional `mails` (`true` or `false`, default `false`) | `{mailing, status, rows, loaded, checked, handedSeq, handed, dispatcher, generator?, generatorState?, deliveries, checkFailed, failedRows, failedAckAt?, handRestingSince?, task?, prepare, mails?}`: rows loaded, rows checked (`checkedSeq`), the hand-over pointer, the rows handed over (`handedSeq` less the rows that failed at the hand-over), the dispatcher, the generator while there is one with its `state` (`active` or `resting`) and `failures` in a row, the number of rows per status (`pending`, `rendered`, `renderFailed`, `failed`), the rows that failed at the check and at the hand-over, and the [task](#tasks) of the module as `{state, subject, role}` while one hangs (read as the carrier; when that read fails, `task` is left out and `progress` answers all the same), the [preparation](#preparing-a-list-in-portions) as `prepare` (`{state, phase?, since?, tries?, retryAfter?, error?}`, `state` one of `none`, `needed`, `working`, `waiting`, `failed`); `status` `rendering` is shown as `draft`; with `mails: true` also `mails: {queued, sent, failed, cancelled}`, the mails of the mailing at `mail` by sending state |
 | `approve` | `id`, `count` (the number of checked mails the caller looked at); optional `autoSend` (`true` or `false`, default `true`) | `{mailing, approved, dispatcher, generator?, task?}`: creates the approval in the caller's identity, with `autoSend` a generator in the caller's identity, and sets the mailing to `approved` with the caller as `dispatcher` *(system)*; queues nothing |
 | `sendBatch` | `id`; optional `limit` (default and at most 20), `giveUp`, `resume` (`true` or `false`, default `false`) | `{mailing, status, handed, existing, failed, handedSeq, rows, more, results, resumed?, task?}`: hands the next rows to `mail:sendRendered` in one package (caller), then moves `handedSeq` behind them and counts the rows that failed in `failedRows` *(system)*; call until `more` is false. At a cancelled mailing: `{mailing, status: "cancelled", cancelled, more}`, see [stopping](#stopping-in-two-steps) |
-| `cancel` | `id` | first call: `{mailing, status: "cancelled", handedSeq, more}`, writes only the status of the mailing *(system)*; every further call: `{mailing, status: "cancelled", cancelled, more, task?}`, cancels up to 50 mails at `mail` (caller), once nothing is left there removes the generator, and, whatever `more` says, detaches the task *(system)*; see [stopping](#stopping-in-two-steps) |
+| `cancel` | `id` | first call: `{mailing, status: "cancelled", handedSeq, more}`, writes only the status of the mailing *(system)*; every further call: `{mailing, status: "cancelled", cancelled, more, task?}`, cancels up to 50 mails at `mail` (caller), once nothing is left there removes the generator, and, whatever `more` says, detaches the part of the preparation and the task *(system)*; see [stopping](#stopping-in-two-steps) |
 | `watch` | none (the kernel adds `scheduled`) | the module's [hourly check](#the-hourly-check-watch), run by the kernel as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{candidates, visited, written, skipped, left}` |
 | `acknowledge` | `id` | `{mailing, acknowledged, task?}`: at an approved mailing whose rows are all handed over and some failed, records `failedAckAt` *(system)*, which ends the task `rows_not_handed`; `acknowledged: false` and nothing written otherwise |
 
@@ -98,28 +101,28 @@ Notes:
   checked or failed rows back to `pending`, from the pointer down, and answers `{restarted: true,
   reset, left}` with `left` the rows still to check; the calls after it check again. A loop until
   `left` is 0 covers both.
-- **`approve`** is accepted only from an account of a person (`base:PersonAccount`) who may
-  create a `massmail:Approval` (else `rights.denied`, status 404, with the hint to ask for
-  `massmail:approver`), and only on a `draft` (also `rendering`) whose list is loaded completely
-  (`massmail.loading`) and whose rows are exactly the ones loaded, numbered 1 to `rows` with each
-  number once (`massmail.changed`), all checked, none failed, with a fingerprint that is set
-  (`massmail.changed` when it is empty: changed since the check, or never checked) and unchanged,
-  and a matching `count`. The mailbox must have a sender address (`massmail.no_sender`), and the caller
-  must be allowed to create mails at the mailbox (`mail:importer` or `mail:clerk`;
-  `massmail.not_sender`),
-  so that no mailing is approved that nobody can hand over. `fromName` and `replyTo` must be
-  values `mail` takes (`massmail.bad_params`). With `fourEyes` the author is refused: the account
-  in `createdBy` and the account the kernel records as the creator of the mailing; a mailing
-  without `createdBy` is not approved at all with `fourEyes` (`massmail.four_eyes`). An account the
-  carrier cannot read as a `base:PersonAccount` is no person (`massmail.human_required`). It is
-  called once; a second call is `massmail.not_approvable`. In one order it creates
-  the approval in the caller's identity, with the fingerprints of the rows in blocks of 20
-  (`rowHashes`, see [types](types.md#massmailapproval)), and sets the mailing to `approved` with
-  `approvedBy` and `dispatcher` the caller, `sender` the mailbox's sender address and
-  `handedSeq` 0. It is the one operation that reads every row of a mailing. Unless `autoSend` is
-  `false` it also creates the [generator](#the-generator), in the caller's identity, and records
-  its id in `generator`; all of it is one order, so a failed approval leaves no generator behind.
-  With `autoSend: false` there is none, and the approver calls `sendBatch` directly.
+- **`approve`** is accepted only from an account of a person (`base:PersonAccount`) who may create a
+  `massmail:Approval` (else `rights.denied`, status 404, with the hint to ask for
+  `massmail:approver`), and only on a `draft` (also `rendering`) whose list is loaded completely and
+  not being prepared (`massmail.loading`) and whose rows are exactly the ones loaded, numbered 1 to
+  `rows` with each number once (`massmail.changed`), all checked, none failed, with a fingerprint
+  that is set (`massmail.changed` when it is empty: changed since the check, or never checked; its
+  hint names `prepare`) and unchanged, and a matching `count`. The mailbox must have a sender
+  address (`massmail.no_sender`), and the caller must be allowed to create mails at the mailbox
+  (`mail:importer` or `mail:clerk`; `massmail.not_sender`), so that no mailing is approved that
+  nobody can hand over. `fromName` and `replyTo` must be values `mail` takes
+  (`massmail.bad_params`). With `fourEyes` the author is refused: the account in `createdBy` and the
+  account the kernel records as the creator of the mailing; a mailing without `createdBy` is not
+  approved at all with `fourEyes` (`massmail.four_eyes`). An account the carrier cannot read as a
+  `base:PersonAccount` is no person (`massmail.human_required`). It is called once; a second call is
+  `massmail.not_approvable`. In one order it creates the approval in the caller's identity, with the
+  fingerprints of the rows in blocks of 20 (`rowHashes`, see [types](types.md#massmailapproval)),
+  and sets the mailing to `approved` with `approvedBy` and `dispatcher` the caller, `sender` the
+  mailbox's sender address and `handedSeq` 0. It is the one operation that reads every row of a
+  mailing. Unless `autoSend` is `false` it also creates the [generator](#the-generator), in the
+  caller's identity, and records its id in `generator`; all of it is one order, so a failed approval
+  leaves no generator behind. With `autoSend: false` there is none, and the approver calls
+  `sendBatch` directly.
 - **`sendBatch`** is described in [Handing over](#handing-over-sendbatch) below.
 - **`cancel`** stops a mailing in any state, in [two steps](#stopping-in-two-steps). It may be
   called by anyone who may write the mailing (`massmail:author`) and by the mailing's
@@ -142,6 +145,85 @@ Notes:
   read, the field is left out, and that is no error. When `handedSeq` stands still for several
   minutes, the generator rests or its runs fail: call `sendBatch` by hand, and its error is the
   cause.
+
+## Preparing a list in portions
+
+Beside `loadRecipients` and `renderBatch`, a list can be prepared in portions while the part
+`massmail:Preparing` hangs at the mailing ([types](types.md#massmailpreparing)). The operations
+drone of [i3cm-drones](https://github.com/i3cm-org/i3cm-drones) works through it with an account
+that holds the profile `massmail:preparer`; without the drone, anyone who may write the mailing
+does the same by hand.
+
+1. **`prepare {id}`** asks for it. Only at a draft (`massmail.not_draft`), by someone who may write
+   the mailing (`rights.denied`), with a list taken in: the content of the mailing and its SHA-256
+   in `listSha256` (`massmail.no_rows` otherwise). It is for a draft from before the preparation,
+   after a change, after `massmail.changed` at `approve`, and after the error state. A part that
+   hangs gets `prepareSince` now, and in its error state tries, error and status are emptied. A
+   mailing without the part whose rows are all loaded and at most 25 is checked within the call,
+   in memory, and the results are written in one order without the part; a mailing checked
+   completely and unchanged writes no row. Otherwise, or when a read within the call fails, the
+   part is attached with `prepareSince` now.
+2. **`stepPrepare {id}`** does the next portion; the drone calls it until the answer carries no
+   `more: true` (`more` is always a JSON boolean). The work follows from the mailing alone:
+
+   | Phase | When | One portion |
+   |---|---|---|
+   | `list` | `rows` empty | read the content as the carrier (not at all above 16 MiB, by `content.size`), check it against `listSha256`, read and check the whole list as `loadRecipients` does, order the rows by file; write `columns`, `rows`, `skipped`, `listOptions` and the first up to 40 rows |
+   | `load` | `loaded < rows` | the next up to 40 rows, with the options of phase `list` |
+   | `check` | every row loaded, not every row checked, or changed since | as `renderBatch`: after a change (an empty or different fingerprint) up to 50 checked rows set back from `checkedSeq` down first (`checkFailed` 0); else up to 25 rows from `checkedSeq` on, about 2 s, at least one; `checkFailed` counted on |
+   | done | `checkedSeq = rows`, fingerprint unchanged | a missing `checkFailed` (a draft checked before it existed) counted from the rows; the part detached |
+
+   The portion that checks the last row detaches the part as well; the answer is `more: false`
+   and the task of the mailing follows (`approve` or `rows_failed`). Every portion reads the
+   mailing as the carrier and writes at the version it read (`expectVersions`), so a portion
+   repeated after a lost answer creates or checks nothing twice; one that lost a race fails with
+   `version.changed` or `order.retry` and is repeated. Every portion that works sets
+   `prepareSince` to now and empties `prepareTries`, `prepareRetryAfter` and `prepareError`. At a
+   mailing that is no draft any more (cancelled) it detaches the part and answers `more: false`.
+3. **Final errors of the list** are written by the portion itself: `prepareStatus: failed`,
+   `prepareError` as `<error_id>: <description>`, the task `prepare_failed` to the author, and
+   the answer is 2xx with `more: false`. No row is created.
+
+   | `error_id` | Cause |
+   |---|---|
+   | `massmail.list_too_large` | the content is larger than 16 MiB (from `content.size`, not read), or the kernel refuses to give it |
+   | `massmail.bad_list` | the list cannot be read (format, sheet, delimiter); names the line where the reader gives one |
+   | `massmail.missing_columns` | columns of the template or of the column settings are missing; names them |
+   | `massmail.bad_rows` | unusable lines; names the first 20 by line number and column |
+   | `massmail.no_rows` | no row is left |
+   | `massmail.too_many_rows` | more than 2000 rows |
+   | `massmail.changed` | the content is not the one taken in (`listSha256`), or gives another number of rows |
+
+   `prepareError` names line numbers and column names only, never a value of the list (no
+   address, no cell): whoever holds `reader` reads the part, and the code goes into the subject of
+   the task. The way out is a corrected mailing and `prepare`, or a new mailing.
+4. **Passing errors** (a failed read, `module.timeout`, an error of the kernel, a lost race)
+   abort the portion and write nothing. The drone repeats it or reports it with **`failPrepare
+   {id, status, errorId, description}`**: `status` `retry` counts a try (`prepareTries`) and sets
+   `prepareRetryAfter` to now + 60 s × tries; `failed`, or the third try, sets `prepareStatus:
+   failed` and the task `prepare_failed`. `errorId` outside `^[a-z0-9_.]{1,64}$` is kept as
+   `massmail.unknown`. A `status` other than these two is `massmail.bad_params`. Phase `list`
+   writes only once it has read and checked everything, so a portion that runs out of time leaves
+   nothing behind, and after three tries the error state names `module.timeout`.
+5. **Order of the checks** of `stepPrepare` and `failPrepare`: the mailing is read as the carrier;
+   no mailing is `massmail.not_a_mailing` (404); no part, or the part in its error state, is
+   `massmail.not_preparing` (409); only then the right: write on `massmail:Preparing` (the drone)
+   or on `massmail:Mailing` (a person), else `rights.denied`. The drone holds no right at a
+   mailing without the part and hears `not_preparing`, which it takes as done.
+6. **Rows that cannot be built** (`renderFailed`) are no error of the preparation: the check runs
+   to its end, the part is detached and the task is `rows_failed`.
+7. **The status `rendering`** is not written by these operations; each of their writes at a
+   mailing in `rendering` (from `renderBatch`) sets `draft`.
+8. **Locks.** The drone locks the mailing for one portion (about half a second) and gives the lock
+   up for at least a second between portions. In that gap the author writes and `cancel` runs;
+   the next portion then meets `version.changed` or `lock.held` and is repeated. A write that falls
+   into a portion gets `lock.held` and is repeated. 2000 rows take about 130 portions, with the
+   pauses about four minutes.
+9. **Without the drone and without a hand** the preparation stands still. The [hourly
+   check](#the-hourly-check-watch) gives the author the task `prepare_stalled` when `prepareSince`
+   is older than 60 minutes; a working drone renews it with every portion. `approve` refuses with
+   `massmail.loading` while the part hangs; `cancel` and the hourly check detach it from a
+   cancelled mailing.
 
 ## Handing over: `sendBatch`
 
@@ -393,16 +475,16 @@ who approved who acts. Such mails come back as `existing` when they carry the ke
 
 ## Tasks
 
-While a person has to act on a mailing, the module attaches a `tasks:Task` of the module `tasks`
-to the mailing, and detaches it as soon as the state of the mailing no longer asks for it. Which
-task hangs follows from the state of the mailing alone. The calls that change that state compare
-it with the task part there and attach, write or detach, as the carrier `system`, within the same
-call: `renderBatch` (with the last row, after a restart, and while a task of the module hangs),
-`approve`, `sendBatch`, every further `cancel`, `acknowledge` and the hook `noteChange`; and the
-[hourly check](#the-hourly-check-watch) brings in step what none of them did. Their
-answer names what happened in `task`: `attached`, `updated`, `detached`, `replaced` (another
-role), `foreign`, `blocked` or `denied` (see below); nothing when there was nothing to do. A task
-is a notice, never a condition: no operation checks whether one hangs.
+While a person has to act on a mailing, the module attaches a `tasks:Task` of the module `tasks` to
+the mailing, and detaches it as soon as the state of the mailing no longer asks for it. Which task
+hangs follows from the state of the mailing alone. The calls that change that state compare it with
+the task part there and attach, write or detach, as the carrier `system`, within the same call:
+`renderBatch` (with the last row, after a restart, and while a task of the module hangs), `prepare`,
+`stepPrepare`, `failPrepare`, `approve`, `sendBatch`, every further `cancel`, `acknowledge` and the
+hook `noteChange`; and the [hourly check](#the-hourly-check-watch) brings in step what none of them
+did. Their answer names what happened in `task`: `attached`, `updated`, `detached`, `replaced`
+(another role), `foreign`, `blocked` or `denied` (see below); nothing when there was nothing to do.
+A task is a notice, never a condition: no operation checks whether one hangs.
 
 The first row that applies counts; "draft" includes `rendering`, and "every row checked" means
 `rows > 0`, `loaded = rows`, `checkedSeq = rows`, `renderedHash` set and `checkFailed` set.
@@ -410,6 +492,9 @@ The first row that applies counts; "draft" includes `rendering`, and "every row 
 | Task | Mailing | `role` | `assignees` | `subject` |
 |---|---|---|---|---|
 | none | `cancelled` | | | |
+| `prepare_failed` | draft, the part `massmail:Preparing` in its error state (`prepareStatus: failed`) | `massmail:author` | the author (`createdBy`) | `prepare_failed · <error_id>` |
+| `prepare_stalled` | draft, the part without a portion for 60 minutes (`prepareSince`) | `massmail:author` | the author | `prepare_stalled · <prepareSince>` (UTC) |
+| none | draft with the part, being worked through | | | |
 | `check_needed` | draft, every row loaded, `renderedHash` empty (never checked, or changed since: see [`noteChange`](#hooks); for a list never checked see [known limits](#known-limits)) | `massmail:author` | the author (`createdBy`) | `check_needed` |
 | `rows_failed` | draft, every row checked, `checkFailed > 0` | `massmail:author` | the author | `rows_failed · <checkFailed>/<rows>` |
 | `approve` | draft, every row checked, `checkFailed` 0 | `massmail:approver` | none | `approve · <rows>`, with `fourEyes` `approve · <rows> · four-eyes` |
@@ -448,8 +533,11 @@ The first row that applies counts; "draft" includes `rendering`, and "every row 
   `approve`).
 - **How a task ends.** Each task ends when its cause is gone, at the next call that brings the
   task in step:
-  - `check_needed`: with the check of the mailing (`renderBatch` until `left` is 0), which leads
-    to `rows_failed` or `approve`;
+  - `prepare_failed`: with `prepare` after a correction, which takes the preparation up again, or
+    with a new mailing;
+  - `prepare_stalled`: with the next portion of the preparation;
+  - `check_needed`: with the check of the mailing (`renderBatch` until `left` is 0, or `prepare`
+    and its portions), which leads to `rows_failed` or `approve`;
   - `rows_failed`: with a new check after a change of the template, the letterhead or the files
     (a change of a template or recipient attribute, the mailbox or the letterhead link runs
     `noteChange`, which gives `check_needed`, and the check then ends without failed rows; a change
@@ -476,10 +564,14 @@ the kernel runs it, nobody calls it). It handles what no call of a person change
 | approved, the generator rests (as the kernel lists the module's generators), `handRestingSince` empty | `handRestingSince` set to now, and the task `handover_stopped` attached to the `dispatcher` |
 | approved, `handRestingSince` set, the generator runs again or is gone | `handRestingSince` emptied, the task detached |
 | the task of the mailing is not the one its state wants | the task brought in step |
+| a draft whose preparation had no portion for 60 minutes | the task `prepare_stalled` attached to the author |
+| a cancelled mailing with the part of the preparation | the part detached, with the task in step |
 
 **Which mailings.** The candidates are the mailings of the filters `handingOver` (approved, with a
-generator), `ownTasks` (carrying a task of the module) and `taskDue`, read in pages of 500 to the
-end of each list, ordered by id, each once.
+generator), `ownTasks` (carrying a task of the module), `taskDue` and `preparing` (carrying the
+part of the preparation), read in pages of 500 to the end of each list, ordered by id, each once.
+A draft whose preparation had a portion within the last 60 minutes is passed over: the drone is
+working on it, and a write under its lock would fail the run.
 
 **Sections and budget.** One run visits the candidates in sections of 10. It starts at a point that
 moves by 10 from run to run: the number of a run is its scheduled time (`scheduled`, which the
@@ -525,6 +617,7 @@ in 600 s. In that setting a task appears up to 10 minutes after its cause.
 | `massmail:Delivery` | create, update, delete (also attach and detach of the type); link and unlink of `mailing` | `checkRow` (before) |
 | `massmail:Approval` | update, delete | `checkApproval` (before) |
 | `massmail:Approval` | create (also attach of the type) | `checkApproval` (commit) |
+| `massmail:Preparing` | create, update, delete (also attach and detach of the type) | `checkPreparing` (before) |
 
 `checkMailing` lets the carrier `system` through. For everyone else: a new mailing (also the
 mailing's type attached to an object that is no mailing yet) is a `draft` and must name the caller
@@ -578,6 +671,13 @@ equal to its `fingerprint`, the approval must refer to that mailing, and it must
 only approval. Only the module writes that state of a mailing, so an approval created any other
 way fails: before `approve` the mailing is not approved, after it there is one already.
 
+`checkPreparing` keeps the part of the preparation the module's. It lets the carrier through and
+refuses everyone else (`massmail.module_only`), the drone's account included, when an order
+attaches the part (or creates an object with it), writes values under `massmail:Preparing`, or
+detaches it. An update of the mailing runs the hooks of every type of the object; one without
+values under `massmail:Preparing` passes, and so does deleting the whole mailing. `checkMailing`
+and `noteChange` pass values under `massmail:Preparing`, which are not the mailing's.
+
 None of the hooks can be called as an operation (`hookOnly`).
 
 ### Known limits
@@ -615,6 +715,9 @@ None of the hooks can be called as an operation (`hookOnly`).
 - **A list loaded and not checked yet** wants `check_needed`, but nothing brings the task in step
   before the first `renderBatch`, which writes the fingerprint (or a change of the author, which
   runs `noteChange`): so the task mostly does not appear for that case in this version.
+- **A preparation nobody works through** stands still until the hourly check gives the author
+  `prepare_stalled`, up to two hours after the last portion; `progress` shows it at once
+  (`prepare.state` `working` with an old `since`).
 - **One task part per mailing.** A task someone else attached to a mailing (another role, or none)
   keeps the module from attaching its own.
 - **Outside the module's room.** A mailing in a room outside `massmail` gets no task: the module's
@@ -667,6 +770,9 @@ closed or changes nothing the mails are built from:
 | `ownTasks` | `tasks:Task` | Tasks with a role of this module (`massmail:approver`, `massmail:author`): the tasks it attached to mailings |
 | `handingOver` | `massmail:Mailing` | Approved mailings with a generator |
 | `taskDue` | `massmail:Mailing` | Mailings whose task `watch` is to attach (only while operations do not attach tasks themselves) |
+| `needsPrepare` | `massmail:Preparing` | Preparations not in their error state and with fewer than 3 tries: the drone is woken by them |
+| `readyToPrepare` | `massmail:Preparing` | Of these, those not waiting for a retry (`prepareRetryAfter` empty or past): the drone locks from them |
+| `preparing` | `massmail:Preparing` | Every preparation, also in its error state: one of the lists of `watch` |
 
 ## Errors
 
@@ -675,9 +781,9 @@ Every error is JSON with `error_id`, `description`, `params` and a `hint` that n
 | HTTP | Codes |
 |---|---|
 | 400 | `massmail.bad_params` (a parameter is missing or wrong; `params.param` names it), `massmail.unknown_operation` (no operation of that name; the hint lists them) |
-| 404 | `massmail.not_a_mailing`, `massmail.not_readable`, `massmail.no_line`, `massmail.not_dispatcher` (`sendBatch` by an account that is not the mailing's `dispatcher`) |
-| 409 | `massmail.not_draft`, `massmail.already_loaded`, `massmail.changed` (also: rows, the parts of a row or the sender address differ from what was approved), `massmail.count_mismatch`, `massmail.not_approvable`, `massmail.four_eyes`, `massmail.no_rows`, `massmail.render_failed_rows`, `massmail.mailing_fixed` (also: deleting a mailing that names a generator), `massmail.loading` (the list is not loaded completely, or a column it depends on is changed while loading), `massmail.module_only` (someone but the module creates, changes or deletes a row, changes or deletes an approval, or creates one that does not fit its mailing; anyone but the module runs `watch`), `massmail.not_approved` (`sendBatch` on a mailing that is not approved or has no single approval of its fingerprint), `massmail.not_sender` (`approve` by a person who may not create mails at the mailbox: `mail:importer` or `mail:clerk`), `massmail.human_required` (only a person approves) |
-| 422 | `massmail.bad_list`, `massmail.bad_rows`, `massmail.missing_columns`, `massmail.bad_template`, `massmail.render_failed` (also: a row, the template or the assets can no longer be built at the hand-over), `massmail.too_large`, `massmail.too_many_rows`, `massmail.too_many_parts` (more than 500 assets, or more than 8 MiB of assets), `massmail.no_sender`, `massmail.bad_address`, `massmail.no_recipient`, `massmail.bad_answer` (the answer of `mail` does not fit the request, or `approve` got a generator without an id from the kernel) |
+| 404 | `massmail.not_a_mailing` (also: `stepPrepare` and `failPrepare` at an object that is no mailing), `massmail.not_readable`, `massmail.no_line`, `massmail.not_dispatcher` (`sendBatch` by an account that is not the mailing's `dispatcher`) |
+| 409 | `massmail.not_draft`, `massmail.already_loaded`, `massmail.changed` (also: rows, the parts of a row or the sender address differ from what was approved), `massmail.count_mismatch`, `massmail.not_approvable`, `massmail.four_eyes`, `massmail.no_rows`, `massmail.render_failed_rows`, `massmail.mailing_fixed` (also: deleting a mailing that names a generator), `massmail.loading` (the list is not loaded completely or is being prepared, or a column it depends on is changed while loading), `massmail.module_only` (someone but the module creates, changes or deletes a row, changes or deletes an approval, or creates one that does not fit its mailing; anyone but the module runs `watch`), `massmail.not_approved` (`sendBatch` on a mailing that is not approved or has no single approval of its fingerprint), `massmail.not_sender` (`approve` by a person who may not create mails at the mailbox: `mail:importer` or `mail:clerk`), `massmail.human_required` (only a person approves), `massmail.not_preparing` (`stepPrepare` or `failPrepare` at a mailing without the part of the preparation, or with the part in its error state) |
+| 422 | `massmail.bad_list`, `massmail.bad_rows`, `massmail.missing_columns`, `massmail.bad_template`, `massmail.render_failed` (also: a row, the template or the assets can no longer be built at the hand-over), `massmail.too_large`, `massmail.too_many_rows`, `massmail.too_many_parts` (more than 500 assets, or more than 8 MiB of assets), `massmail.no_sender`, `massmail.bad_address`, `massmail.no_recipient`, `massmail.bad_answer` (the answer of `mail` does not fit the request, or `approve` got a generator without an id from the kernel); recorded only in `prepareError`: `massmail.list_too_large`, `massmail.unknown` (an `errorId` given to `failPrepare` outside the pattern) |
 
 The kernel passes on only these four statuses from module code; every error of the module has
 one of them.

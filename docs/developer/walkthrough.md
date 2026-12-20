@@ -191,6 +191,30 @@ Nothing can be approved while one row fails. Fix the template or the assets and 
 row itself cannot be changed: rows are written by the module only (`massmail.module_only`), so a
 mistake in the list needs a new mailing with a corrected list.
 
+### The same with `prepare` and `stepPrepare`
+
+Instead of the loop over `renderBatch`, `prepare` checks a list of up to 25 rows within the call,
+and otherwise marks the mailing for the operations drone of i3cm-drones, which works through it
+in portions with `stepPrepare`. Without the drone, the same loop by hand:
+
+```sh
+op prepare "{\"id\": \"$MAILING\"}"
+while :; do
+  r=$(op stepPrepare "{\"id\": \"$MAILING\"}"); echo "$r" >&2
+  [ "$(echo "$r" | jq -r .more)" = true ] || break
+done
+```
+
+```json
+{"mailing": "<mailing id>", "prepare": {"state": "none"}}
+{"error_id": "massmail.not_preparing", "description": "the mailing is not being prepared", …}
+```
+
+Here the two rows are checked already and nothing changed, so `prepare` writes no row and
+`stepPrepare` finds nothing to do (`massmail.not_preparing`, which ends the loop); after a change it
+would check them again within the call. A list that cannot be used ends in the error
+state: the answer carries `more: false` and `prepare.error`, and `progress` shows the same.
+
 ## 6. `approve`
 
 A person checks the previews and the number of mails and approves with that number. The call

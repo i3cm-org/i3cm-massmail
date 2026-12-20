@@ -31,6 +31,7 @@ massmail-logic` in `ops/`.
 | Part | Needed for | Notes |
 |---|---|---|
 | A `mail:Mailbox` per sender | every mailing | The first of its `sendFrom`, `smtpAccount` and `account` that is set is the sender address; it must be an address |
+| The operations drone `massmail-prepare` of [i3cm-drones](https://github.com/i3cm-org/i3cm-drones) (0.4.0 or later) | preparing lists in portions ([`prepare`](../developer/operations.md#preparing-a-list-in-portions)) | An account with `massmail:preparer` in the room `massmail`; it holds no other right. It is woken by `massmail:needsPrepare`, locks from `massmail:readyToPrepare` and calls `stepPrepare` and `failPrepare`; its manifest is described in the documentation of i3cm-drones. Without it, an author calls `stepPrepare` by hand, and the hourly check gives the author `prepare_stalled` after an hour |
 
 The module declares one schedule (`watch`, hourly); nothing is to be set up for it.
 
@@ -44,13 +45,13 @@ A mailing has at most 2000 rows and a list of at most 16 MiB. A mail is at most 
 1 to 2048 KiB (default 2048), counted as the `mail` module counts it: the base64 length of HTML,
 text, images and attachments. A larger mail fails at its row.
 
-`loadRecipients` writes 40 rows per call; checking runs in calls of at most 25 rows, which also
-stop after about two seconds and read only the rows they check; after a change the rows are first
-set back in calls of 50. Every call is one order of the kernel and has 10 seconds; a call that
-runs longer is aborted with `module.timeout` and has written nothing. `approve` is the one call
-that reads every row of a mailing. A hand-over (`sendBatch`) is one package of at most 20 mails
-and 2 MiB, reads at most 40 rows and writes only the rows `mail` refused. The details are in
-[architecture](../architecture.md#limits).
+`loadRecipients` and a portion of the preparation write 40 rows per call; checking runs in calls of
+at most 25 rows, which also stop after about two seconds and read only the rows they check; after a
+change the rows are first set back in calls of 50. Every call is one order of the kernel and has 10
+seconds; a call that runs longer is aborted with `module.timeout` and has written nothing. `approve`
+is the one call that reads every row of a mailing. A hand-over (`sendBatch`) is one package of at
+most 20 mails and 2 MiB, reads at most 40 rows and writes only the rows `mail` refused. The details
+are in [architecture](../architecture.md#limits).
 
 Measured on a test installation with kernel 0.12.6 and mail 0.13.6, SMTP catcher: a call of
 `loadRecipients` (40 rows) takes about 0.6 s, `renderBatch` (25 rows) about 0.4 s, `approve` of

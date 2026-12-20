@@ -11,19 +11,19 @@ documentation).
 
 | Profile | For | May |
 |---|---|---|
-| `massmail:reader` | persons who should see mailings | Read mailings, letterheads, assets, rows, approvals and the tasks of mailings |
+| `massmail:reader` | persons who should see mailings | Read mailings, letterheads, assets, rows, approvals, the preparation of a list and the tasks of mailings |
 | `massmail:author` | persons who prepare mailings | Everything of `reader`; create, change and delete mailings, letterheads and assets; load lists, check, preview, cancel; work on the task of a mailing. **Not** approve. The responsible role of the tasks of checking a mailing |
 | `massmail:approver` | persons who release mailings | Everything of `reader`; approve; hand over and cancel the mailings they approved; work on the task of a mailing. The responsible role of the tasks of approving and handing over |
+| `massmail:preparer` | the account of the operations drone | Read and write the preparation of a list (`massmail:Preparing`) and nothing else: it sees the mailings being prepared and locks them while it works on one; it cannot read or write a mailing or its rows. The module refuses its writes of the part itself (`checkPreparing`) and does the work as its carrier |
 | `massmail:keeper` | nobody | Held by the module's carrier `system` only. Besides the mailings, rows and tasks in the room `massmail` it reads, in the room `root`: `mail:Mailbox` (the kernel shows the reference of a mailing to its mailbox only to a reader of the mailbox, so the module tells a mailbox the caller may not read from a missing one), `base:PersonAccount` (to tell a person from an agent or a drone before an approval) and `base:Carrier` (the end `assignees` of a task refers to it, and the kernel links only an account the linker can read) |
 
 Each profile says whom it is for (`assign`): `reader`, `author` and `approver` are given to persons,
-`keeper` to an account. An author also needs read on the mailbox a mailing is sent from
-(`mail:mailboxUser`, assigned as the documentation of `mail` describes). The state of a mailing and
-its rows is written by the module's operations only. For the rows that takes a hook (`checkRow`): a
-row is a part of its mailing, and the rights on the mailing reach it, so `author` alone would let a
-person change rows. Rows are fixed once loaded, the rows cannot be changed; a mistake in the list
-needs a new mailing. Deleting
-a mailing deletes its rows.
+`preparer` and `keeper` to an account. An author also needs read on the mailbox a mailing is sent
+from (`mail:mailboxUser`, assigned as the documentation of `mail` describes). The state of a mailing
+and its rows is written by the module's operations only. For the rows that takes a hook
+(`checkRow`): a row is a part of its mailing, and the rights on the mailing reach it, so `author`
+alone would let a person change rows. Rows are fixed once loaded, the rows cannot be changed; a
+mistake in the list needs a new mailing. Deleting a mailing deletes its rows.
 
 ## The approval
 
@@ -76,12 +76,12 @@ Nothing is handed over for sending until a person approves the mailing:
   (its error names the cause) and sets the generator going again with `resume: true`, or cancels
   the mailing. As tenant administrator you see the notice of a failing generator
   (`GET /v1/generators/notices` of the kernel) and may resume it there; you cannot remove it.
-- **The hourly check.** The module declares one schedule, `watch`, which the kernel runs every
-  hour as a generator of the module: it notices resting generators (`handover_stopped`) and
-  brings tasks in step that no call did. Like every generator it rests after three failed runs
-  in a row; then no `handover_stopped` appears any more. Runs that fail on a lock or another
-  passing conflict do not count. You see its notice under `GET /v1/generators/notices` and set it
-  going again with `POST /v1/generators/{id}/resume`.
+- **The hourly check.** The module declares one schedule, `watch`, which the kernel runs every hour
+  as a generator of the module: it notices resting generators (`handover_stopped`) and preparations
+  nobody works on (`prepare_stalled`), and brings tasks in step that no call did. Like every
+  generator it rests after three failed runs in a row; then no `handover_stopped` appears any more.
+  Runs that fail on a lock or another passing conflict do not count. You see its notice under `GET
+  /v1/generators/notices` and set it going again with `POST /v1/generators/{id}/resume`.
 - **Failed rows.** A row `mail` refused at the hand-over is `failed` (filter `handFailed`) and is
   not sent later; its recipients are reached only by a new mailing. Once every row is handed over,
   the person who approved (or an author) accepts the failed rows with `acknowledge {id}`, which
@@ -109,6 +109,23 @@ Nothing is handed over for sending until a person approves the mailing:
   person is not there and the generator rests, the generator stays and the mailing cannot be
   deleted, though nothing more is handed over.
 
+## Preparing a list
+
+A list can also be prepared in portions: `prepare {id}` marks the mailing (the part
+`massmail:Preparing`), and the operations drone of
+[i3cm-drones](https://github.com/i3cm-org/i3cm-drones) reads, loads and checks it portion by
+portion with `stepPrepare` until the mark is gone. Set the drone up as its documentation
+describes, with an account that holds `massmail:preparer` in the room `massmail`. Without the
+drone an author calls `stepPrepare {id}` in a loop while `more` is `true`. `progress` shows the
+preparation as `prepare` (`working`, `waiting` after a failed try, `failed`). While it runs,
+`approve` refuses with `massmail.loading`; an author may still change the mailing between two
+portions (a change made while the drone holds the mailing gets `lock.held`; repeat it).
+
+When the list cannot be used (not readable, columns missing, unusable lines, no row, more than
+2000 rows, larger than 16 MiB, replaced), the preparation stops in its error state and the author
+gets the task `prepare_failed`; the error names line numbers and columns, no values. Correct the
+mailing and call `prepare {id}` again, or create a new mailing.
+
 ## Tasks
 
 While a person has to act on a mailing, the module attaches a task (`tasks:Task`, of the module
@@ -119,7 +136,9 @@ assigned). No profile of `tasks` is needed for that: whoever holds `massmail:rea
 
 | Task | When | Responsible role | Assigned | What to do |
 |---|---|---|---|---|
-| `check_needed` | a loaded and checked draft was changed after its check (see below for a list never checked) | `massmail:author` | the author (`createdBy`) | call `renderBatch` until `left` is 0 |
+| `prepare_failed` | the [preparation](#preparing-a-list) of a draft's list stopped in its error state | `massmail:author` | the author (`createdBy`) | `progress` names the error in `prepare.error`; correct the mailing and call `prepare`, or create a new mailing |
+| `prepare_stalled` | the preparation had no portion for an hour (no drone works on it), as the hourly check finds it | `massmail:author` | the author | check that the drone runs, or call `stepPrepare` by hand while `more` is `true` |
+| `check_needed` | a loaded and checked draft was changed after its check (see below for a list never checked) | `massmail:author` | the author (`createdBy`) | call `prepare`, or `renderBatch` until `left` is 0 |
 | `rows_failed` | every mail of a draft is checked and some failed | `massmail:author` | the author | find the rows with the filter `renderFailed`; the reason is in `renderError`. Fix the template, the letterhead or the file and check again (`renderBatch` until `left` is 0). If the fault is in the list itself, the rows are fixed: create a new mailing, and stop this one: call `cancel` until `more` is false |
 | `approve` | every mail of a draft is checked and none failed | `massmail:approver` | nobody: everyone holding the role sees it | a person holding `massmail:approver` looks at the mails (`preview`) and calls `approve` |
 | `handover_stopped` | the generator of an approved mailing rests, as the hourly check of the module (`watch`) finds it, up to an hour later | `massmail:approver` | the person who approved (`dispatcher`) | see "A resting generator" above: `sendBatch` by hand, then `resume: true`, or stop the mailing |
@@ -130,7 +149,8 @@ brings the task in step before the first `renderBatch`. After a change of an ass
 letterhead's own values or of the mailbox's sender address, the task `approve` stays, and
 `approve` refuses with `massmail.changed` until the mails are checked again.
 
-The subject of a task is short and names no content of the mailing, for example `check_needed`,
+The subject of a task is short and names no content of the mailing, for example
+`prepare_failed · massmail.bad_rows`, `check_needed`,
 `rows_failed · 3/2000`, `approve · 2000` or `approve · 2000 · four-eyes` (the author may not
 approve) or `rows_not_handed · 3/2000`; open the mailing it hangs at to see more. The task
 `rows_not_handed` ends when the person who approved, or an author, calls `acknowledge`. Whoever

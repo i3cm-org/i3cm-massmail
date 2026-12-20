@@ -31,3 +31,5 @@ New records start from [the template](0000-template.md).
 | [0019](0019-stopping-in-two-steps.md) | A mailing is stopped in two steps, also by its dispatcher | accepted |
 | [0020](0020-tasks-follow-the-state-of-the-mailing.md) | Tasks follow the state of the mailing | accepted |
 | [0021](0021-one-hourly-check-no-schedule-per-mailing.md) | One hourly check, no schedule per mailing | accepted |
+| [0022](0022-one-step-operation-for-drone-and-hand.md) | One step operation for the drone and for the hand | accepted |
+| [0023](0023-final-list-errors-are-recorded-by-the-module.md) | Final errors of a list are recorded by the module | accepted |

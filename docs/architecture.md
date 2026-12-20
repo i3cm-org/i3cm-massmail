@@ -139,6 +139,15 @@ generator (`handRestingSince`, the task `handover_stopped` for the dispatcher) a
 the tasks no call did, at most one write per mailing, without `expectVersions`. A run is one order
 of the kernel; a write of it that fails discards the whole run.
 
+The part of the preparation (`massmail:Preparing`) is the module's as well: `prepare` attaches it,
+and `stepPrepare`, called by the operations drone of i3cm-drones or by hand, reads, loads and
+checks the list in portions and detaches it with the last row, each portion one write of the
+carrier at the version read ([0022](decisions/0022-one-step-operation-for-drone-and-hand.md)).
+The drone's profile `preparer` reaches the part only, which lets it see and lock the mailings
+being prepared; the hook `checkPreparing` refuses every write of the part but the carrier's. A
+final error of the list stays at the part, without a value of the list
+([0023](decisions/0023-final-list-errors-are-recorded-by-the-module.md)).
+
 The rows are the module's too, and here the rights alone do not hold: a row is a part of its
 mailing, and on kernel 0.12 the rights on a whole reach its parts, so whoever may write a mailing
 could write its rows. The hook `checkRow` therefore refuses every create, change and delete of a
@@ -204,22 +213,24 @@ Every call stays well within the 10 seconds of an order.
 
 ## Decisions behind this state
 
-The own sending queue is gone, and the approved mails are handed to `mail:sendRendered` in
-packages ([0005](decisions/0005-a-thin-layer-over-mail.md)), in the identity of the person who
-approved ([0008](decisions/0008-handed-over-in-the-approvers-identity.md)), by a generator in
-that identity ([0018](decisions/0018-a-generator-hands-over.md)), each checked against the
-approval when it is handed over ([0010](decisions/0010-cross-check-at-hand-over.md),
+The own sending queue is gone, and the approved mails are handed to `mail:sendRendered` in packages
+([0005](decisions/0005-a-thin-layer-over-mail.md)), in the identity of the person who approved
+([0008](decisions/0008-handed-over-in-the-approvers-identity.md)), by a generator in that identity
+([0018](decisions/0018-a-generator-hands-over.md)), each checked against the approval when it is
+handed over ([0010](decisions/0010-cross-check-at-hand-over.md),
 [0016](decisions/0016-the-approval-fingerprints-the-rows.md)) and moved by a pointer
 ([0017](decisions/0017-handing-over-moves-by-a-pointer.md)); a mailing is stopped in two steps
-([0019](decisions/0019-stopping-in-two-steps.md)); the mails are built with the kernel's mail
-merge ([0001](decisions/0001-one-function-builds-every-mail.md)); a row is no longer a delivery
-but the row and the result of its check, with `partsHash`; the module freezes nothing
+([0019](decisions/0019-stopping-in-two-steps.md)); the mails are built with the kernel's mail merge
+([0001](decisions/0001-one-function-builds-every-mail.md)); a row is no longer a delivery but the
+row and the result of its check, with `partsHash`; the module freezes nothing
 ([0011](decisions/0011-the-module-freezes-nothing.md)) and refuses SVG images
 ([0012](decisions/0012-no-svg-images.md)); the list is loaded in portions and its rows are fixed
-([0014](decisions/0014-rows-are-fixed-once-loaded.md)); the SES events left the module
-([0006](decisions/0006-provider-events-in-their-own-module.md)).
-With `sesConfigurationSet`, every mail handed to `mail` carries the header `X-SES-MESSAGE-TAGS`,
-and each package the header `X-SES-CONFIGURATION-SET`.
+([0014](decisions/0014-rows-are-fixed-once-loaded.md)), or prepared in portions by the operations
+drone or by hand ([0022](decisions/0022-one-step-operation-for-drone-and-hand.md),
+[0023](decisions/0023-final-list-errors-are-recorded-by-the-module.md)); the SES events left the
+module ([0006](decisions/0006-provider-events-in-their-own-module.md)). With `sesConfigurationSet`,
+every mail handed to `mail` carries the header `X-SES-MESSAGE-TAGS`, and each package the header
+`X-SES-CONFIGURATION-SET`.
 
 ## Events of the provider
 
