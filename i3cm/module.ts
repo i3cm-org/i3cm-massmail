@@ -27,7 +27,8 @@ export const profiles: Profile[] = [
     { sign: "+", art: ["read"], types: ["massmail:Mailing", "massmail:Letterhead", "massmail:Asset", "massmail:Delivery", "massmail:Approval", "tasks:Task"], room: "massmail" } ] },
   /**
    * Writes mailings, letterheads and their assets, loads recipients, previews and checks the
-   * mails, cancels. Does not approve. Needs `mail:mailboxUser` (read on the mailbox) as well. The
+   * mails, cancels. Does not approve. The responsible role of the tasks of checking a mailing
+   * (`check_needed`, `rows_failed`). Needs `mail:mailboxUser` (read on the mailbox) as well. The
    * state of a mailing (`status`, `createdBy`, `renderedHash`, `approvedBy`, …) stays the
    * module's (hook `checkMailing`), and an approved mailing cannot be changed. Works on the task of
    * a mailing (status, notes), which the module attaches and detaches.
@@ -50,8 +51,12 @@ export const profiles: Profile[] = [
     { sign: "+", art: ["write"], types: ["tasks:Task"], room: "massmail" } ] },
   /**
    * Only for the carrier `system`: writes rows and the state of mailings after the operations'
-   * checks, attaches and detaches the task of a mailing and links its assignees (read on
-   * `base:Carrier`).
+   * checks, attaches and detaches the task of a mailing and links its assignees. Reads in the room
+   * `root`: `mail:Mailbox` (the kernel shows a mailing's reference to its mailbox only to a reader
+   * of the mailbox, so the module tells a mailbox the caller may not read from a missing one),
+   * `base:PersonAccount` (a person, or an agent or drone, before an approval) and `base:Carrier`
+   * (the end `assignees` of a task refers to it; the kernel links only an account the linker can
+   * read).
    */
   { name: "keeper", assign: "account",
     selfService: "only the carrier system holds this profile; module code writes with it after its own checks", rights: [

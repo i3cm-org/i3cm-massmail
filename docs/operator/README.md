@@ -9,7 +9,7 @@ component from [`ops/`](../../ops). It requires the modules `base`, `mail` and `
 |---|---|
 | Module `massmail` | `0.2.0` (`0.1.0` was the version with its own sending queue; there is no migration of its data, see [breaking changes](../developer/operations.md#breaking-changes-against-010)) |
 | Kernel | 0.12.8 or later (`minKernel`) |
-| Module `tasks` | 0.7.0-alpha.11 or later: the module attaches `tasks:Task` with a responsible role to a mailing (see [tasks](../developer/operations.md#tasks)) |
+| Module `tasks` | 0.7.0-alpha.11 or later: the module attaches `tasks:Task` with a responsible role to a mailing (see [tasks](../developer/operations.md#tasks)). A kernel may bring an older `tasks` with it: check the installed version (`GET /v1/modules`) and install 0.7.0-alpha.11 or later yourself. `requires` names the module, not a version, so the kernel does not check it |
 | Module `mail` | 0.13.6 or later: `sendRendered`, `cancelCampaign`, the mailbox attribute `sendFrom`, and the right to create mails at a mailbox without an assignment at its room. With 0.15 and later not only the dispatcher can cancel the queued mails of a stopped mailing ([stopping](../developer/operations.md#stopping-in-two-steps)) |
 
 Install it into a tenant like any other module (see the kernel's

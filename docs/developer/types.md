@@ -36,12 +36,12 @@ mailing's.
 | `redirectTo` | string? | Test mode: every mail goes to this one address, its subject marked `[TEST to …]`; the original recipients go into the header `X-Massmail-Original-Recipients` (at most 900 characters, cut at an address) |
 | `maxMailSizeKb` | int? | Largest mail in KiB, 1 to 2048 (default 2048, also checked when changed), counted as `mail` counts it, see [limits](../architecture.md#limits) |
 | `fourEyes` | boolean? | The author may not approve; once on, it stays on |
-| `status` | `draft` \| `rendering` \| `approved` \| `cancelled`, indexed *(module)* | `rendering` while `renderBatch` has rows left to check; `approved` stays while and after the rows are handed over; see [architecture](../architecture.md#the-life-of-a-mailing) |
+| `status` | `draft` \| `rendering` \| `approved` \| `cancelled`, indexed *(module)* | `rendering` while `renderBatch` has rows left to check; it counts as a draft everywhere (`approve` takes it, `progress` shows it as `draft`, the hook `noteChange` writes `draft`); `approved` stays while and after the rows are handed over; see [architecture](../architecture.md#the-life-of-a-mailing) |
 | `createdBy` | string *(module)* | Account that created the mailing; every create must name the caller here |
 | `columns`, `rows`, `skipped`, `listSha256` | *(module)* | The loaded list: its columns, rows used, rows skipped, SHA-256 |
 | `loaded` | int? *(module)* | Rows created so far; the list is loaded completely when it equals `rows` |
 | `listOptions` | string? *(module)* | JSON: the reading options of the first `loadRecipients` (`format`, `delimiter`, `sheet`) and the column settings then (`toColumns`, `ccColumns`, `bccColumns`, `skipColumn`, `attachmentColumn`); the following calls read the list with these |
-| `renderedHash` | string *(module)* | Fingerprint of everything the built mails came from |
+| `renderedHash` | string *(module)* | Fingerprint of everything the built mails came from. Empty at a draft whose rows are loaded: not checked yet, or changed since the check (the hook `noteChange` empties it); `approve` refuses then (`massmail.changed`) and the next `renderBatch` starts over |
 | `checkedSeq` | int? *(module)* | Every row up to this `seq` is checked, every row after it is `pending`; `renderBatch` moves it |
 | `approvedBy`, `approvedAt` | *(module)* | Who approved, when |
 | `dispatcher` | string? *(module)* | Set by `approve`: the account of the person who approved, the only one that may hand the mails over (`sendBatch`); `mail:sendRendered` checks it |
@@ -49,7 +49,9 @@ mailing's.
 | `handedSeq`, `handedAt` | int?, datetime? *(module)* | Every row up to `handedSeq` is handed over or failed (0 after `approve`); when the last package went. All rows are handed over when `handedSeq` is `rows` |
 | `checkFailed` | int? *(module)* | Rows up to `checkedSeq` whose mail cannot be built (`renderFailed`); 0 when checking starts over. Missing on a mailing checked in part before the attribute existed, until the last row is checked |
 | `failedRows` | int? *(module)* | Rows that failed when they were handed over (refused by `mail`, or given up with `giveUp`); missing counts as 0 |
-| `taskDue` | `prepare_failed` \| `prepare_stalled` \| `check_needed` \| `rows_failed` \| `approve` \| `handover_stopped` \| `rows_not_handed`, indexed *(module)* | Only when the module is built to leave attaching its [task](operations.md#tasks) to a later run: the task the mailing waits for. The module as delivered attaches the task in the operation and never writes it |
+| `failedAckAt` | datetime? *(module)* | When someone accepted the rows that failed at the hand-over (`acknowledge`); ends the task `rows_not_handed` |
+| `handRestingSince` | datetime? *(module)* | Since when the mailing's generator was found resting; while set, the approver has the task `handover_stopped`. A `sendBatch` that moves the pointer clears it. This version of the module does not set it itself |
+| `taskDue` | `prepare_failed` \| `prepare_stalled` \| `check_needed` \| `rows_failed` \| `approve` \| `handover_stopped` \| `rows_not_handed`, indexed *(module)* | Only when the module is built to leave attaching its [task](operations.md#tasks) to a later run: the task the mailing waits for. The module as delivered attaches the task in the operation and never writes it. `prepare_failed` and `prepare_stalled` are reserved for a preparation not built yet |
 | `generator` | string? *(module)* | Set by `approve` unless `autoSend` is `false`: the id of the generator that calls `sendBatch` once a minute in the approver's identity; cleared when the generator is removed (with the last row, or after a cancelled mailing has nothing left at `mail`). While it is set the mailing cannot be deleted |
 | `mailbox` | reference to `mail:Mailbox` | The mailbox the mailing is sent from; the first of its `sendFrom`, `smtpAccount` and `account` that is set is the sender address, as `mail` takes it |
 | `letterhead` | reference to `massmail:Letterhead`? | The frame of every mail |

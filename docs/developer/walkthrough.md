@@ -162,16 +162,22 @@ op progress "{\"id\": \"$MAILING\"}"
 ```
 
 ```json
-{"mailing": "<mailing id>", "rendered": 2, "failed": 0, "left": 0}
+{"mailing": "<mailing id>", "rendered": 2, "failed": 0, "left": 0, "task": "attached"}
 {"mailing": "<mailing id>", "status": "draft", "rows": 2, "loaded": 2, "checked": 2,
  "handedSeq": 0, "handed": 0, "dispatcher": null,
- "deliveries": {"pending": 0, "rendered": 2, "renderFailed": 0, "failed": 0}}
+ "deliveries": {"pending": 0, "rendered": 2, "renderFailed": 0, "failed": 0},
+ "checkFailed": 0, "failedRows": 0,
+ "task": {"state": "approve", "subject": "approve · 2", "role": "massmail:approver"}}
 ```
 
 Each call checks at most 25 rows and stores no message; `left` is the number of rows still to
 check. After a change of the template, the letterhead, an asset or the mailbox the next calls
 answer `{"restarted": true, "reset": …, "left": …}` while they set the rows back, with `left`
 again the rows still to check; the loop above simply goes on until every row is checked again.
+With the last row the module attaches the task `approve` for the holders of `massmail:approver`
+(`task: "attached"`); a change of the template, the recipients, the mailbox or the letterhead
+afterwards turns it into `check_needed` for the author until the mails are checked again. With
+rows that failed the task is `rows_failed`, for the author.
 
 A row that could not be checked is `renderFailed` and carries the reason in `renderError`; list
 them with the filter:
@@ -280,6 +286,13 @@ runs again at its next full minute:
 pop sendBatch "{\"id\": \"$MAILING\", \"resume\": true}"   # "resumed": true while rows are left
 ```
 
+When every row is handed over and some failed, the person who approved has the task
+`rows_not_handed`. Once the failed rows are looked at (filter `handFailed`), it ends with:
+
+```sh
+pop acknowledge "{\"id\": \"$MAILING\"}"   # {"mailing": …, "acknowledged": true, "task": "detached"}
+```
+
 ## 8. `cancel`
 
 The author, or the person who approved, stops the mailing; here the person who approved, who
@@ -296,7 +309,8 @@ pop cancel "{\"id\": \"$MAILING\"}"
 The first `cancel` writes only the status of the mailing; the rows keep theirs. Nothing more is
 handed over. **Mails of the mailing already queued at `mail` keep going out** until a further
 `cancel` cancels them there; so call it again at once.
-If a `sendBatch` runs at the same moment, `cancel` fails with `version.changed`; call it again.
+If a `sendBatch` runs at the same moment, `cancel` fails with `version.changed` or `order.retry`;
+call it again.
 `more` says that the pointer has moved, so mails may still be `queued` at `mail`, or that the
 mailing still names a generator. While
 the generator runs, its next run (within a minute) cancels them at `mail` and then removes it.

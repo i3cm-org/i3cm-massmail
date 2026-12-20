@@ -21,11 +21,12 @@ person's identity; the person may also call it by hand. A mailing is stopped
 | `createMailing` | `name`, `mailbox` (id of a `mail:Mailbox`), `subject`, `body`, and `toColumns` or `to` (at least one of the two must name a To address); optional `letterhead`, `room`, and every other template and recipient attribute of [`massmail:Mailing`](types.md#massmailmailing) | `{mailing, fields}`: the new mailing (`draft`) and the columns the template uses |
 | `loadRecipients` | first call: `id`, `upload`; optional `filename` (default `recipients.csv`), `mediaType`, `format` (`csv`, `xlsx`, `ods`, `json`; else from name and type), `delimiter`, `sheet`. Following calls: `id` only | `{mailing, rows, loaded, left, skipped, columns, fields}`; creates at most 40 rows per call *(system)*, call until `left` is 0 |
 | `preview` | `id`; optional `line` (of the list) or `row` (an object of column → value). With neither, the first row of the loaded list | `{subject, html, text, images, to, cc, bcc, attachments, size, warnings}`; nothing is stored |
-| `renderBatch` | `id`; optional `limit` (default and at most 25) | `{mailing, rendered, failed, left, task?}`; call until `left` is 0 *(system)*. After a change: `{mailing, restarted: true, reset, left, task?}`. `task` says what became of the [task](#tasks) of the mailing, when anything |
-| `progress` | `id`; optional `mails` (`true` or `false`, default `false`) | `{mailing, status, rows, loaded, checked, handedSeq, handed, dispatcher, generator?, generatorState?, deliveries, mails?}`: rows loaded, rows checked (`checkedSeq`), the hand-over pointer, the rows handed over (`handedSeq` less the rows that failed at the hand-over), the dispatcher, the generator while there is one with its `state` (`active` or `resting`) and `failures` in a row, and the number of rows per status (`pending`, `rendered`, `renderFailed`, `failed`); with `mails: true` also `mails: {queued, sent, failed, cancelled}`, the mails of the mailing at `mail` by sending state |
+| `renderBatch` | `id`; optional `limit` (default and at most 25) | `{mailing, rendered, failed, left, task?}`; call until `left` is 0 *(system)*. After a change: `{mailing, restarted: true, reset, left, task?}`. `task` says what became of the [task](#tasks) of the mailing, when anything; the task is brought in step with the last row, after a restart, and while a task of the module hangs |
+| `progress` | `id`; optional `mails` (`true` or `false`, default `false`) | `{mailing, status, rows, loaded, checked, handedSeq, handed, dispatcher, generator?, generatorState?, deliveries, checkFailed, failedRows, failedAckAt?, handRestingSince?, task?, mails?}`: rows loaded, rows checked (`checkedSeq`), the hand-over pointer, the rows handed over (`handedSeq` less the rows that failed at the hand-over), the dispatcher, the generator while there is one with its `state` (`active` or `resting`) and `failures` in a row, the number of rows per status (`pending`, `rendered`, `renderFailed`, `failed`), the rows that failed at the check and at the hand-over, and the [task](#tasks) of the module as `{state, subject, role}` while one hangs; `status` `rendering` is shown as `draft`; with `mails: true` also `mails: {queued, sent, failed, cancelled}`, the mails of the mailing at `mail` by sending state |
 | `approve` | `id`, `count` (the number of checked mails the caller looked at); optional `autoSend` (`true` or `false`, default `true`) | `{mailing, approved, dispatcher, generator?, task?}`: creates the approval in the caller's identity, with `autoSend` a generator in the caller's identity, and sets the mailing to `approved` with the caller as `dispatcher` *(system)*; queues nothing |
 | `sendBatch` | `id`; optional `limit` (default and at most 20), `giveUp`, `resume` (`true` or `false`, default `false`) | `{mailing, status, handed, existing, failed, handedSeq, rows, more, results, resumed?, task?}`: hands the next rows to `mail:sendRendered` in one package (caller), then moves `handedSeq` behind them and counts the rows that failed in `failedRows` *(system)*; call until `more` is false. At a cancelled mailing: `{mailing, status: "cancelled", cancelled, more}`, see [stopping](#stopping-in-two-steps) |
-| `cancel` | `id` | first call: `{mailing, status: "cancelled", handedSeq, more}`, writes only the status of the mailing *(system)*; every further call: `{mailing, status: "cancelled", cancelled, more}`, cancels up to 50 mails at `mail` (caller) and, once nothing is left there, removes the generator *(system)*; see [stopping](#stopping-in-two-steps) |
+| `cancel` | `id` | first call: `{mailing, status: "cancelled", handedSeq, more}`, writes only the status of the mailing *(system)*; every further call: `{mailing, status: "cancelled", cancelled, more, task?}`, cancels up to 50 mails at `mail` (caller), once nothing is left there removes the generator, and detaches the task *(system)*; see [stopping](#stopping-in-two-steps) |
+| `acknowledge` | `id` | `{mailing, acknowledged, task?}`: at an approved mailing whose rows are all handed over and some failed, records `failedAckAt` *(system)*, which ends the task `rows_not_handed`; `acknowledged: false` and nothing written otherwise |
 
 Notes:
 
@@ -76,7 +77,8 @@ Notes:
   with the reason in `renderError`. The mailing keeps the pointer `checkedSeq`: every row up to
   it is checked, every row after it is `pending`. A call reads only the next rows after it, at
   most `limit`, checks them in `seq` order and moves the pointer behind them; it stops early after
-  about two seconds, but always checks at least one row. `left` is the number of rows after the
+  about two seconds, but always checks at least one row. A draft whose `renderedHash` is empty (a
+  change the hook `noteChange` saw) counts as changed. `left` is the number of rows after the
   pointer. Each file of the mailing is read and hashed at most once per call. `limit` above 25 is
   `massmail.bad_params`. A row missing from the expected range is `massmail.changed`. The ids of
   the mailing and of the row become `campaign` and `key` at `mail` and the values of the SES tags:
@@ -89,16 +91,19 @@ Notes:
   per-row file (role `file`) is read only for the rows that name it, and not at all when it is
   larger than a mail can be (the row fails with `massmail.too_large`).
 - **A change** of anything the mails are built from (template, letterhead, assets, list, the
-  sender address of the mailbox, `fromName`, `replyTo`) makes the next `renderBatch` a reset: it only sets up to 50
+  sender address of the mailbox, `fromName`, `replyTo`) makes the next `renderBatch` a reset (a change of the template, the recipients, the
+  mailbox or the letterhead empties `renderedHash` at once, see [`noteChange`](#hooks)): it only
+  sets up to 50
   checked or failed rows back to `pending`, from the pointer down, and answers `{restarted: true,
   reset, left}` with `left` the rows still to check; the calls after it check again. A loop until
   `left` is 0 covers both.
 - **`approve`** is accepted only from an account of a person (`base:PersonAccount`) who may
   create a `massmail:Approval` (else `rights.denied`, status 404, with the hint to ask for
-  `massmail:approver`), and only on a `draft` whose list is loaded completely
+  `massmail:approver`), and only on a `draft` (also `rendering`) whose list is loaded completely
   (`massmail.loading`) and whose rows are exactly the ones loaded, numbered 1 to `rows` with each
-  number once (`massmail.changed`), all checked, none failed, with an unchanged fingerprint and a
-  matching `count`. The mailbox must have a sender address (`massmail.no_sender`), and the caller
+  number once (`massmail.changed`), all checked, none failed, with a fingerprint that is set
+  (`massmail.changed` when it is empty: changed since the check, or never checked) and unchanged,
+  and a matching `count`. The mailbox must have a sender address (`massmail.no_sender`), and the caller
   must be allowed to create mails at the mailbox (`mail:importer` or `mail:clerk`;
   `massmail.not_sender`),
   so that no mailing is approved that nobody can hand over. `fromName` and `replyTo` must be
@@ -120,6 +125,12 @@ Notes:
   `dispatcher`, the person who approved it, who holds only read on it with `massmail:approver`
   and would otherwise have no way to stop a generator running in their name. Anyone else gets
   `rights.denied`.
+- **`acknowledge`** may be called by the mailing's `dispatcher` and by anyone who may write the
+  mailing (else `rights.denied`). It accepts the rows that failed at the hand-over: at an approved
+  mailing with `handedSeq = rows`, `failedRows > 0` and no `failedAckAt` it records `failedAckAt`
+  at the version read and brings the task in step (`rows_not_handed` is detached). Anything else,
+  a second call included, writes nothing and answers `acknowledged: false`. A task with a role
+  cannot be closed in the lists of `tasks`; this is how that one ends.
 - **`progress`** reads only the rows that failed: the counts of `pending` and `rendered` come from
   `loaded` and `checkedSeq`. With `mails: true` it also counts the mails of the mailing at `mail`
   (`mail:Mail` with `campaign` the id of the mailing) by `sendStatus`, in the caller's identity: a
@@ -252,6 +263,11 @@ in the answers of `approve` and `progress`.
   `generator` in the same order; so does a `sendBatch` at a cancelled mailing once `mail` has
   nothing left to cancel (`more` false), and any `sendBatch` after the last row that still finds
   one.
+- **A passing conflict is no failure.** A run that meets `lock.held`, `lock.expired`,
+  `version.changed`, `order.retry` or `tenant.busy` writes nothing and counts nothing toward the
+  three failures; the kernel runs the occurrence again at a later pass while it is still the due
+  one (kernel documentation, generators). Kernel 0.12.8 answers a write that met a concurrent
+  write mostly with `order.retry`, not `version.changed`.
 - **It rests** after three failed runs in a row (a rule of the kernel), for example when something
   changed after the approval (`massmail.changed`), or the person lost a right. A resting
   generator does nothing; `progress` shows it (`generatorState`). The person calls `sendBatch` by
@@ -309,18 +325,21 @@ false`, then `sendBatch {id, limit}`).
    stopped. They keep going out at the send rate of the mailbox until step 2 cancels them. The rows
    keep their state. The answer is `{mailing, status: "cancelled", handedSeq, more}`; `more` is true
    when the pointer `handedSeq` has moved, so mails may be queued at `mail` (it is true as well when
-   every row up to the pointer failed), or when the mailing names a generator, which only a further
-   `cancel` (or a run of the generator) removes. A first `cancel` that meets a `sendBatch` writing
-   the mailing at the same time fails with `version.changed`: repeat it.
+   every row up to the pointer failed), when the mailing names a generator, which only a further
+   `cancel` (or a run of the generator) removes, or when a [task](#tasks) of the module hangs at
+   it, which a further `cancel` detaches. The first call leaves the task as it is. A first
+   `cancel` that meets a `sendBatch` writing the mailing at the same time fails with
+   `version.changed` or `order.retry`: repeat it.
 2. **Every further `cancel`** (the mailing is `cancelled`) calls `mail:cancelCampaign {mailbox,
    campaign}` once, in the caller's identity: up to 50 mails of the mailing still queued at
    `mail` become `cancelled`; mails `mail` has taken for sending already can still go out. The
    answer is `{mailing, status: "cancelled", cancelled, more}`; call it again while `more` is
    true, and on `version.changed` (a mail was reported meanwhile). When `mail` answers `more:
-   false`, the call removes the mailing's generator and clears `generator` *(system)*; otherwise
-   it writes nothing in this module. A mailing that was never approved has no mails at `mail`:
-   the call answers `cancelled: 0, more: false` without calling `mail`. An error of `mail` is
-   passed on, and the stop of step 1 stands.
+   false`, the call removes the mailing's generator and clears `generator` *(system)*, at the
+   version of the mailing read after the call of `mail`; then it detaches the task of the
+   mailing, if one hangs *(system)*. A mailing that was never approved has no mails at `mail`:
+   the call answers `cancelled: 0, more: false` without calling `mail`, and detaches the task as
+   well. An error of `mail` is passed on, and the stop of step 1 stands.
 
 Who `mail` lets do step 2: the caller needs read on the mailbox and the right to create mails at it
 (`mail:importer` or `mail:clerk`), **everyone, the dispatcher included** (else `mail.not_sender`);
@@ -369,26 +388,44 @@ who approved who acts. Such mails come back as `existing` when they carry the ke
 ## Tasks
 
 While a person has to act on a mailing, the module attaches a `tasks:Task` of the module `tasks`
-to the mailing, and detaches it once that is done. Which task hangs follows from the state of the
-mailing alone; after each of their writes `renderBatch`, `approve` and `sendBatch` compare it with
-the task part there and attach, write or detach, as the carrier `system`. Their answer names what
-happened in `task`: `attached`, `updated`, `detached`, `replaced` (another role), `foreign`,
-`blocked` or `denied` (see below); nothing when there was nothing to do. A task is a notice, never
-a condition: no operation checks whether one hangs.
+to the mailing, and detaches it as soon as the state of the mailing no longer asks for it. Which
+task hangs follows from the state of the mailing alone. The calls that change that state compare
+it with the task part there and attach, write or detach, as the carrier `system`, within the same
+call: `renderBatch` (with the last row, after a restart, and while a task of the module hangs),
+`approve`, `sendBatch`, every further `cancel`, `acknowledge` and the hook `noteChange`. Their
+answer names what happened in `task`: `attached`, `updated`, `detached`, `replaced` (another
+role), `foreign`, `blocked` or `denied` (see below); nothing when there was nothing to do. A task
+is a notice, never a condition: no operation checks whether one hangs.
+
+The first row that applies counts; "draft" includes `rendering`, and "every row checked" means
+`rows > 0`, `loaded = rows`, `checkedSeq = rows`, `renderedHash` set and `checkFailed` set.
 
 | Task | Mailing | `role` | `assignees` | `subject` |
 |---|---|---|---|---|
-| `approve` | `draft`, every row loaded and checked (`checkedSeq = rows`), `checkFailed` 0 | `massmail:approver` | none | `approve · <rows>`, with `fourEyes` `approve · <rows> · four-eyes` |
-| `rows_not_handed` | `approved`, `handedSeq = rows`, `failedRows > 0` | `massmail:approver` | the `dispatcher` | `rows_not_handed · <failedRows>/<rows>` |
+| none | `cancelled` | | | |
+| `check_needed` | draft, every row loaded, `renderedHash` empty (never checked, or changed since: see [`noteChange`](#hooks)) | `massmail:author` | the author (`createdBy`) | `check_needed` |
+| `rows_failed` | draft, every row checked, `checkFailed > 0` | `massmail:author` | the author | `rows_failed · <checkFailed>/<rows>` |
+| `approve` | draft, every row checked, `checkFailed` 0 | `massmail:approver` | none | `approve · <rows>`, with `fourEyes` `approve · <rows> · four-eyes` |
+| `handover_stopped` | `approved`, `handRestingSince` set | `massmail:approver` | the `dispatcher` | `handover_stopped · <handRestingSince>` (UTC) |
+| `rows_not_handed` | `approved`, `handedSeq = rows`, `failedRows > 0`, `failedAckAt` empty | `massmail:approver` | the `dispatcher` | `rows_not_handed · <failedRows>/<rows>` |
+| none | anything else, also a draft whose list is not loaded completely | | | |
 
+- **The subject** is always `<state> · <detail>` (the state alone when it has no detail), at most
+  200 characters: the key of the state and a number, a time or a code. It names nothing of the
+  mailing's content (no name, no mail subject, no address, no value of the list); whoever may read
+  tasks reads it, also without the right to read the mailing.
 - **What the module writes.** On attaching: `subject`, `status: "open"`, `role`, `origin:
   "massmail"`, every other attribute named empty, and the links of `assignees`. While the task
-  stays: `subject`, `status: "open"` again if it was closed, `assignees`; never `role`. Before
-  detaching it unlinks `assignees`, `escalateTo`, `concerns` and `editor`. The subject names
-  nothing of the mailing's content (no name, no mail subject, no address).
-- **One write from a fresh read.** The module reads the mailing as the carrier right before it
-  writes the task and writes at that version (`expectVersions`); a sync that loses against
-  another fails with `version.changed`, and the operation is repeated.
+  stays: `subject`, `status: "open"` again if it was closed, `assignees`; never `role`. A change
+  of role (for example `approve` after `check_needed`) detaches the old task and attaches the new
+  one in one write. Before detaching it unlinks `assignees`, `escalateTo`, `concerns` and
+  `editor`.
+- **One write from a fresh read, in the caller's order.** The module reads the mailing as the
+  carrier right before it writes the task and writes at that version (`expectVersions`). A write
+  that loses against another call fails with `version.changed`, or with `order.retry` on kernel
+  0.12.8. The operation and its task run in one order of the kernel, so a lost race rolls back the
+  whole call, a hand-over to `mail:sendRendered` included: nothing is written, and the call is
+  repeated (see the rules for the caller of each operation).
 - **What it leaves.** A task part with another role, or none, is someone else's: the module never
   writes it and attaches none beside it (`foreign`). A part with the module's role and a `parent`,
   subtasks or a `recurrence` is left (`blocked`). A write the carrier may not make, such as at a
@@ -396,13 +433,20 @@ a condition: no operation checks whether one hangs.
 - **Working on a task.** Holders of `author` and `approver` may write the task (status
   `in_progress` or `waiting`, notes); `tasks` refuses `done` and `cancelled` for a task with a
   role (`tasks.status_reserved`). The hook `checkMailing` passes values under `tasks:Task`, also
-  at an approved mailing.
+  at an approved mailing. Accounts someone links to `assignees` by hand do not stay: the next time
+  the module brings the task in step it sets `assignees` to the accounts of the table (none for
+  `approve`).
+- **How a task ends.** `check_needed` with the next check (`renderBatch`), `rows_failed` and
+  `approve` with the approval or a change, `rows_not_handed` with `acknowledge`, every task with a
+  further `cancel`. A mailing checked before `checkFailed` existed gets no task until its check
+  ends anew.
 
 ## Hooks
 
 | Type | On | Operation |
 |---|---|---|
 | `massmail:Mailing` | create, update, delete (also detach of the type); link and unlink of `mailbox` and `letterhead` | `checkMailing` (before) |
+| `massmail:Mailing` | update; link and unlink of `mailbox` and `letterhead` | `noteChange` (after) |
 | `massmail:Delivery` | create, update, delete (also attach and detach of the type); link and unlink of `mailing` | `checkRow` (before) |
 | `massmail:Approval` | update, delete | `checkApproval` (before) |
 | `massmail:Approval` | create (also attach of the type) | `checkApproval` (commit) |
@@ -415,7 +459,7 @@ below; the state
 attributes (`status`, `createdBy`, `renderedHash`, `checkedSeq`,
 `approvedBy`, `approvedAt`, `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`,
 `loaded`, `listOptions`, `handedSeq`, `handedAt`, `generator`, `checkFailed`, `failedRows`,
-`taskDue`) cannot be written; `fourEyes`
+`failedAckAt`, `handRestingSince`, `taskDue`) cannot be written; `fourEyes`
 cannot be switched off; an approved or cancelled mailing, its mailbox and its letterhead cannot
 change (`massmail.mailing_fixed`); a mailing that names a generator is not deleted and its type
 not detached (`massmail.mailing_fixed`), as only the module can remove the generator; `maxMailSizeKb` stays within 1 to 2048 on every write
@@ -431,6 +475,17 @@ module does not see the catalog and cannot tell a subtype of the mailing from an
 object: an object that is a mailing should carry no other type with attributes named like the
 mailing's (`name`, `status`, `subject`, `rows`, …), whose changes the hook would refuse as changes
 of the mailing.
+
+`noteChange` runs after a write of a mailing and lets the carrier `system` through, so the
+module's own writes never call it into action. When anyone else changes a template or recipient
+attribute (every attribute `createMailing` takes but `name` and `fourEyes`), the mailbox or the
+letterhead of a draft whose `renderedHash` is set, it empties `renderedHash` (a mailing in
+`rendering` becomes `draft`) and brings the [task](#tasks) in step, in one write of the carrier at
+the version it read right before: the task `approve` gives way to `check_needed` for the author,
+and `approve` refuses until the mails are checked again. A switch of `fourEyes` alone only brings
+the task in step (its subject). Values under `tasks:Task` are not the mailing's and pass, as in
+`checkMailing`. It reads the state first and writes at most once per order. It checks nothing
+again itself; `renderBatch` does.
 
 `checkRow` lets the carrier `system` through and refuses everyone else, in every state of the
 mailing (`massmail.module_only`), also when someone links a row to another mailing or unlinks it. A row is a part of its mailing, and on kernel 0.12 the rights on
@@ -453,7 +508,16 @@ None of the hooks can be called as an operation (`hookOnly`).
 ### Known limits
 
 - **Tasks in the lists of `tasks`.** A task of a mailing shows in the task views without an action;
-  closing it there is refused (`tasks.status_reserved`). It ends when its cause is gone.
+  closing it there is refused (`tasks.status_reserved`). It ends when its cause is gone, at the
+  next call of the module that changes the state of the mailing (see [tasks](#tasks)).
+- **What no call of the module sees.** A change of an asset, of the letterhead's own values or of
+  the mailbox's sender address reaches no hook: the task `approve` stays until the next
+  `renderBatch` (which starts over), and `approve` refuses meanwhile with `massmail.changed`. A
+  generator that rests is not noticed by the module in this version: `handRestingSince` is not
+  set, and `handover_stopped` does not appear; `progress` shows the generator's state.
+- **A list loaded and not checked yet** wants `check_needed`, but nothing brings the task in step
+  before the first `renderBatch`, which writes the fingerprint (or a change of the author, which
+  runs `noteChange`): so the task mostly does not appear for that case in this version.
 - **One task part per mailing.** A task someone else attached to a mailing (another role, or none)
   keeps the module from attaching its own.
 - **Outside the module's room.** A mailing in a room outside `massmail` gets no task: the module's

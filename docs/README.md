@@ -20,8 +20,9 @@ The kernel's own documentation explains objects, rooms, profiles, operations and
 
 ## What is built and what comes later
 
-The pages describe what is built, version `0.2.0` of the module, for kernel 0.12 and `mail`
-0.13.6 or later (`0.1.0` was the version with its own sending queue and the SES events):
+The pages describe what is built, version `0.2.0` of the module, for kernel 0.12.8, `tasks`
+0.7.0-alpha.11 and `mail` 0.13.6 or later (`0.1.0` was the version with its own sending queue and
+the SES events):
 mailings, letterheads and assets; loading the recipient list in portions of 40 rows, with rows
 that only the module writes; checking every mail as an entry for `mail` with the kernel's mail
 merge (`i3cm-text`, feature `merge`), without storing a message; previews; approval by a person,
@@ -30,7 +31,9 @@ bound to what was checked and to the rows; handing the approved mails to the `ma
 again against the approval, by a generator that runs once a minute or by hand; stopping in two
 steps: the first `cancel` stops only the hand-over, and mails already queued at `mail` keep going
 out until further calls (or the generator) cancel them there; the state of the generator and of
-the mails in `progress`.
+the mails in `progress`; a task of the module `tasks` at a mailing while a person has to act on
+it (check, fix failed rows, approve, look after a stopped hand-over or rows that failed at it),
+attached and detached by the module as the state of the mailing changes.
 
 Events of the provider (SES) are not this module's: a separate module, `mail-ses`, records them,
 and `massmail` neither requires nor calls it.

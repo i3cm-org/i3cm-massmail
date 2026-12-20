@@ -4812,7 +4812,7 @@ fn system_orders_since(h: &Fake, from: usize) -> Vec<Value> {
         .collect()
 }
 
-// Test 8: the states without a part of the preparation, in the order of the table, with role,
+// The states without a part of the preparation, in the order of the table, with role,
 // assignees and subject; the subject names neither the mailing nor its mail subject.
 #[test]
 fn the_states_of_a_task_follow_the_mailing() {
@@ -4924,7 +4924,7 @@ fn the_states_of_a_task_follow_the_mailing() {
     }
 }
 
-// Tests 9 and 12: a change after the check makes the approval task give way to check_needed for
+// A change after the check makes the approval task give way to check_needed for
 // the author, in one write of the hook; the check again ends with approve. Within one role only
 // subject and assignees are written; a change of role detaches and attaches in one order.
 #[test]
@@ -5006,7 +5006,7 @@ fn a_change_after_the_check_asks_the_author_again() {
     assert!(task_of(&h, &id).is_none());
 }
 
-// Test 12: what noteChange leaves: writes under tasks:Task, writes of the carrier, a value that
+// What noteChange leaves: writes under tasks:Task, writes of the carrier, a value that
 // does not touch the mails, a second change in the same order; mailbox and letterhead count;
 // `rendering` becomes `draft`.
 #[test]
@@ -5102,7 +5102,7 @@ fn note_change_writes_once_and_only_for_a_change_of_the_mails() {
     assert_eq!(err_id(&e), "massmail.mailing_fixed");
 }
 
-// Checklist B no. 1 in the fake: the hook writes as the carrier; that write runs checkMailing as
+// In the fake: the hook writes as the carrier; that write runs checkMailing as
 // the carrier and noteChange once more, which passes it.
 #[test]
 fn note_change_writes_as_the_carrier_without_calling_itself_again() {
@@ -5127,7 +5127,7 @@ fn note_change_writes_as_the_carrier_without_calling_itself_again() {
     assert!(r.get("invalidated").is_none(), "{r}");
 }
 
-// Test 13: a change of an asset reaches no hook: the approval task stays, approve refuses and
+// A change of an asset reaches no hook: the approval task stays, approve refuses and
 // points to a new check.
 #[test]
 fn a_changed_asset_leaves_the_task_and_approve_refuses() {
@@ -5148,7 +5148,7 @@ fn a_changed_asset_leaves_the_task_and_approve_refuses() {
     assert_eq!(task_of(&h, &id).unwrap()["subject"], "approve · 2");
 }
 
-// Tests 10 and 11: a task of the module found closed is opened again; approve does not need the
+// A task of the module found closed is opened again; approve does not need the
 // task, works beside a foreign task part, and with fourEyes the subject says so while the author
 // stays refused.
 #[test]
@@ -5200,7 +5200,7 @@ fn approve_needs_no_task_and_a_closed_task_opens_again() {
     );
 }
 
-// Test 18: rows failed at the hand-over end in rows_not_handed for the dispatcher; acknowledge
+// Rows failed at the hand-over end in rows_not_handed for the dispatcher; acknowledge
 // ends it, a second one writes nothing; without the right it is refused.
 #[test]
 fn acknowledge_ends_the_task_of_rows_not_handed() {
@@ -5276,7 +5276,7 @@ fn a_moving_hand_over_clears_the_resting_time() {
     assert!(h.attrs(&id, MAILING).get("handRestingSince").is_none());
 }
 
-// Test 19: the first cancel writes only the status and says more while a task hangs; the
+// The first cancel writes only the status and says more while a task hangs; the
 // further one calls mail first, reads again, removes the generator at the fresh version and
 // detaches the task; a mailing never approved is not cancelled at mail, its task goes anyway.
 #[test]

@@ -14,12 +14,15 @@ is in [Later milestones](#later-milestones).
 | Sample | [`examples/club-invitation`](../examples/club-invitation) | A template, a letterhead and a list to try the module with |
 | CI stand-in | [`ci/mail`](../ci/mail) | The types of the `mail` module this module refers to, for the type check in CI only, until `mail` is published |
 
-The module depends on the kernel modules `base` (accounts) and `mail` (the mailbox a mailing is
-sent from). It sends nothing itself and holds no credentials.
+The module depends on the kernel modules `base` (accounts), `mail` (the mailbox a mailing is
+sent from) and `tasks` (the task a mailing carries while a person has to act on it). It sends
+nothing itself and holds no credentials.
 
 Versions: this state of the module is `0.2.0`; `0.1.0` was the version with its own sending
-queue and the SES events. It needs kernel 0.12: the profiles say whom they are for (`assign`),
+queue and the SES events. It needs kernel 0.12.8: the profiles say whom they are for (`assign`),
 and on 0.12 the rights of a mailing reach its rows, which the hook `checkRow` answers. It needs
+`tasks` 0.7.0-alpha.11 or later, which takes a task with a responsible role from another module's
+carrier. It needs
 `mail` 0.13.6 or later, for `sendRendered`, `cancelCampaign`, the mailbox attribute `sendFrom`,
 and the right to create mails at a mailbox without an assignment at its room.
 
@@ -94,7 +97,8 @@ createMailing ──► draft ──loadRecipients … (40 rows per call)──�
    [decisions/0018](decisions/0018-a-generator-hands-over.md).
 7. **Cancel.** `cancel` stops a mailing at any time, in two steps; the author and the person who
    approved may call it. The first call writes only the status of the mailing and does not call
-   `mail`, so no refusal of `mail` can undo it (repeat it on `version.changed`): nothing more is
+   `mail`, so no refusal of `mail` can undo it (repeat it on `version.changed` or `order.retry`):
+nothing more is
    handed over. Mails already queued at `mail` keep going out until they are cancelled: every
    further call (and every run of the generator) cancels up to 50 of them with
    `mail:cancelCampaign`, until `more` is false, so the caller calls `cancel` again at once. With
@@ -109,7 +113,8 @@ createMailing ──► draft ──loadRecipients … (40 rows per call)──�
 
 The state of a mailing (`status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`,
 `approvedAt`, `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`,
-`listOptions`, `handedSeq`, `handedAt`, `generator`, `checkFailed`, `failedRows`, `taskDue`) is
+`listOptions`, `handedSeq`, `handedAt`, `generator`, `checkFailed`, `failedRows`, `failedAckAt`,
+`handRestingSince`, `taskDue`) is
 written by the module's operations: they
 check the caller, then write as the module's carrier `system` with the profile `keeper`. A hook
 (`checkMailing`) refuses every other write of these attributes, under whatever type key an
@@ -119,9 +124,16 @@ keeps the columns the rows depend on while the list is being loaded (`massmail.l
 refuses any change to an approved or cancelled mailing, its mailbox or its letterhead.
 
 The task of a mailing (a `tasks:Task` part) is attached, written and detached by the carrier as
-well, after each operation that changes the state it follows; people work on it (status, notes)
-under the rules of the module `tasks`, and `checkMailing` passes those values as the task's
-([0020](decisions/0020-tasks-follow-the-state-of-the-mailing.md)).
+well, after each operation that changes the state it follows, within the same call; people work on
+it (status, notes) under the rules of the module `tasks`, and `checkMailing` passes those values as
+the task's ([0020](decisions/0020-tasks-follow-the-state-of-the-mailing.md)). The write of the
+task is the carrier's own write with `expectVersions`: when another call wrote the mailing
+meanwhile it fails (`version.changed`, or `order.retry` on kernel 0.12.8), and since operation and
+task run in one order of the kernel, the whole call is rolled back, a hand-over to
+`mail:sendRendered` included: nothing is written, and the call is repeated. A change a person makes
+to the template, the recipients, the mailbox or the letterhead of a checked draft reaches the hook
+`noteChange`, which empties `renderedHash` and turns the task `approve` into `check_needed` for
+the author, in one write of the carrier.
 
 The rows are the module's too, and here the rights alone do not hold: a row is a part of its
 mailing, and on kernel 0.12 the rights on a whole reach its parts, so whoever may write a mailing
