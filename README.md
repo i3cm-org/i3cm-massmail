@@ -34,8 +34,11 @@ once a minute in packages, in the identity of the person who approved, each mail
 against the approval; that person may also hand over by hand. A mailing is stopped in two steps:
 the first `cancel` stops the hand-over at once; mails already queued at `mail` keep going out
 until further calls (or the generator) cancel them there. `progress` shows the rows, the generator and the mails at `mail` by state.
+While a person has to act on a mailing (approve a checked draft, look at rows that failed at the
+hand-over), the module attaches a task of the module `tasks` (`tasks:Task`) to it, with the
+responsible role `massmail:approver`, and detaches it once that is done.
 Module version `0.2.0` (`0.1.0` had its own sending queue and recorded the SES events), for
-kernel 0.12 and `mail` 0.13.6 or later; see
+kernel 0.12.8, `tasks` 0.7.0-alpha.11 and `mail` 0.13.6 or later; see
 [the breaking changes](docs/developer/operations.md#breaking-changes-against-010). Events of the
 provider (SES) are recorded by a separate module, `mail-ses`, which this module neither requires
 nor calls. Making the letterhead an object shared with single mails is a later milestone

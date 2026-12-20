@@ -11,9 +11,9 @@ documentation).
 
 | Profile | For | May |
 |---|---|---|
-| `massmail:reader` | persons who should see mailings | Read mailings, letterheads, assets, rows and approvals |
-| `massmail:author` | persons who prepare mailings | Everything of `reader`; create, change and delete mailings, letterheads and assets; load lists, check, preview, cancel. **Not** approve |
-| `massmail:approver` | persons who release mailings | Everything of `reader`; approve; hand over and cancel the mailings they approved |
+| `massmail:reader` | persons who should see mailings | Read mailings, letterheads, assets, rows, approvals and the tasks of mailings |
+| `massmail:author` | persons who prepare mailings | Everything of `reader`; create, change and delete mailings, letterheads and assets; load lists, check, preview, cancel; work on the task of a mailing. **Not** approve |
+| `massmail:approver` | persons who release mailings | Everything of `reader`; approve; hand over and cancel the mailings they approved; work on the task of a mailing. The responsible role of the tasks of approving and handing over |
 | `massmail:keeper` | nobody | Held by the module's carrier `system` only |
 
 Each profile says whom it is for (`assign`): `reader`, `author` and `approver` are given to persons,
@@ -97,6 +97,25 @@ Nothing is handed over for sending until a person approves the mailing:
   the generator, running in that person's identity, once you resume it). If, with `mail` 0.13, that
   person is not there and the generator rests, the generator stays and the mailing cannot be
   deleted, though nothing more is handed over.
+
+## Tasks
+
+While a person has to act on a mailing, the module attaches a task (`tasks:Task`, of the module
+`tasks`) to it and detaches it once the cause is gone; nobody closes it by hand. It shows in the
+views of `tasks` (`open`, `roles`; `mine` for the accounts assigned):
+
+| Task | When | Responsible role | Assigned |
+|---|---|---|---|
+| `approve` | every mail of a draft is checked and none failed | `massmail:approver` | nobody: everyone holding the role sees it |
+| `rows_not_handed` | every row is handed over and some failed | `massmail:approver` | the person who approved (`dispatcher`) |
+
+The subject of a task is short and names no content of the mailing, for example `approve · 2000`
+or `approve · 2000 · four-eyes` (the author may not approve) or `rows_not_handed · 3/2000`; open
+the mailing it hangs at to see more. Whoever may read tasks sees these lines, also without the
+right to read the mailing. A mailing outside the room `massmail` (or a room below it) gets no task,
+because the module's rights at tasks hold there only. Holders of `author` and `approver` may work
+on a task (status `in_progress` or `waiting`, notes); `done` and `cancelled` are refused by
+`tasks`, as for every task with a role.
 
 ## A first mailing
 

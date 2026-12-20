@@ -11,6 +11,9 @@ The tables describe what is built.
 ## `massmail:Mailing`
 
 One template sent to every row of a recipient list. Its content is the recipient list as loaded.
+A mailing may also carry a `tasks:Task` part, written by the module only (see
+[tasks](operations.md#tasks)); its values (`status`, `subject`, …) are the task's, not the
+mailing's.
 
 | Attribute | Type | Meaning |
 |---|---|---|
@@ -44,6 +47,9 @@ One template sent to every row of a recipient list. Its content is the recipient
 | `dispatcher` | string? *(module)* | Set by `approve`: the account of the person who approved, the only one that may hand the mails over (`sendBatch`); `mail:sendRendered` checks it |
 | `sender` | string? *(module)* | Set by `approve`: the sender address of the mailbox at the approval; `sendBatch` hands nothing over while the mailbox gives another one |
 | `handedSeq`, `handedAt` | int?, datetime? *(module)* | Every row up to `handedSeq` is handed over or failed (0 after `approve`); when the last package went. All rows are handed over when `handedSeq` is `rows` |
+| `checkFailed` | int? *(module)* | Rows up to `checkedSeq` whose mail cannot be built (`renderFailed`); 0 when checking starts over. Missing on a mailing checked in part before the attribute existed, until the last row is checked |
+| `failedRows` | int? *(module)* | Rows that failed when they were handed over (refused by `mail`, or given up with `giveUp`); missing counts as 0 |
+| `taskDue` | `prepare_failed` \| `prepare_stalled` \| `check_needed` \| `rows_failed` \| `approve` \| `handover_stopped` \| `rows_not_handed`, indexed *(module)* | Only when the module is built to leave attaching its [task](operations.md#tasks) to a later run: the task the mailing waits for. The module as delivered attaches the task in the operation and never writes it |
 | `generator` | string? *(module)* | Set by `approve` unless `autoSend` is `false`: the id of the generator that calls `sendBatch` once a minute in the approver's identity; cleared when the generator is removed (with the last row, or after a cancelled mailing has nothing left at `mail`). While it is set the mailing cannot be deleted |
 | `mailbox` | reference to `mail:Mailbox` | The mailbox the mailing is sent from; the first of its `sendFrom`, `smtpAccount` and `account` that is set is the sender address, as `mail` takes it |
 | `letterhead` | reference to `massmail:Letterhead`? | The frame of every mail |

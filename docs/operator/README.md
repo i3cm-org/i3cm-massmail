@@ -3,12 +3,13 @@
 ## Install
 
 The module is a package of the kernel: the catalog from [`i3cm/`](../../i3cm) and the WebAssembly
-component from [`ops/`](../../ops). It requires the modules `base` and `mail`.
+component from [`ops/`](../../ops). It requires the modules `base`, `mail` and `tasks`.
 
 | | Version |
 |---|---|
 | Module `massmail` | `0.2.0` (`0.1.0` was the version with its own sending queue; there is no migration of its data, see [breaking changes](../developer/operations.md#breaking-changes-against-010)) |
-| Kernel | 0.12 (tested with 0.12.6). The profiles name whom they are for (`assign`), which earlier kernels do not know |
+| Kernel | 0.12.8 or later (`minKernel`) |
+| Module `tasks` | 0.7.0-alpha.11 or later: the module attaches `tasks:Task` with a responsible role to a mailing (see [tasks](../developer/operations.md#tasks)) |
 | Module `mail` | 0.13.6 or later: `sendRendered`, `cancelCampaign`, the mailbox attribute `sendFrom`, and the right to create mails at a mailbox without an assignment at its room. With 0.15 and later not only the dispatcher can cancel the queued mails of a stopped mailing ([stopping](../developer/operations.md#stopping-in-two-steps)) |
 
 Install it into a tenant like any other module (see the kernel's

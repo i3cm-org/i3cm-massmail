@@ -109,13 +109,19 @@ createMailing ──► draft ──loadRecipients … (40 rows per call)──�
 
 The state of a mailing (`status`, `createdBy`, `renderedHash`, `checkedSeq`, `approvedBy`,
 `approvedAt`, `dispatcher`, `columns`, `rows`, `skipped`, `listSha256`, `sender`, `loaded`,
-`listOptions`, `handedSeq`, `handedAt`, `generator`) is written by the module's operations: they
+`listOptions`, `handedSeq`, `handedAt`, `generator`, `checkFailed`, `failedRows`, `taskDue`) is
+written by the module's operations: they
 check the caller, then write as the module's carrier `system` with the profile `keeper`. A hook
 (`checkMailing`) refuses every other write of these attributes, under whatever type key an
 operation gives them (the kernel files a value under the type that defines it, a subtype's key
 included), demands `createdBy` of the caller on every create, keeps `fourEyes` on once set,
 keeps the columns the rows depend on while the list is being loaded (`massmail.loading`), and
 refuses any change to an approved or cancelled mailing, its mailbox or its letterhead.
+
+The task of a mailing (a `tasks:Task` part) is attached, written and detached by the carrier as
+well, after each operation that changes the state it follows; people work on it (status, notes)
+under the rules of the module `tasks`, and `checkMailing` passes those values as the task's
+([0020](decisions/0020-tasks-follow-the-state-of-the-mailing.md)).
 
 The rows are the module's too, and here the rights alone do not hold: a row is a part of its
 mailing, and on kernel 0.12 the rights on a whole reach its parts, so whoever may write a mailing
