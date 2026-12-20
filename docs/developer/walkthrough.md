@@ -233,13 +233,21 @@ again; a change after the approval (also of a letterhead or an asset) stops it w
 [operations](operations.md#rules-for-the-caller). A row `mail` refused is `failed`, with the
 reason in `error`, and is found with the filter `handFailed`.
 
-When the generator fails three times in a row, the kernel lets it rest and `progress` stops
-moving. The person calls `sendBatch` by hand (with a smaller `limit`, or `"giveUp": true` for a
-row that fails even alone) and then sets the generator going again:
+When the generator fails three times in a row, the kernel lets it rest: `handedSeq` in
+`progress` stops moving, and `generatorState` says `resting`. The person calls `sendBatch` by
+hand; its error is the cause. A row that fails even alone with `"limit": 1` is given up (it
+becomes `failed`, nothing is handed over for it):
 
 ```sh
-send_resume() { curl -sS -X POST -H "$PERSON" -H "$JSON" -d "{\"id\": \"$MAILING\", \"resume\": true}" "$SERVER/v1/modules/massmail/ops/sendBatch"; }
-send_resume   # answers "resumed": true while rows are left and the mailing has a generator
+pop sendBatch "{\"id\": \"$MAILING\", \"limit\": 1}"
+pop sendBatch "{\"id\": \"$MAILING\", \"giveUp\": true}"
+```
+
+Then the generator is set going again. This call hands a package over itself, and the generator
+runs again at its next full minute:
+
+```sh
+pop sendBatch "{\"id\": \"$MAILING\", \"resume\": true}"   # "resumed": true while rows are left
 ```
 
 ## 8. `cancel`
@@ -256,9 +264,10 @@ pop cancel "{\"id\": \"$MAILING\"}"
 ```
 
 The first `cancel` writes only the status of the mailing; the rows keep theirs. Nothing more is
-handed over, and mails of the mailing still waiting at `mail` no longer move into its send window.
+handed over, and mails of the mailing still waiting at `mail` no longer move into its send window;
+mails already in the send window can still go out.
 If a `sendBatch` runs at the same moment, `cancel` fails with `version.changed`; call it again.
-`more` says that rows were handed over already: their mails are still `queued` at `mail`. While
+`more` says that the pointer has moved, so mails may still be `queued` at `mail`. While
 the generator runs, its next run cancels them at `mail` and then removes it. Without waiting,
 call `cancel` again until `more` is false; each further call cancels up to 50 mails at `mail`:
 
@@ -274,7 +283,8 @@ done
 {"mailing": "<mailing id>", "status": "cancelled", "cancelled": 1, "more": false}
 ```
 
-A further `cancel` needs, at `mail`, to be the mailing's dispatcher or to be allowed to create
-mails at the mailbox; the stop itself stands either way. A mailing that is being handed over is
-cancelled first and deleted only after its generator has removed itself (`progress` shows no
-`generator`).
+A further `cancel` needs, at `mail`, the right to create mails at the mailbox (`mail:importer` or
+`mail:clerk`), the person who approved included; without it `mail` answers `mail.not_sender`, and
+the stop itself stands. The call that gets `more: false` also removes the generator, even a
+resting one. A mailing is deleted only after that: while it names a generator, deleting it is
+refused (`massmail.mailing_fixed`); `progress` then shows no `generator`.

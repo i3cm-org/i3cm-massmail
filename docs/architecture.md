@@ -98,7 +98,9 @@ createMailing ──► draft ──loadRecipients … (40 rows per call)──�
    approved may call it. The first call writes only the status of the mailing and does not call
    `mail`, so it always succeeds: nothing more is handed over, and mails already queued at `mail`
    no longer move into its send window. Every further call (and every run of the generator)
-   cancels up to 50 of those mails at `mail` with `mail:cancelCampaign`, until `more` is false.
+   cancels up to 50 of those mails at `mail` with `mail:cancelCampaign`, until `more` is false;
+   that last call removes the generator, also a resting one. A mailing that names a generator is
+   not deleted.
    See [decisions/0019](decisions/0019-stopping-in-two-steps.md).
 
 [developer/walkthrough.md](developer/walkthrough.md) shows these steps as HTTP calls.

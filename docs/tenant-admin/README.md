@@ -49,7 +49,8 @@ Nothing is handed over for sending until a person approves the mailing:
   `dispatcher`, and only that person can hand its mails to `mail` (`sendBatch`), in their own
   identity. By default `approve` creates a generator (a schedule of the kernel) in that person's
   identity, which hands the mails over once a minute, 20 at a time, and removes itself when all
-  are handed over; with `autoSend: false` the person calls `sendBatch` alone. An approver therefore needs, besides `massmail:approver`, read on the mailbox
+  are handed over; with `autoSend: false` the person calls `sendBatch` alone. An approver
+  therefore needs, besides `massmail:approver`, read on the mailbox
   (`mail:mailboxUser`) and the right to create mails in its room (`mail:importer` or
   `mail:clerk`), assigned at the room of the mailbox: `mail` reads that room in the approver's
   identity and refuses the hand-over with `mail.not_a_mailbox` when the approver cannot see it.
@@ -58,20 +59,24 @@ Nothing is handed over for sending until a person approves the mailing:
   and the generator rests; no other account can continue it. Cancel the mailing and create a new
   one.
 - **A resting generator.** After three failed runs in a row the kernel lets a generator rest, for
-  example when something was changed after the approval. The person who approved then calls
-  `sendBatch` by hand and sets it going again with `resume: true`, or cancels the mailing.
+  example when something was changed after the approval. `progress` shows it: `handedSeq` stands
+  still and `generatorState` is `resting`. The person who approved then calls `sendBatch` by hand
+  (its error names the cause) and sets the generator going again with `resume: true`, or cancels
+  the mailing. As tenant administrator you see the notice of a failing generator
+  (`GET /v1/generators/notices` of the kernel) and may resume it there; you cannot remove it.
 - **Failed rows.** A row `mail` refused at the hand-over is `failed` (filter `handFailed`) and is
   not sent later; its recipients are reached only by a new mailing.
 - **Cancelling.** The author (`author`) and the person who approved the mailing may call
   `cancel`. The first call stops the mailing at once: nothing more is handed over, and mails
-  already handed to `mail` stay queued there and no longer move into the send window. Every
-  further `cancel` cancels up to 50 of those mails at `mail`; repeat it while `more` is true. A
-  running generator does this by itself within minutes and then removes itself. A further
-  `cancel` needs, at `mail`, to be the person who approved or to hold `mail:importer` or
-  `mail:clerk` at the mailbox.
-- **Deleting.** Cancel a mailing that is going out before deleting it, and wait until its
-  generator has removed itself (`progress` shows no `generator`); otherwise the generator keeps
-  failing until it rests, and only its owner can remove it.
+  already handed to `mail` stay queued there and no longer move into the send window; mails
+  already in the send window can still go out. Every further `cancel` cancels up to 50 of those
+  mails at `mail`; repeat it while `more` is true. A running generator does this by itself within
+  minutes and then removes itself. A further `cancel` needs, at `mail`, `mail:importer` or
+  `mail:clerk` at the mailbox, also for the person who approved.
+- **Deleting.** A generator of the module can be removed only by the module, not by the person it
+  runs as and not by you. So a mailing that names a generator cannot be deleted
+  (`massmail.mailing_fixed`). Stop it, and call `cancel` again until `more` is false: that removes
+  the generator, also a resting one (`progress` then shows no `generator`). Then delete it.
 
 ## A first mailing
 

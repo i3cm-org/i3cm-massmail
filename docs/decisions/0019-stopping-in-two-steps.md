@@ -12,7 +12,7 @@ The person who approved hands the mailing over and is its `dispatcher`; a genera
 ## Decision
 
 1. The first `cancel` writes only `status = cancelled` at the mailing, as the module's carrier at the version read, and does not call `mail`. It always succeeds (or is repeated on `version.changed`), and acts at once: `sendBatch` hands nothing over, `mail` takes no further mail of the mailing, queued mails no longer move into the send window.
-2. Every further `cancel` calls `mail:cancelCampaign {mailbox, campaign}` once, in the caller's identity, and passes `cancelled` and `more` on; the caller repeats while `more` is true. A mailing that was never approved has nothing at `mail`, and the call answers without calling it.
+2. Every further `cancel` calls `mail:cancelCampaign {mailbox, campaign}` once, in the caller's identity, and passes `cancelled` and `more` on; the caller repeats while `more` is true. When `more` is false it removes the mailing's generator, also a resting one, which nobody but the module could remove. A mailing that was never approved has nothing at `mail`, and the call answers without calling it.
 3. A `sendBatch` at a cancelled mailing does the same, so a running generator finishes the second step by itself and removes itself when `more` is false.
 4. `cancel` may be called by anyone who may write the mailing and by the account in `Mailing.dispatcher`. This second right is one condition in the code and can be withdrawn without touching anything else.
 
@@ -25,4 +25,4 @@ The person who approved hands the mailing over and is its `dispatcher`; a genera
 
 ## Consequences
 
-A stop is two kinds of call with two answers: the first names `handedSeq` and whether rows were handed over, the further ones name the mails cancelled at `mail`. Mails `mail` has already taken for sending can still go out. A further `cancel` needs, at `mail`, to be the dispatcher or to be allowed to create mails at the mailbox; without it the error of `mail` comes back, and the stop of the first call stands. The person who approved can always stop what they hand over, without being able to change it.
+A stop is two kinds of call with two answers: the first names `handedSeq` and whether rows were handed over, the further ones name the mails cancelled at `mail`. Mails already in the send window of `mail`, or taken for sending, can still go out. A further `cancel` needs, at `mail`, the right to create mails at the mailbox, for everyone, the dispatcher included (`mail.not_sender` otherwise), and then to be the dispatcher or the mailing to be cancelled, which it is after the first call; without the right the error of `mail` comes back, and the stop of the first call stands. The person who approved can always stop what they hand over, without being able to change it.
