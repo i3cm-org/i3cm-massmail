@@ -356,14 +356,24 @@ pub fn step_prepare(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let start = host.now();
     let id = id_param(params, "give the id of the mailing")?;
     let (id, view) = open(host, &id)?;
-    let a = part(&view, MAILING).cloned().unwrap_or_default();
+    portion(host, &id, &view, start)
+}
+
+/// One portion on the mailing as `view` shows it; every write expects the version of `view`.
+pub(crate) fn portion(
+    host: &dyn Host,
+    id: &str,
+    view: &Value,
+    start: chrono::DateTime<chrono::Utc>,
+) -> Result<Value, String> {
+    let a = part(view, MAILING).cloned().unwrap_or_default();
     if !is_draft(&a) {
-        return settle(host, &id, &view, true);
+        return settle(host, id, view, true);
     }
     match phase(&a) {
-        "list" => list_portion(host, &id, &view, &a, start),
-        "load" => load_portion(host, &id, &view, &a, start),
-        _ => check_portion(host, &id, &view, &a, start),
+        "list" => list_portion(host, id, view, &a, start),
+        "load" => load_portion(host, id, view, &a, start),
+        _ => check_portion(host, id, view, &a, start),
     }
 }
 

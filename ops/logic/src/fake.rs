@@ -215,6 +215,9 @@ pub(crate) struct Fake {
     pub locked: RefCell<BTreeSet<String>>,
     /// Errors of the next orders of the carrier, one per order: a concurrent order won the race.
     pub system_order_errors: RefCell<VecDeque<String>>,
+    /// Orders of someone else that run, as the carrier, right before the next orders of the
+    /// carrier, one per order: a concurrent operation wrote between a read and a write.
+    pub system_order_races: RefCell<VecDeque<Value>>,
     /// Objects whose `get_as_system` fails with this error.
     pub system_get_errors: RefCell<BTreeMap<String, String>>,
     /// Objects whose content cannot be read, with the error.
@@ -307,6 +310,7 @@ impl Fake {
             after_calls: RefCell::new(vec![]),
             locked: RefCell::new(BTreeSet::new()),
             system_order_errors: RefCell::new(VecDeque::new()),
+            system_order_races: RefCell::new(VecDeque::new()),
             system_get_errors: RefCell::new(BTreeMap::new()),
             content_errors: RefCell::new(BTreeMap::new()),
             content_sizes: RefCell::new(BTreeMap::new()),
@@ -993,6 +997,13 @@ impl Fake {
                     let id = resolve(&names, op["id"].as_str().unwrap());
                     let t = op["type"].as_str().unwrap().to_string();
                     let o = k.objects.get_mut(&id).ok_or("no object")?;
+                    if o.parts.contains_key(&t) {
+                        return Err(error(
+                            "type.already_attached",
+                            "the type is attached already",
+                            json!({ "id": id, "type": t }),
+                        ));
+                    }
                     o.version += 1;
                     let earlier = o.detached.remove(&t).unwrap_or_default();
                     o.parts.entry(t.clone()).or_default();
@@ -1677,6 +1688,10 @@ impl Host for Fake {
         if let Some(e) = self.system_order_errors.borrow_mut().pop_front() {
             self.k.borrow_mut().orders.push((true, ops.clone()));
             return Err(self.fail(e));
+        }
+        let race = self.system_order_races.borrow_mut().pop_front();
+        if let Some(r) = race {
+            self.apply(true, &r)?;
         }
         self.apply(true, ops)
     }

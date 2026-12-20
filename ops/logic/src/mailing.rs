@@ -1050,10 +1050,7 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     // the list is being prepared: read as the carrier, which sees the part
-    if host
-        .get_as_system(&id)
-        .is_ok_and(|v| crate::prepare::preparing(&v).is_some())
-    {
+    if crate::prepare::preparing(&host.get_as_system(&id)?).is_some() {
         return Err(error(
             "massmail.loading",
             "the list of the mailing is being prepared",

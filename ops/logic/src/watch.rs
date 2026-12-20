@@ -34,18 +34,21 @@
 //!
 //! **Writes.** Each mailing is read afresh as the carrier and written at most once, only where
 //! something changes, without `expectVersions`: a `version.changed` would discard the whole run.
-//! A write on a state that changed meanwhile is set right by the next sync. The task is brought in
-//! step in the same write ([`task::plan`]).
+//! A write on a state that changed meanwhile is set right by the next sync. The exception is a
+//! write that attaches a task: it expects the version read, so that an attach at the same moment
+//! as an operation's ends as `version.changed` (passing) and not as `type.already_attached`, which
+//! would count as a failure of the schedule. The task is brought in step in the same write
+//! ([`task::plan`]).
 //!
 //! **One run is one order.** The kernel gives a schedule no sections of their own: a write that
-//! fails (a lock someone holds, an attach at the same moment as an operation's) discards
-//! everything the run wrote, for other mailings too, whether or not the module catches the error;
-//! the kernel then answers the run with the first error of the failed write in any case. The run
-//! passes errors on unchanged all the same: a failed read is not replaced by the kernel, and so
-//! the `error_id` the kernel sees is the same either way. A passing conflict (`lock.held`,
-//! `lock.expired`, `version.changed`, `order.retry`, `tenant.busy`) does not count as a failure
-//! of the schedule, and the kernel runs the occurrence again while it is due. A mailing whose
-//! write fails lastingly discards every run that reaches it.
+//! fails (a lock someone holds, an attach at the same moment as an operation's, which ends as
+//! `version.changed`) discards everything the run wrote, for other mailings too, whether or not
+//! the module catches the error; the kernel then answers the run with the first error of the
+//! failed write in any case. The run passes errors on unchanged all the same: a failed read is not
+//! replaced by the kernel, and so the `error_id` the kernel sees is the same either way. A passing
+//! conflict (`lock.held`, `lock.expired`, `version.changed`, `order.retry`, `tenant.busy`) does
+//! not count as a failure of the schedule, and the kernel runs the occurrence again while it is
+//! due. A mailing whose write fails lastingly discards every run that reaches it.
 //!
 //! **One mailing does not stop the schedule.** Any other error counts as a failure, and after
 //! three failures in a row the kernel lets the schedule rest, for every mailing of the tenant. So
@@ -235,8 +238,8 @@ enum Visit {
 }
 
 /// One candidate: read afresh as the carrier, what is needed decided, written at most once and
-/// without `expectVersions`. A candidate that cannot be read (but for a passing conflict, which
-/// goes out) or that the carrier may not write is left out.
+/// without `expectVersions` (but for an attach of a task). A candidate that cannot be read (but
+/// for a passing conflict, which goes out) or that the carrier may not write is left out.
 fn visit(
     host: &dyn Host,
     id: &str,
@@ -278,13 +281,22 @@ fn visit(
         return Ok(Visit::Nothing);
     }
     // a write the carrier may not make would fail every run that reaches the mailing
-    if !host
-        .may_as_system(id, &format!("write@{MAILING}"))
-        .unwrap_or(false)
-    {
-        return Ok(Visit::Skipped);
+    // (a passing conflict of that question goes out, as one of the read does)
+    match host.may_as_system(id, &format!("write@{MAILING}")) {
+        Ok(true) => {}
+        Err(e) if passing(&e) => return Err(e),
+        Ok(false) | Err(_) => return Ok(Visit::Skipped),
     }
-    host.order_as_system(&Value::Array(ops))?;
+    // an attach that meets an operation's attach would fail with `type.already_attached`, which is
+    // no passing conflict; at the version read the race ends as `version.changed` instead
+    if ops
+        .iter()
+        .any(|o| o["op"] == "attach" && o["type"] == task::TASK)
+    {
+        crate::mailing::order_expecting(host, id, &crate::mailing::version_of(&view), ops)?;
+    } else {
+        host.order_as_system(&Value::Array(ops))?;
+    }
     Ok(Visit::Written)
 }
 

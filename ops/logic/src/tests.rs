@@ -5820,19 +5820,41 @@ fn watch_works_in_sections_within_its_budget() {
     }
 }
 
-// A run writes without expected versions, the task too; a write that fails discards the whole
-// run, also what it wrote at other mailings; a mailing whose write fails lastingly discards every
-// run that reaches it, and no other; anyone but the carrier is refused.
+// A run writes without expected versions, but a write that attaches a task expects the version
+// it read; a write that fails discards the whole run, also what it wrote at other mailings; a
+// mailing whose write fails lastingly discards every run that reaches it, and no other; anyone
+// but the carrier is refused.
 #[test]
-fn watch_writes_without_versions_and_fails_whole() {
+fn watch_writes_without_versions_but_for_an_attach_and_fails_whole() {
     let h = Fake::new();
     let ids: Vec<String> = (0..3).map(|i| put_handing(&h, i, "resting")).collect();
     let n = h.k.borrow().orders.len();
     assert_eq!(watch_at(&h, AT).unwrap()["written"], 3);
     let w = orders_since(&h, n);
-    assert!(!w.contains("expectVersions"), "{w}");
+    // a write that attaches a task expects the version read
+    assert!(w.contains("expectVersions"), "{w}");
     assert!(
         w.contains("\"attach\"") && w.contains("handRestingSince"),
+        "{w}"
+    );
+    // a write that attaches nothing does not
+    for id in &ids {
+        let g = h.attrs(id, MAILING)["generator"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        h.k.borrow_mut()
+            .generators
+            .insert(g, json!({ "state": "active", "failures": 0 }));
+    }
+    let n = h.k.borrow().orders.len();
+    assert_eq!(
+        watch_at(&h, "2026-12-04T13:00:00+00:00").unwrap()["written"],
+        3
+    );
+    let w = orders_since(&h, n);
+    assert!(
+        w.contains("\"detach\"") && !w.contains("expectVersions"),
         "{w}"
     );
     // a lock on the middle one: the error passes unchanged and nothing of the run stays
@@ -5969,6 +5991,35 @@ fn a_note_change_that_loses_a_race_undoes_the_save() {
     assert_eq!(h.attrs(&id, MAILING)["body"], "Hallo {{ vorname }}");
     assert!(empty(&h, &id, "renderedHash"));
     assert_eq!(task_of(&h, &id).unwrap()["subject"], "check_needed");
+}
+
+// An operation attaches the task between the run's read and its write: the kernel refuses a
+// second attach with `type.already_attached`, which would count as a failure of the schedule; at
+// the version read the race ends as `version.changed`, a passing conflict, and the run writes
+// nothing.
+#[test]
+fn watch_loses_an_attach_race_as_a_passing_conflict() {
+    let h = Fake::new();
+    let id = put_handing(&h, 0, "resting");
+    let attach = |id: &str| {
+        json!([{ "op": "attach", "id": id, "type": task::TASK,
+            "values": { "subject": "handover_stopped", "status": "open",
+                        "role": "massmail:approver", "origin": "massmail" } }])
+    };
+    // a second attach of the same type is refused
+    let other = put_handing(&h, 1, "active");
+    h.order_as_system(&attach(&other)).unwrap();
+    let e = h.order_as_system(&attach(&other)).unwrap_err();
+    assert_eq!(err_id(&e), "type.already_attached");
+    assert!(!watch::passing(&e));
+    h.order_as_system(&Value::Array(task::detach_ops(&other)))
+        .unwrap();
+    // the race
+    h.system_order_races.borrow_mut().push_back(attach(&id));
+    let e = watch_at(&h, AT).unwrap_err();
+    assert_eq!(err_id(&e), "version.changed");
+    assert!(watch::passing(&e));
+    assert!(empty(&h, &id, "handRestingSince"));
 }
 
 // One mailing does not stop the schedule: a mailing the carrier may not write and a mailing it
@@ -6173,6 +6224,39 @@ fn only_the_module_writes_the_part_of_the_preparation() {
         })
         .unwrap_err();
     assert_eq!(err_id(&e), "massmail.module_only");
+    // the drone's account attaches it neither
+    as_account(&h, "acct-drone", || {
+        let e = h
+            .job(|h| {
+                h.order(&json!([{ "op": "attach", "id": other, "type": PREPARING,
+                    "values": { "prepareSince": AT } }]))
+            })
+            .unwrap_err();
+        assert_eq!(err_id(&e), "massmail.module_only");
+    });
+    // the other forms of an operation the hook is given: a create naming the type under
+    // `types`, an update giving `values` with `type`
+    for who in ["acct-author", "acct-drone"] {
+        as_account(&h, who, || {
+            for (on, op) in [
+                (
+                    "create",
+                    json!({ "op": "create", "types": { PREPARING: { "prepareSince": AT } } }),
+                ),
+                (
+                    "update",
+                    json!({ "op": "update", "id": id, "type": PREPARING, "values": { "prepareTries": 0 } }),
+                ),
+            ] {
+                let e = check_preparing(
+                    &h,
+                    &json!({ "phase": "before", "on": on, "type": PREPARING, "id": id, "op": op }),
+                )
+                .unwrap_err();
+                assert_eq!(err_id(&e), "massmail.module_only", "{who} {op}");
+            }
+        });
+    }
     // the author deletes the whole draft with the part
     h.job(|h| h.order(&json!([{ "op": "delete", "id": id }])))
         .unwrap();
@@ -6274,12 +6358,16 @@ fn a_repeated_portion_creates_nothing_twice_and_renews_the_part() {
     assert_eq!(rows.len(), 80);
     let seqs: std::collections::BTreeSet<u64> = rows.iter().map(|r| r.0).collect();
     assert_eq!(seqs.len(), 80);
-    // a portion that lost the race writes nothing
-    h.system_order_errors
-        .borrow_mut()
-        .push_back(kernel_error("version.changed"));
-    assert_eq!(err_id(&step(&h, &id).unwrap_err()), "version.changed");
-    assert_eq!(rows_of(&h, &id), 80);
+    // two portions at once: one reads the mailing, the other runs through in between; the first
+    // then writes at the version it read and the kernel refuses it
+    let stale = h.get_as_system(&id).unwrap();
+    step(&h, &id).unwrap();
+    assert_eq!(rows_of(&h, &id), 100);
+    let e = h
+        .job(|h| crate::prepare::portion(h, &id, &stale, h.now()))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "version.changed");
+    assert_eq!(rows_of(&h, &id), 100);
     // tries, retry time and error emptied, the time renewed
     set_prep(&h, &id, "prepareTries", json!(2));
     set_prep(&h, &id, "prepareRetryAfter", json!(AT));
@@ -6296,6 +6384,7 @@ fn a_repeated_portion_creates_nothing_twice_and_renews_the_part() {
         assert!(p.get(k).is_none_or(Value::is_null), "{k}: {p:?}");
     }
     assert_eq!(rows_of(&h, &id), 100);
+    assert_eq!(h.attrs(&id, MAILING)["checkedSeq"], 25);
 }
 
 /// The preparation of `csv` (or of `bytes` set up by `setup`) ends in the error state with
@@ -6835,14 +6924,18 @@ fn the_author_writes_between_portions() {
     mailing_hooks(&h);
     let id = accepted(&h, &mailing_params(), &list_of(100));
     step(&h, &id).unwrap();
+    // the drone has read the mailing for its next portion when the author writes
+    let stale = h.get_as_system(&id).unwrap();
     h.job(|h| {
         h.order(&json!([{ "op": "update", "id": id, "types": { MAILING: { "name": "Anders" } } }]))
     })
     .unwrap();
-    h.system_order_errors
-        .borrow_mut()
-        .push_back(kernel_error("version.changed"));
-    assert_eq!(err_id(&step(&h, &id).unwrap_err()), "version.changed");
+    let e = h
+        .job(|h| crate::prepare::portion(h, &id, &stale, h.now()))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "version.changed");
+    assert_eq!(rows_of(&h, &id), 40);
+    // repeated, it reads afresh and works
     step(&h, &id).unwrap();
     assert_eq!(rows_of(&h, &id), 80);
     // a portion holds the lock
