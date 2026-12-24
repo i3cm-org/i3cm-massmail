@@ -119,6 +119,17 @@ pub(crate) fn from_view(host: &dyn Host, view: Value, system: bool) -> Result<Lo
     let attrs = part(&view, MAILING)
         .cloned()
         .ok_or_else(|| not_a_mailing(&id))?;
+    // a mailing of an older version the upgrade has not brought over yet (something of it still
+    // queued at mail): nothing works on it until the hourly check has
+    if attrs.get("status").is_some_and(|s| !s.is_null())
+        && view.get("frozen").and_then(Value::as_bool) != Some(true)
+    {
+        return Err(error(
+            "massmail.upgrade_pending",
+            "the mailing is of an older version and not brought over yet",
+            json!({ "id": id, "hint": "wait until mail sent or withdrew its mails; the hourly check brings it over" }),
+        ));
+    }
     let mailbox = match refs(&view, "mailbox").into_iter().next() {
         Some(mb) => mb,
         // the kernel hides a reference whose other end the reader may not read: the carrier
@@ -840,7 +851,10 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // a mailbox or letterhead the caller cannot read is refused; one that is gone makes a
     // prepared mailing "changed", as for its task
     if let Err(e) = from_view(host, view.clone(), false)
-        && error_id_of(&e).as_deref() == Some("massmail.not_readable")
+        && matches!(
+            error_id_of(&e).as_deref(),
+            Some("massmail.not_readable" | "massmail.upgrade_pending")
+        )
     {
         return Err(e);
     }

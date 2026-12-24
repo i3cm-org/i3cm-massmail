@@ -15,6 +15,13 @@
 //!    are emptied, a task or preparation of the older version is detached, and a mailing with a
 //!    list gets `massmail:Preparing`: the operations drone prepares it anew.
 //!
+//! `status` goes at every mailing, but only once nothing it holds back is queued at `mail` (`mail`
+//! asks a mailing with a `status` for its approval when it sends; emptied, its held mails would
+//! go out): a mailing that is not approved has its campaign cancelled first (`mail:cancelCampaign`
+//! per mailbox), and every one is probed (`mail:deleteCampaign {probe: true}`) until no mail of it
+//! is queued. One that is not settled keeps its `status`, is tried again in a further round, and
+//! after [`ROUNDS`] is named in `state.waiting`; the hourly `watch` goes on with it.
+//!
 //! Every step goes by what the objects carry (an attribute `status` at an open mailing), so a call
 //! that fails is simply repeated.
 
@@ -148,6 +155,123 @@ fn draft(host: &dyn Host, view: &Value) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Calls of `mail:cancelCampaign` per mailbox and mailing in one call at most.
+const CANCEL_CALLS: usize = 20;
+/// Rounds over the mailings left waiting within one upgrade; the hourly `watch` goes on after it.
+const ROUNDS: u64 = 3;
+
+/// The mailboxes a mailing of an older version may have mails queued from: the one it links and
+/// those its unfrozen mails at `mail` name.
+fn mailboxes(host: &dyn Host, view: &Value, id: &str) -> Result<Vec<String>, String> {
+    let mut out = refs(view, "mailbox");
+    let found = host.query_as_system(
+        MAIL,
+        &json!({ "where": format!("campaign = '{id}' and _frozen = false"), "limit": 200 }),
+    )?;
+    for m in items(&found).0 {
+        if let Some(mb) = part(&m, MAIL).and_then(|a| attr_str(a, "queueMailbox"))
+            && !out.contains(&mb)
+        {
+            out.push(mb);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether nothing of a mailing of an older version is queued at `mail` any more, so that its
+/// `status` may go (`mail` asks a mailing with a `status` for its approval when it sends: emptied,
+/// mails it held back would go out). A mailing that is not approved has its campaign cancelled
+/// first. Answers `Err` with the reason while something is queued, or a call of `mail` failed.
+fn settled(host: &dyn Host, view: &Value, approved: bool) -> Result<(), String> {
+    let id = id_of(view);
+    for mb in mailboxes(host, view, &id)? {
+        let campaign = json!({ "mailbox": mb, "campaign": id });
+        if !approved {
+            let mut n = 0;
+            loop {
+                let r = host.call_as_system("mail:cancelCampaign", &campaign)?;
+                if r.get("more").and_then(Value::as_bool) != Some(true) {
+                    break;
+                }
+                n += 1;
+                if n >= CANCEL_CALLS {
+                    return Err("cancelling".into());
+                }
+            }
+        }
+        let mut probe = campaign.clone();
+        probe["probe"] = json!(true);
+        let p = host.call_as_system("mail:deleteCampaign", &probe)?;
+        let num = |k: &str| p.get(k).and_then(Value::as_u64).unwrap_or(0);
+        // open counts what is neither frozen, withdrawn nor cancelled; sent and failed among it
+        // wait for nothing
+        if p.get("more").and_then(Value::as_bool) == Some(true)
+            || num("open") > num("sent") + num("failed")
+        {
+            return Err(format!("queued:{mb}"));
+        }
+    }
+    Ok(())
+}
+
+/// What one section did: mailings brought over, those left waiting (id, reason), and whether
+/// there were any to work.
+type Section = (u64, Vec<(String, String)>, bool);
+
+/// Works one section: up to [`SECTION`] mailings with a `status` that are not frozen and not in
+/// `tried`. Answers the ids worked, those left waiting with their reason, and whether there were
+/// any to work.
+fn section(host: &dyn Host, tried: &[String]) -> Result<Section, String> {
+    let all = all_as_system(
+        host,
+        MAILING,
+        "status.exists() and _frozen = false",
+        100_000,
+    )?
+    .unwrap_or_default();
+    let list: Vec<&Value> = all
+        .iter()
+        // the attribute of the mailing itself (a task beside it has a `status` of its own)
+        .filter(|v| part(v, MAILING).is_some_and(|a| a.get("status").is_some_and(|s| !s.is_null())))
+        .filter(|v| !tried.contains(&id_of(v)))
+        .take(SECTION)
+        .collect();
+    let (mut done, mut waiting) = (0, Vec::new());
+    for v in &list {
+        let a = part(v, MAILING).cloned().unwrap_or_default();
+        let status = attr_str(&a, "status").unwrap_or_default();
+        // `status` goes only once nothing it holds back is queued at `mail` any more
+        let check =
+            settled(host, v, status == "approved").map_err(|e| error_id_of(&e).unwrap_or(e));
+        if let Err(why) = check {
+            waiting.push((id_of(v), why));
+            continue;
+        }
+        match status.as_str() {
+            "approved" | "cancelled" => {
+                finish(host, v, &a)?;
+                done += 1;
+            }
+            _ => {
+                if draft(host, v)? {
+                    done += 1;
+                } else {
+                    // rows left to delete: the same mailing again in this round
+                    waiting.push((id_of(v), "rows".into()));
+                }
+            }
+        }
+    }
+    Ok((done, waiting, !list.is_empty()))
+}
+
+/// The mailings of an older version the upgrade left waiting (something still queued at `mail`):
+/// the hourly `watch` works one section of them per run. Answers how many it brought into the new
+/// form.
+pub(crate) fn go_on(host: &dyn Host) -> Result<u64, String> {
+    Ok(section(host, &[])?.0)
+}
+
 /// `upgradeStock {on, module, from, to, section?, state?}` (lifecycle hook `upgrade`).
 /// Answers `{more, state: {done}}`.
 pub fn upgrade_stock(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -167,28 +291,45 @@ pub fn upgrade_stock(host: &dyn Host, params: &Value) -> Result<Value, String> {
             return Err(pending(&id_of(v)));
         }
     }
-    let found = host.query_as_system(
-        MAILING,
-        &json!({ "where": "status.exists() and _frozen = false", "limit": SECTION }),
-    )?;
-    let (list, _) = items(&found);
-    let mut done = params
-        .pointer("/state/done")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    for v in &list {
-        let a = part(v, MAILING).cloned().unwrap_or_default();
-        match attr_str(&a, "status").as_deref() {
-            Some("approved" | "cancelled") => {
-                finish(host, v, &a)?;
-                done += 1;
-            }
-            _ => {
-                if draft(host, v)? {
-                    done += 1;
-                }
-            }
+    let st = params.get("state").cloned().unwrap_or(Value::Null);
+    let mut done = st.get("done").and_then(Value::as_u64).unwrap_or(0);
+    let mut round = st.get("round").and_then(Value::as_u64).unwrap_or(0);
+    let strs = |k: &str| -> Vec<String> {
+        st.get(k)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut tried = strs("tried");
+    let mut waiting: Vec<Value> = st
+        .get("waiting")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (n, left, any) = section(host, &tried)?;
+    done += n;
+    for (id, why) in left {
+        // a mailing that still deletes its rows is not waiting for mail
+        if why != "rows" {
+            tried.push(id.clone());
+            waiting.retain(|w| w.get("id").and_then(Value::as_str) != Some(id.as_str()));
+            waiting.push(json!({ "id": id, "reason": why }));
         }
     }
-    Ok(json!({ "more": !list.is_empty(), "state": { "done": done } }))
+    let mut more = any;
+    if !any && !waiting.is_empty() && round + 1 < ROUNDS {
+        // another round over those left waiting
+        round += 1;
+        tried.clear();
+        waiting.clear();
+        more = true;
+    }
+    // those still waiting keep their `status` (mail holds their mails back); `watch` goes on
+    Ok(
+        json!({ "more": more, "state": { "done": done, "round": round, "tried": tried, "waiting": waiting } }),
+    )
 }

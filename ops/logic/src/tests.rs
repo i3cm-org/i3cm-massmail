@@ -1,6 +1,6 @@
 //! The operations and hooks against the fake kernel of `crate::fake`.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::fake::*;
 use crate::state::State;
@@ -2564,42 +2564,120 @@ fn skip_and_unskip_are_refused_while_preparing_discarding_or_changed() {
     }
 }
 
-#[test]
-fn no_mailing_keeps_a_status_that_would_hold_its_mails_at_mail() {
-    let send = |upgrade: bool| {
-        let h = Fake::new();
-        let id = new_mailing(&h, &mailing_params());
-        // a draft as an older version kept it
-        h.edit(&id, |o| {
-            o.parts
-                .get_mut(MAILING)
-                .unwrap()
-                .insert("status".into(), json!("draft"));
+/// A mailing of an older version with `status`, linked to mb1, and `queued` mails of its campaign
+/// at mail with the order to send.
+fn legacy_with_queued(h: &Fake, id: &str, status: &str, queued: usize) {
+    h.put(
+        id,
+        MODULE_ROOM,
+        MAILING,
+        json!({ "name": id, "subject": "s", "body": "b", "status": status, "rows": queued, "handedSeq": queued }),
+    );
+    h.edit(id, |o| {
+        o.refs.insert("mailbox".into(), vec!["mb1".into()]);
+    });
+    h.put(
+        &format!("{id}-c"),
+        MAIL_ROOM,
+        CAMPAIGN,
+        json!({ "mailing": id, "queueMailbox": "mb1" }),
+    );
+    for i in 0..queued {
+        let m = format!("{id}-m{i}");
+        h.put(
+            &m,
+            MAIL_ROOM,
+            MAIL,
+            json!({ "campaign": id, "campaignKey": i.to_string(), "queueMailbox": "mb1", "sendStatus": "queued" }),
+        );
+        h.edit(&m, |o| {
+            o.parts.insert(SEND_ORDER.into(), Map::new());
         });
-        if upgrade {
-            let mut state = Value::Null;
-            loop {
-                let r = h
-                    .run_as_system("upgradeStock", &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0", "state": state }))
-                    .unwrap();
-                state = r["state"].clone();
-                if r["more"] != json!(true) {
-                    break;
-                }
-            }
-            assert!(h.attrs(&id, MAILING).get("status").is_none());
+    }
+}
+
+fn upgrade_all(h: &Fake) -> Value {
+    let mut state = Value::Null;
+    loop {
+        let r = h
+            .run_as_system("upgradeStock", &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0", "state": state }))
+            .unwrap();
+        state = r["state"].clone();
+        if r["more"] != json!(true) {
+            return state;
         }
-        accept(&h, &id, &list_of(3)).unwrap();
-        prepare_all(&h, &id);
-        approve(&h, &id, 3).unwrap();
-        hand_over_all(&h, &id);
-        // the module itself never writes `status`
-        assert!(h.attrs(&id, MAILING).get("status").is_none() || !upgrade);
-        h.send_all(&[])
-    };
-    // mail holds the mails of a mailing whose `status` is not `approved`
-    assert_eq!(send(false), 0);
-    assert_eq!(send(true), 3);
+    }
+}
+
+#[test]
+fn the_upgrade_withdraws_what_a_mailing_not_approved_still_has_queued() {
+    let h = Fake::new();
+    legacy_with_queued(&h, "oc", "cancelled", 3);
+    legacy_with_queued(&h, "od", "draft", 2);
+    let state = upgrade_all(&h);
+    assert_eq!(state["waiting"], json!([]));
+    for id in ["oc", "od"] {
+        assert!(h.attrs(id, MAILING).get("status").is_none(), "{id}");
+    }
+    assert!(h.view("oc").unwrap()["frozen"] == json!(true));
+    // nothing held back goes out
+    assert_eq!(h.send_all(&[]), 0);
+    let cancels: Vec<String> = h
+        .calls_of("mail:cancelCampaign")
+        .iter()
+        .map(|c| c["campaign"].as_str().unwrap().to_string())
+        .collect();
+    assert!(cancels.contains(&"oc".to_string()) && cancels.contains(&"od".to_string()));
+}
+
+#[test]
+fn a_mailing_withdrawn_in_several_sections_keeps_its_status_until_then() {
+    let h = Fake::new();
+    *h.cancel_section.borrow_mut() = 1;
+    legacy_with_queued(&h, "oc", "cancelled", 25);
+    // the first call withdraws 20 and keeps the status
+    let r = h
+        .run_as_system(
+            "upgradeStock",
+            &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0" }),
+        )
+        .unwrap();
+    assert_eq!(r["more"], json!(true));
+    assert_eq!(h.attrs("oc", MAILING)["status"], json!("cancelled"));
+    assert_eq!(r["state"]["waiting"][0]["id"], json!("oc"));
+    let state = upgrade_all(&h);
+    assert_eq!(state["waiting"], json!([]));
+    assert!(h.attrs("oc", MAILING).get("status").is_none());
+    assert_eq!(h.send_all(&[]), 0);
+}
+
+#[test]
+fn an_approved_mailing_still_sending_keeps_its_status_until_its_mails_are_out() {
+    let h = Fake::new();
+    legacy_with_queued(&h, "oa", "approved", 3);
+    let state = upgrade_all(&h);
+    assert_eq!(state["waiting"][0]["id"], json!("oa"));
+    assert_eq!(h.attrs("oa", MAILING)["status"], json!("approved"));
+    assert!(h.calls_of("mail:cancelCampaign").is_empty());
+    // nothing works on it meanwhile
+    let e = h.run("progress", &json!({ "id": "oa" })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.upgrade_pending");
+    // its mails go out as approved; the hourly check brings it over then
+    assert_eq!(h.send_all(&[]), 3);
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["migrated"], 1);
+    assert!(h.attrs("oa", MAILING).get("status").is_none());
+    assert_eq!(h.attrs("oa", CLOSED)["reason"], json!("sent"));
+}
+
+#[test]
+fn the_module_never_writes_a_status() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    approve(&h, &id, 3).unwrap();
+    hand_over_all(&h, &id);
+    assert!(h.attrs(&id, MAILING).get("status").is_none());
+    assert_eq!(h.send_all(&[]), 3);
 }
 
 #[test]

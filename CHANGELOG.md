@@ -136,8 +136,11 @@ Against earlier states of this unreleased version:
   that carries the row is done); `massmail.key_taken` only for a mail of the key that is sent,
   frozen or carries another row. Discarding deletes every unsent mail of the campaign from the
   mailbox, also one without its row.
-- **The upgrade empties `status` at every mailing**, closed ones too: `mail` asks a mailing that
-  keeps a `status` for its approval when it sends. The module never writes it.
+- **The upgrade empties `status` at every mailing**, closed ones too, but only once nothing of it
+  is queued at `mail` any more: a mailing not approved has its campaign cancelled first, every one
+  is probed. One still sending keeps `status` (named in `state.waiting`, operations answer
+  `massmail.upgrade_pending`); the hourly `watch` brings it over later (`migrated`). The module
+  never writes `status`.
 - **`approve` takes `fingerprint`** (optional; clients should send it): another one than
   `Prepared.fingerprint` is `massmail.fingerprint_mismatch` (409). `preview` answers the
   fingerprint as well.

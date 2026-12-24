@@ -34,7 +34,7 @@ subtypes attached to it, see [the state](#the-state-of-a-mailing).
 | `resume` | `id` | `{mailing, state}`: detaches `massmail:Stopping` in the caller's identity |
 | `stepCancel` | `id`, optional `portion` | `{more, tx, portion, cancelled}`: one section of ending a mailing *(system)*; every call may be repeated |
 | `confirmClose` | `id` | `{mailing, closedAt, closedBy}`: the author confirms [the closing task](#tasks) of a closed mailing; the module ends the task and writes `Closed.closedAt` and `closedBy` *(system)*. The hourly check freezes the mailing afterwards |
-| `watch` | optional `max` (the most mailings the run writes; at most 200, the default) | the module's [hourly check](#the-hourly-check-watch), run by the kernel as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{visited, closed, frozen, tasks, left, unfreezable}` |
+| `watch` | optional `max` (the most mailings the run writes; at most 200, the default) | the module's [hourly check](#the-hourly-check-watch), run by the kernel as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{visited, closed, frozen, tasks, left, unfreezable, migrated}` |
 
 `upgradeStock` and the handlers of the hooks are operations too, marked `hookOnly`: no request
 starts them. `renderBatch`, `sendBatch`, `cancel` and `acknowledge` of earlier versions are gone
@@ -589,9 +589,11 @@ fingerprint of its inputs is read on the visit), and any other not approved whos
 step. A confirmed mailing that cannot be frozen (a failure of the kernel or open work of another
 module hangs on it; filter `freezable`) is skipped and counted, so that the others go on. More
 than 20000 open mailings of one kind are an error (`massmail.too_many_open`): close or delete old
-mailings. The answer is `{visited, closed, frozen, tasks, left, unfreezable}`: mailings looked
-at, closed, frozen, with a task brought in step, left for the next run, and confirmed but not to
-be frozen. So a mailing is closed up to an hour after `mail` sent its last
+mailings. It also goes on with the mailings of an older version the upgrade left waiting (see
+[the upgrade](#the-upgrade-from-030)), up to 10 per run. The answer is `{visited, closed, frozen,
+tasks, left, unfreezable, migrated}`: mailings looked at, closed, frozen, with a task brought in
+step, left for the next run, confirmed but not to be frozen, and of an older version brought
+over. So a mailing is closed up to an hour after `mail` sent its last
 mail, or later when many mailings are open.
 
 ## Hooks
@@ -670,10 +672,18 @@ carry, so a call that fails is simply repeated.
    emptied (`status` too), a task or preparation of the older version is detached, and a mailing with a list gets
    `massmail:Preparing`: the operations drone prepares it anew.
 
-No mailing keeps `status` after the upgrade, and the module never writes it (a client neither:
-`massmail.module_only`): `mail` asks a mailing that has a `status` for its approval when it sends
-(only `approved` passes), one without leaves that to the module, which checks it when it hands the
-mails over.
+`mail` asks a mailing that has a `status` for its approval when it sends (only `approved`
+passes; a mail of another holds back), one without leaves that to the module, which checks it when
+it hands the mails over. So emptying `status` must never release a mail held back: before steps 2
+and 3, a mailing whose `status` is not `approved` has its campaign cancelled at `mail`
+(`mail:cancelCampaign` per mailbox it linked or its mails name, until `more: false`), and every
+mailing is probed (`mail:deleteCampaign {probe: true}`): only when no mail of it is queued any
+more (`open` less `sent` and `failed` is 0, and not `more`) is it brought over and `status`
+emptied. An approved mailing still sending waits until its mails are out. One that is not settled
+keeps its `status` and is tried again in a further round (three at most); the answer names it in
+`state.waiting` (`{id, reason}`), and the hourly check goes on with it. Until then every
+operation on it answers `massmail.upgrade_pending`. The module never writes `status` (a client
+neither: `massmail.module_only`).
 
 ## Known limits of this version
 
