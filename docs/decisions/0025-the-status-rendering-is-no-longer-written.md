@@ -1,6 +1,6 @@
 # 0025 — The status `rendering` is no longer written
 
-- Status: accepted
+- Status: superseded by [0026](0026-the-state-follows-from-subtypes.md)
 - Date: 2026-12-20
 
 ## Context

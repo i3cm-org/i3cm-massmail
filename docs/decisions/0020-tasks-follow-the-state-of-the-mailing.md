@@ -1,6 +1,6 @@
 # 0020 — Tasks follow the state of the mailing
 
-- Status: accepted
+- Status: accepted; points 1, 5 and 7 superseded by [0028](0028-tasks-from-an-object-hook-checked-by-a-transaction-hook.md)
 - Date: 2026-12-20
 
 ## Context

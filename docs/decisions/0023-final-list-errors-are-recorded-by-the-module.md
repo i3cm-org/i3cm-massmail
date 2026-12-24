@@ -1,6 +1,6 @@
 # 0023 — Final errors of a list are recorded by the module
 
-- Status: accepted
+- Status: superseded by [0031](0031-the-kernel-counts-failed-work.md)
 - Date: 2026-12-20
 
 ## Context

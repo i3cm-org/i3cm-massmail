@@ -1,6 +1,6 @@
 # 0015 — Checking moves by a pointer
 
-- Status: accepted; the calls are portions of `stepPrepare` since [0024](0024-a-list-is-taken-in-not-checked-at-the-door.md)
+- Status: superseded by [0026](0026-the-state-follows-from-subtypes.md) and [0027](0027-prepared-mails-live-at-mail.md)
 - Date: 2026-12-07
 
 ## Context

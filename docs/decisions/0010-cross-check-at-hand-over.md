@@ -1,6 +1,6 @@
 # 0010 — A mail is checked against the approved state when it is handed over
 
-- Status: accepted
+- Status: superseded by [0027](0027-prepared-mails-live-at-mail.md)
 - Date: 2026-12-05
 
 ## Context

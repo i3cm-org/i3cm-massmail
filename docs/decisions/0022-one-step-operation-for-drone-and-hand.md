@@ -1,6 +1,6 @@
 # 0022 — One step operation for the drone and for the hand
 
-- Status: accepted
+- Status: accepted; the step now also serves discarding, hand-over and ending; its filters and attributes follow [0026](0026-the-state-follows-from-subtypes.md), points 6 and 7 are superseded by [0031](0031-the-kernel-counts-failed-work.md)
 - Date: 2026-12-20
 
 ## Context

@@ -1,6 +1,6 @@
 # 0004 — The approval is bound to what was built
 
-- Status: accepted
+- Status: accepted; since [0027](0027-prepared-mails-live-at-mail.md) the approval names the fingerprint of the prepared mails, and nothing is built again at the hand-over (point 4)
 - Date: 2026-12-04
 
 ## Context

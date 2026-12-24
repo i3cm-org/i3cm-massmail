@@ -1,6 +1,6 @@
 # 0014 — Rows are fixed once loaded
 
-- Status: accepted; point 4 superseded by [0024](0024-a-list-is-taken-in-not-checked-at-the-door.md)
+- Status: superseded by [0027](0027-prepared-mails-live-at-mail.md)
 - Date: 2026-12-07
 
 ## Context

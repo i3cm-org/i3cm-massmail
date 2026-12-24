@@ -1,6 +1,6 @@
 # 0008 — Mails are handed over in the identity of the person who approved
 
-- Status: accepted (the generator of point 2 in detail: [0018](0018-a-generator-hands-over.md))
+- Status: superseded by [0027](0027-prepared-mails-live-at-mail.md)
 - Date: 2026-12-06
 
 ## Context

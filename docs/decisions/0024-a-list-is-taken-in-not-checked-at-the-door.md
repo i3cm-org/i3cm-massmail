@@ -1,6 +1,6 @@
 # 0024 — A list is taken in, not checked at the door
 
-- Status: accepted
+- Status: accepted; since [0027](0027-prepared-mails-live-at-mail.md) the list is an object of its own and a list is replaced after discarding (points 2, 3 and 6)
 - Date: 2026-12-20
 
 ## Context

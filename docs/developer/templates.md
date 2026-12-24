@@ -1,8 +1,7 @@
 # Templates and lists
 
 How the subject, the body and the letterhead of a mailing are written, and what the recipient list
-must look like. This describes what is built; the notes at the end name what changed against
-version 0.1.0.
+must look like. This describes what is built, version 0.4.0.
 
 ## Placeholders
 
@@ -18,13 +17,14 @@ list. A name must be a valid MiniJinja identifier (letters, digits and `_`, not 
 
 - **Every column a template names must exist in the list**, also one that appears only in a
   condition (`{% if funktion %}`). `createMailing` returns the names it found as `fields`; use
-  them as the header line of the list. `loadRecipients` refuses a list that lacks one
-  (`massmail.missing_columns`). An empty cell is fine, a missing column is not.
+  them as the header line of the list. A list that lacks one is an error of the list as a whole
+  (`massmail.missing_columns`): its preparation stops and the author gets the task `fix_list`. An
+  empty cell is fine, a missing column is not.
 - **A value never brings markup of its own.** In a Markdown body every punctuation character of a
   value is escaped, in an HTML body and in the letterhead `<`, `>`, `&` and quotes are. A cell
   `*Stern*` or `<b>Meier</b>` appears in the mail exactly as typed. The subject and the text part
   take values as they are.
-- **Line breaks in a cell are kept.** When the list is loaded, `\r\n` and `\r` become `\n`, tabs
+- **Line breaks in a cell are kept.** When the list is read, `\r\n` and `\r` become `\n`, tabs
   become spaces, other control characters are removed and the value is trimmed. Where a value
   goes, the template decides what its line breaks do; in the subject a line break makes the row
   fail. Address cells are made one line before they are checked. Two filters help:
@@ -59,8 +59,10 @@ A `massmail:Letterhead` is the frame of every mail:
 A letterhead without `{{ content }}` is refused (`massmail.bad_template`).
 
 A letterhead and its assets are part of the fingerprint of every mailing that uses it. Changing
-them after an approval stops the hand-over of all approved mailings with that letterhead
-(`massmail.changed`) until the old state is put back; for a new design, make a new letterhead.
+them makes every mailing with that letterhead that is prepared and not yet approved `changed`: it
+is prepared anew before it can be approved. An approved mailing is not touched: its mails are
+finished messages at `mail`. For a new design while mailings wait for their approval, make a new
+letterhead.
 
 ## Images, stylesheets, fonts and attachments
 
@@ -81,8 +83,7 @@ Nothing is fetched from the network when a mail is built. Every file a template 
 - A reference to `http://` or `https://` is an error, unless the mailing has `images: "link"`.
 - Scripts and other active content are removed from the HTML; `warnings` of `preview` and of the
   row say what was removed or looks wrong (a missing `alt` text, an HTML part above 102 KB).
-- SVG images are refused: the row fails with `renderFailed`, because the `mail` module does not
-  take them.
+- SVG images are refused: the row fails (`massmail.render_failed` at its placeholder mail).
 - The assets of role `asset` and `attachment` of a mailing and its letterhead hold at most 8 MiB
   together (`massmail.too_many_parts`): every call that builds mails reads them all. A file of
   role `file` larger than a mail can be is not read, and the rows naming it fail.
@@ -107,17 +108,23 @@ Every row needs at least one To address. A mailing needs `toColumns` or `to`.
 | XLSX, XLS, ODS | The first row of the first sheet (or of `sheet`) is the header |
 | JSON | A flat array of objects; the keys are the columns |
 
-Empty rows are left out. The list has at most 2000 rows and 16 MiB. `loadRecipients` takes a list
-in with one call; a list with one unusable row (a bad address, no To address) is not loaded: its
-preparation stops in the error state, which names the lines (`prepare.error` in `progress`). Fix
-them or mark them in the skip column, and call `loadRecipients` again with the corrected list. A
-list of up to 25 rows is loaded within the call, a longer one in portions of 40 rows
-([preparing](operations.md#preparing-a-list-in-portions)). Rows cannot be changed once they are
-loaded: a mistake in a row needs a new mailing.
+Empty rows are left out. The list has at most 5000 rows and 16 MiB. `acceptList` takes a list in
+with one call and keeps it as an object of its own (`massmail:RecipientList`); the preparation
+reads it and makes one mail per row at the module `mail`, a list of up to 25 rows within the call,
+a longer one in portions of 25 rows ([preparing](operations.md#preparing)).
 
-## Changes against version 0.1.0
+- An error of the list as a whole (not readable, a column missing, no row, too large) stops the
+  preparation; `progress` names it in `preparing.listError`. Take a corrected list in.
+- A row that cannot become a mail (a bad address, no To address, a mail that is too large) does
+  not stop the list: it gets a placeholder mail with its error, and the mailing is
+  `checked_with_errors`. It cannot be approved like that. Fix the rows or mark them in the skip
+  column, discard the prepared mails (`discard` with `then: "draft"`) and take the corrected list
+  in.
 
-The template language is the same. Line breaks inside a cell are kept, and a template decides
-what to do with them; SVG images are refused; attachments are called by the file name of their
-content; address cells may be separated by `,` as well as `;`. All breaking changes are listed in
-[operations](operations.md#breaking-changes-against-010).
+## Changes against earlier versions
+
+The template language is the same since version 0.1.0. Since 0.2.0 line breaks inside a cell are
+kept, SVG images are refused, attachments are called by the file name of their content, and
+address cells may be separated by `,` as well as `;`. Since 0.4.0 a faulty row no longer stops the
+list. What breaks against 0.3.0 is listed in
+[operations](operations.md#breaking-changes-against-030).

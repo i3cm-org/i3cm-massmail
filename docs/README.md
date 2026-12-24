@@ -1,8 +1,8 @@
 # Documentation
 
 The `massmail` module sends one template to every row of a recipient list: a mail merge with a
-letterhead, a check of every row, previews and the approval of a person before anything is handed
-over for sending.
+letterhead, one finished mail per row prepared at the module `mail`, previews, and the approval of
+a person before any mail gets the order to send.
 
 | You want to | Read |
 |---|---|
@@ -12,7 +12,7 @@ over for sending.
 | Go through a mailing call by call, with `curl` | [developer/walkthrough.md](developer/walkthrough.md) |
 | Write a template, a letterhead, a recipient list | [developer/templates.md](developer/templates.md) |
 | Read the types | [developer/types.md](developer/types.md) |
-| Call the operations, see hooks, filters and errors | [developer/operations.md](developer/operations.md) |
+| Call the operations, see the step contract, hooks, filters, tasks and errors | [developer/operations.md](developer/operations.md) |
 | Try it with sample data | [../examples/club-invitation](../examples/club-invitation/README.md) |
 
 The kernel's own documentation explains objects, rooms, profiles, operations and drones:
@@ -20,20 +20,37 @@ The kernel's own documentation explains objects, rooms, profiles, operations and
 
 ## What is built and what comes later
 
-The pages describe what is built, version `0.3.0` of the module, for kernel 0.12.8, `tasks`
-0.7.0-alpha.11 and `mail` 0.13.6 or later, with the operations drone of i3cm-drones 0.4.0 or later
-for lists of more than 25 rows (changes against `0.2.0`: [CHANGELOG](../CHANGELOG.md)):
-mailings, letterheads and assets; taking the recipient list in with one call and preparing it in
-portions (read, rows created, mails checked), with rows that only the module writes; checking every mail as an entry for `mail` with the kernel's mail
-merge (`i3cm-text`, feature `merge`), without storing a message; previews; approval by a person,
-bound to what was checked and to the rows; handing the approved mails to the `mail` module
-(`mail:sendRendered`) in packages, in the identity of the person who approved, each mail checked
-again against the approval, by a generator that runs once a minute or by hand; stopping in two
-steps: the first `cancel` stops only the hand-over, and mails already queued at `mail` keep going
-out until further calls (or the generator) cancel them there; the state of the generator and of
-the mails in `progress`; a task of the module `tasks` at a mailing while a person has to act on
-it (check, fix failed rows, approve, look after a stopped hand-over or rows that failed at it),
-attached and detached by the module as the state of the mailing changes.
+The pages describe what is built, version `0.4.0` of the module. It needs kernel 0.13.0
+(pre-releases of 0.13.0 count), a `mail` with `compose` of a finished message, `mail:SendOrder`
+and the campaign operations, `tasks`, and the operations drone of
+[i3cm-drones](https://github.com/i3cm-org/i3cm-drones). Changes against `0.3.0`:
+[CHANGELOG](../CHANGELOG.md) and
+[breaking changes](developer/operations.md#breaking-changes-against-030).
+
+What is built:
+
+- mailings, letterheads and assets; the recipient list as an object of its own;
+- the state of a mailing as subtypes attached to it, shown by `progress`;
+- the preparation in portions by the operations drone: one finished mail per row at `mail`,
+  placeholder mails for rows that are skipped or cannot be built, an error of the whole list as a
+  task for the author;
+- previews; discarding prepared mails again;
+- the approval by a person, bound to the fingerprint of the prepared mails, with four eyes where
+  asked for;
+- the hand-over in portions: the order to send on every valid mail; `mail` sends;
+- stopping, resuming and ending through a subtype and the campaign operations of `mail`;
+- closing a mailing whose mails are all out, with its numbers, and freezing it after its closing
+  task;
+- a task of the module `tasks` at a mailing while a person has to act on it, written by a hook and
+  checked at the end of every order;
+- the upgrade of mailings of `0.3.0`.
+
+Known limits of this version: module code has no transaction of its own over several calls yet,
+so the preparation and the hand-over run portion by portion (prepared mails are visible at `mail`
+before the preparation is complete; a stopped hand-over keeps the portions already handed over);
+module code cannot yet report a failure to the kernel itself; numbers are counted by paging
+through the mails; the kernel does not check the version of `mail` the module needs. See
+[developer/operations.md](developer/operations.md#known-limits-of-this-version).
 
 Events of the provider (SES) are not this module's: a separate module, `mail-ses`, records them,
 and `massmail` neither requires nor calls it.

@@ -1,6 +1,6 @@
 # 0017 — Handing over moves by a pointer
 
-- Status: accepted
+- Status: superseded by [0027](0027-prepared-mails-live-at-mail.md)
 - Date: 2026-12-07
 
 ## Context

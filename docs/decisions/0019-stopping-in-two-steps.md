@@ -1,6 +1,6 @@
 # 0019 — A mailing is stopped in two steps, also by its dispatcher
 
-- Status: accepted
+- Status: superseded by [0029](0029-stopping-is-a-subtype.md)
 - Date: 2026-12-20
 
 ## Context

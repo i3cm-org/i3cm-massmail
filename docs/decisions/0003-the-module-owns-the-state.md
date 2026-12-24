@@ -1,6 +1,6 @@
 # 0003 — The module owns the state of a mailing
 
-- Status: accepted
+- Status: accepted; the state is subtypes since [0026](0026-the-state-follows-from-subtypes.md), and the rows are gone with [0027](0027-prepared-mails-live-at-mail.md)
 - Date: 2026-12-05
 
 ## Context

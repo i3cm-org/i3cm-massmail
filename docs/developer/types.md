@@ -1,20 +1,37 @@
 # Types
 
-All types live in the namespace `massmail:` and, unless a mailing names another room, in the
-module's room `massmail`. The declaration is [`i3cm/types/massmail.ts`](../../i3cm/types/massmail.ts).
-Attributes marked *(module)* are written only by the module's operations; the hook `checkMailing`
-refuses them from anyone else. Rows (`massmail:Delivery`) are written by the module only; the hook
-`checkRow` refuses every create, change and delete of a row by anyone else.
+All types live in the namespace `massmail:`. The objects of a mailing live in the module's room
+`massmail` unless a mailing names another room; `massmail:Recipient` hangs at mails of the module
+`mail`, in the room of their mailbox. The declaration is
+[`i3cm/types/massmail.ts`](../../i3cm/types/massmail.ts).
 
-The tables describe what is built.
+The state of a mailing is no attribute. It follows from the **subtypes** attached to the mailing
+(`@requires(Mailing)`): `Preparing`, `Prepared`, `Discarding`, `Approved`, `HandOver`, `Stopping`
+and `Closed`. [operations.md](operations.md#the-state-of-a-mailing) has the table of states. The
+subtypes are written by the module only (hook `checkModuleOnly`), with a few exceptions named at
+each.
+
+| Type | What it is |
+|---|---|
+| [`massmail:Mailing`](#massmailmailing) | The template, the settings, the mailbox, the letterhead and the list |
+| [`massmail:RecipientList`](#massmailrecipientlist) | A recipient list as taken in |
+| [`massmail:Letterhead`](#massmailletterhead), [`massmail:Asset`](#massmailasset) | The frame of the mails and the files they use |
+| [`massmail:Preparing`](#massmailpreparing), [`Prepared`](#massmailprepared), [`Discarding`](#massmaildiscarding) | Subtypes: the preparation, its result, and its removal |
+| [`massmail:Approval`](#massmailapproval), [`Approved`](#massmailapproved), [`HandOver`](#massmailhandover) | The approval of a person, and the subtypes of an approved mailing |
+| [`massmail:Stopping`](#massmailstopping), [`Closed`](#massmailclosed) | Subtypes: a stop, and the close |
+| [`massmail:Progress`](#massmailprogress) | The progress of the last work on a mailing |
+| [`massmail:Recipient`](#massmailrecipient) | Subtype of a `mail:Mail`: the row the mail was made from |
+| [`massmail:Delivery`](#massmaildelivery-deprecated) | Deprecated: a row of version 0.3.0 and earlier |
 
 ## `massmail:Mailing`
 
-One template sent to every row of a recipient list. Its content is the recipient list as taken in
-by `loadRecipients`.
-A mailing may also carry a `tasks:Task` part, written by the module only (see
-[tasks](operations.md#tasks)); its values (`status`, `subject`, …) are the task's, not the
-mailing's.
+One template sent to every row of a recipient list. A mailing may also carry a `tasks:Task` part,
+written by the module (see [tasks](operations.md#tasks)); its values (`status`, `subject`, …) are
+the task's, not the mailing's.
+
+The template, the mailbox, the letterhead and the list change in a draft, after a failed
+preparation, and in a prepared mailing not yet approved (which then counts as changed); not while
+it is prepared or discarded, and never once it is approved (hook `checkMailing`).
 
 | Attribute | Type | Meaning |
 |---|---|---|
@@ -30,54 +47,36 @@ mailing's.
 | `fromName` | string? | Display name of the sender; the address is the mailbox's. One line, no control characters, at most 2000 characters |
 | `replyTo` | string[]? | Reply-To addresses, plain addresses only (as in the address columns, without `Name <…>`) |
 | `to`, `cc`, `bcc` | string[]? | Fixed recipients of every mail (Bcc only in the envelope). A mailing needs `to` or `toColumns` |
-| `toColumns`, `ccColumns`, `bccColumns` | string[]? | Columns of the list that hold addresses (several per cell, separated by `,` or `;`, each bare or as `Name <address>`). Cannot change while the list is being loaded |
-| `skipColumn` | string? | A row with `nein`, `no`, `false` or `0` there is left out. Cannot change while the list is being loaded |
-| `attachmentColumn` | string? | Column naming an asset (role `file`) to attach to that row's mail; rows naming the same file are numbered one after the other. Cannot change while the list is being loaded |
-| `sesConfigurationSet` | string? | Adds the header `X-SES-MESSAGE-TAGS` with the tags `massmail-mailing` (the mailing) and `massmail-delivery` (the row) to every mail, and the header `X-SES-CONFIGURATION-SET` with this value to each package handed to `mail` |
+| `toColumns`, `ccColumns`, `bccColumns` | string[]? | Columns of the list that hold addresses (several per cell, separated by `,` or `;`, each bare or as `Name <address>`) |
+| `skipColumn` | string? | A row with `nein`, `no`, `false` or `0` there is left out: it gets a placeholder mail that is never handed over |
+| `attachmentColumn` | string? | Column naming an asset (role `file`) to attach to that row's mail |
+| `sesConfigurationSet` | string? | Adds to every mail the header `X-SES-CONFIGURATION-SET` with this value and the header `X-SES-MESSAGE-TAGS` with the tags `massmail-mailing` (the id of the mailing) and `massmail-delivery` (the line of the row) |
 | `redirectTo` | string? | Test mode: every mail goes to this one address, its subject marked `[TEST to …]`; the original recipients go into the header `X-Massmail-Original-Recipients` (at most 900 characters, cut at an address) |
 | `maxMailSizeKb` | int? | Largest mail in KiB, 1 to 2048 (default 2048, also checked when changed), counted as `mail` counts it, see [limits](../architecture.md#limits) |
 | `fourEyes` | boolean? | The author may not approve; once on, it stays on |
-| `status` | `draft` \| `rendering` \| `approved` \| `cancelled`, indexed *(module)* | `rendering` is no longer written; it stays declared for drafts of 0.2.0, whose check went on in a loop. It counts as a draft everywhere, and every write of the module at such a mailing sets `draft` (`approve` takes it, `progress` shows it as `draft`, the hook `noteChange` writes `draft`); `approved` stays while and after the rows are handed over; see [architecture](../architecture.md#the-life-of-a-mailing) |
-| `createdBy` | string *(module)* | Account that created the mailing; every create must name the caller here |
-| `columns`, `rows`, `skipped`, `listSha256` | *(module)* | The list: its columns, rows used, rows skipped, and the SHA-256 of the content as the kernel names it when `loadRecipients` takes it in. While the list is [prepared](operations.md#preparing-a-list-in-portions), `columns`, `rows` and `skipped` stay empty until its first portion has read it |
-| `loaded` | int? *(module)* | Rows created so far; the list is loaded completely when it equals `rows` |
-| `listOptions` | string? *(module)* | JSON: the reading options `loadRecipients` took the list in with (`format`, `delimiter`, `sheet`, `filename`, `mediaType`), and, once the list is read, the column settings used then (`toColumns`, `ccColumns`, `bccColumns`, `skipColumn`, `attachmentColumn`); the following portions read the list with these |
-| `renderedHash` | string *(module)* | Fingerprint of everything the built mails came from. Empty at a draft whose rows are loaded: not checked yet, or changed since the check (the hook `noteChange` empties it); `approve` refuses then (`massmail.changed`), `prepare` asks for a new check, and its first portion starts over |
-| `checkedSeq` | int? *(module)* | Every row up to this `seq` is checked, every row after it is `pending`; the check of the preparation moves it |
-| `approvedBy`, `approvedAt` | *(module)* | Who approved, when |
-| `dispatcher` | string? *(module)* | Set by `approve`: the account of the person who approved, the only one that may hand the mails over (`sendBatch`); `mail:sendRendered` checks it |
-| `sender` | string? *(module)* | Set by `approve`: the sender address of the mailbox at the approval; `sendBatch` hands nothing over while the mailbox gives another one |
-| `handedSeq`, `handedAt` | int?, datetime? *(module)* | Every row up to `handedSeq` is handed over or failed (0 after `approve`); when the last package went. All rows are handed over when `handedSeq` is `rows` |
-| `checkFailed` | int? *(module)* | Rows up to `checkedSeq` whose mail cannot be built (`renderFailed`); 0 when checking starts over. Missing on a mailing checked in part before the attribute existed, until the last row is checked |
-| `failedRows` | int? *(module)* | Rows that failed when they were handed over (refused by `mail`, or given up with `giveUp`); missing counts as 0 |
-| `failedAckAt` | datetime? *(module)* | When someone accepted the rows that failed at the hand-over (`acknowledge`); ends the task `rows_not_handed` |
-| `handRestingSince` | datetime? *(module)* | Since when the mailing's generator was found resting; while set, the `dispatcher` has the task `handover_stopped`. Set by the [hourly check](operations.md#the-hourly-check-watch) when it finds the generator resting, cleared by it when the generator runs again or is gone, and by a `sendBatch` that moves the pointer |
-| `taskDue` | `prepare_failed` \| `prepare_stalled` \| `check_needed` \| `rows_failed` \| `approve` \| `handover_stopped` \| `rows_not_handed`, indexed *(module)* | Only when the module is built to leave attaching its [task](operations.md#tasks) to the [hourly check](operations.md#the-hourly-check-watch): the task the mailing waits for, which the check attaches. The module as delivered attaches the task in the operation and never writes it |
-| `generator` | string? *(module)* | Set by `approve` unless `autoSend` is `false`: the id of the generator that calls `sendBatch` once a minute in the approver's identity; cleared when the generator is removed (with the last row, or after a cancelled mailing has nothing left at `mail`). While it is set the mailing cannot be deleted |
-| `mailbox` | reference to `mail:Mailbox` | The mailbox the mailing is sent from; the first of its `sendFrom`, `smtpAccount` and `account` that is set is the sender address, as `mail` takes it |
+| `mailbox` | reference to `mail:Mailbox` | The mailbox the mailing is sent from; the first of its `sendFrom`, `smtpAccount` and `account` that is set is the sender address |
 | `letterhead` | reference to `massmail:Letterhead`? | The frame of every mail |
+| `list` | reference to `massmail:RecipientList`? | The recipient list, set by `acceptList` |
 
-## `massmail:Preparing`
+**Deprecated**, kept for mailings of version 0.3.0 and earlier only: `status`, `createdBy`,
+`columns`, `rows`, `skipped`, `listSha256`, `renderedHash`, `checkedSeq`, `approvedBy`,
+`approvedAt`, `dispatcher`, `sender`, `loaded`, `listOptions`, `handedSeq`, `handedAt`,
+`generator`, `checkFailed`, `failedRows`, `failedAckAt`, `handRestingSince`, `taskDue`, and the
+list kept as the mailing's content. The upgrade empties them at open mailings; frozen mailings
+keep them as records. Only the module writes them (`massmail.module_only`). The author of a
+mailing is the account the kernel records as its creator.
 
-The [preparation](operations.md#preparing-a-list-in-portions) of a mailing's list: a part attached
-to the mailing (`@requires(Mailing)`) while the list is read, loaded and checked in portions, or
-while the preparation is in its error state. `loadRecipients` attaches it to every list that does
-not take its short way (more than 25 rows or 256 KiB), and in its error state to a small list with
-a final error. The module alone attaches, writes and detaches it
-(hook `checkPreparing`); the portion that checks the last row detaches it, and so do `cancel` and
-the hourly check at a cancelled mailing. Its attributes start with `prepare` because the filters
-of the type (`needsPrepare`, `readyToPrepare`, `preparing`) name them alone, and none may share
-the name of an attribute of the mailing. The phase of the work follows from `rows`, `loaded` and
-`checkedSeq` of the mailing. Whoever holds `reader`, and the drone's account with `preparer`, reads
-it.
+## `massmail:RecipientList`
+
+A recipient list as taken in by `acceptList`, with the file as its content. Created in the
+caller's identity in the room of the mailing. Frozen when the mailing is approved; deleted with
+its mailing, or when another list replaces it and no other mailing points to it.
 
 | Attribute | Type | Meaning |
 |---|---|---|
-| `prepareSince` | datetime, indexed *(module)* | Since when the preparation is open; set anew by every portion that works and by `prepare`. Older than 60 minutes without error state: the task `prepare_stalled` |
-| `prepareTries` | int?, indexed *(module)* | Tries reported as failed in a row (`failPrepare`); a portion that works empties it |
-| `prepareRetryAfter` | datetime?, indexed *(module)* | The earliest next try after a `retry`: now + 60 s × tries |
-| `prepareError` | string? *(module)* | The last error, `<error_id>: <description>`, at most 2000 characters; it names line numbers and column names, never a value of the list |
-| `prepareStatus` | `failed`?, indexed *(module)* | Empty while the preparation is worked through; `failed` in its error state (a final error of the list, `failPrepare` with `failed`, or the third try), with the task `prepare_failed` |
+| `name` | string | The file name given, else `recipients` |
+| `mailingId` | string, indexed | The mailing it was taken in for |
+| `options` | string? | JSON: the options the list is read with: `format`, `delimiter`, `sheet`, `filename`, `mediaType` |
 
 ## `massmail:Letterhead`
 
@@ -103,53 +102,163 @@ mailing or letterhead and the asset is linked to it.
 | `role` | `asset` \| `attachment` \| `file` | Used by the template (default), attached to every mail, or attached where the row names it |
 | `mailing`, `letterhead` | part of | The owner |
 
-## `massmail:Delivery`
+## `massmail:Preparing`
 
-One row of the list and the check of its mail. It has no content: the message is written by the
-`mail` module when the row is handed over. Rows are fixed once loaded: the hook `checkRow` lets
-only the module's carrier create, change or delete a row, in every state of the mailing
-(`massmail.module_only`). That is needed because a row is a part of its mailing, and on kernel
-0.12 the rights on the mailing reach its rows. Deleting the mailing deletes its rows. A wrong
-value in a row cannot be corrected; the way is a new mailing with a corrected list
-([decisions/0014](../decisions/0014-rows-are-fixed-once-loaded.md)).
+Subtype of a mailing while its list is made into mails, portion by portion (`stepPrepare`). A
+processing type of the kernel: three attempts, failure context `massmail`, failure type
+`massmail:PreparingFailure`; not frozen. `acceptList` and `prepare` attach it, the last portion
+detaches it. A writer of the mailing may detach it to stop the preparation.
 
 | Attribute | Type | Meaning |
 |---|---|---|
-| `mailingId` | string, indexed | The mailing |
-| `line`, `values` | int, JSON | Line in the list and the row (column → value; line breaks in a cell are kept) |
-| `seq` | int, indexed | Order of the row, 1 to `rows` without gaps: rows naming no file first, then by the file they name, within that by line; rows are checked and handed over in this order |
-| `status` | indexed *(module)* | `pending` → `rendered` or `renderFailed`; a row handed over stays `rendered`; `failed` when `mail` refused the row at the hand-over |
-| `renderError`, `warnings` | string? | Why the check failed; what the check noticed |
-| `subject`, `bytes` | | Subject and size of the checked mail, the size as `mail` counts it |
-| `file` | string?, indexed | The per-row attachment (`attachmentColumn`), normalized |
-| `partsHash` | string? | SHA-256 of the parts as checked: subject, recipients, HTML, text, images, attachments, headers |
-| `error` | string? | Why `mail` refused the row at the hand-over: `<error_id>: <description>` |
-| `mailing` | part of | The mailing |
+| `since` | datetime | Since when |
+| `done`, `total` | int? | Rows prepared so far, of how many; `total` is known after the first portion |
+| `errorRows`, `skippedRows` | int? | Rows so far whose mail could not be built, and rows left out by the skip column |
+| `digest` | string? | The running fingerprint of the mails made |
+| `portion`, `runBase` | int? | The portions written in all, and that number when the drone's current run started ([step contract](operations.md#the-step-contract)) |
+| `tx` | string? | Stays empty |
+| `listError` | string? | An error of the list as a whole, `<error_id>: <description>`, without anything of the list's content. While set, the mailing is `prepare_failed` and the filter `readyToPrepare` leaves it out |
 
-The mail itself is a `mail:Mail` of the `mail` module, which names the mailing in `campaign` and
-the row in `campaignKey`; the row keeps no reference to it. A row with `seq` up to the mailing's
-`handedSeq` and status `rendered` is handed over.
+## `massmail:Prepared`
+
+Subtype of a prepared mailing: every row of its list has a mail in the mailbox.
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `at` | datetime | When the preparation ended |
+| `total` | int | Rows of the list |
+| `skippedRows` | int? | Rows left out by the skip column. `total` less `skippedRows` is the number of mails to approve |
+| `errorRows` | int? | Rows whose mail could not be built; above 0 the mailing is `checked_with_errors` |
+| `input` | string | The fingerprint of the inputs the mails were made from (template, mailbox, letterhead, list, assets). When it differs from the inputs now, the mailing is `changed` |
+| `fingerprint` | string | The fingerprint of the prepared mails; the approval names it |
+
+## `massmail:Discarding`
+
+Subtype while the prepared mails are removed (`stepDiscard`). A processing type: three attempts,
+failure type `massmail:DiscardingFailure`; not frozen. `discard` attaches it; a writer of the
+mailing may attach it directly (with `then` and `since`) at a mailing that is not approved.
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `then` | `draft` \| `prepare` \| `delete` | What follows: a draft, a new preparation, or deleting the mailing |
+| `since` | datetime | Since when |
+| `phase` | `cancel` \| `mails` \| `campaign` | The step reached: cancelling the campaign at `mail`, deleting the mails, deleting the campaign |
+| `portion`, `runBase`, `tx` | | As at `Preparing` |
 
 ## `massmail:Approval`
 
 The confirmation that a mailing may be sent, created by `approve` in the approver's identity: the
-right to create it is the right to approve. It refers to its mailing with a plain reference, not
-as a part of it, so that rights on the mailing do not reach the approval. Only the module creates,
-changes or deletes an approval: the hook `checkApproval` lets a new approval stand only together
-with the state `approve` writes at its mailing, and there is one per mailing
-([operations](operations.md#hooks)).
+right to create it is the right to approve, and its creator is the person who approved. It refers
+to its mailing with a plain reference, not as a part of it, so its rights come from its room only
+and it stays as a record when its mailing is deleted. Only the module creates, changes or deletes
+an approval: the hook `checkApproval` lets a new one stand only together with the
+`massmail:Approved` of its mailing that links to it.
 
 | Attribute | Type | Meaning |
 |---|---|---|
 | `mailingId` | string, indexed | The mailing |
 | `count` | int | Number of mails approved |
-| `fingerprint` | string? | `renderedHash` at the time of approval |
-| `at` | datetime | When; equal to the mailing's `approvedAt` |
-| `rowHashes` | string[] | The rows approved, in blocks of 20 by `seq` (block j holds `seq` 20·(j−1)+1 to 20·j, the last one may be shorter): `rowHashes[j−1]` is the SHA-256 (hex) of the canonical JSON of the list `[seq, id, partsHash]` of the rows of block j in `seq` order. `sendBatch` compares every block a package comes from. The status of a row is not part of it |
+| `fingerprint` | string? | The fingerprint of the prepared mails, as `massmail:Prepared` names it; the hand-over checks it |
+| `at` | datetime | When |
 | `mailing` | reference to `massmail:Mailing` | The mailing |
+| `rowHashes` | string[]? | Deprecated (0.3.0 and earlier) |
+
+## `massmail:Approved`
+
+Subtype of an approved mailing. From here on the mailing does not change; it is only stopped,
+resumed and ended.
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `at` | datetime | Since when |
+| `approval` | reference to `massmail:Approval` | The approval of a person |
+
+## `massmail:HandOver`
+
+Subtype while the mails of an approved mailing get their order to send (`stepHandOver`). A
+processing type: three attempts, failure type `massmail:HandOverFailure`; not frozen. `approve`
+attaches it, the last portion detaches it.
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `since` | datetime | Since when |
+| `after` | string? | The id of the last mail of the last portion |
+| `done` | int? | Mails that have the order to send |
+| `portion`, `runBase`, `tx` | | As at `Preparing` |
+
+## `massmail:Stopping`
+
+Subtype of a stopped mailing: its campaign at `mail` is paused. A processing type: three attempts,
+failure type `massmail:StoppingFailure`; not frozen. The author and an approver attach it (`stop`
+or directly), set `final`, and detach it while it is not `final` (`resume` or directly).
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `at` | datetime | Since when |
+| `final` | boolean? | The mailing ends: the mails not yet sent are withdrawn (`stepCancel`) and the mailing is closed. Not undone |
+
+## `massmail:Closed`
+
+Subtype of a closed mailing, with the numbers at the close. Frozen once its closing task is done.
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `at` | datetime | When |
+| `reason` | `sent` \| `ended` | All mails are out, or the mailing was stopped for good |
+| `mails` | int? | Mails of the mailing, placeholders included |
+| `handed` | int? | Mails that carry or carried the order to send |
+| `sent`, `failed`, `cancelled` | int? | By the outcome in the send log of `mail`: `sent`, `failed`, `withdrawn` |
+| `skippedRows`, `errorRows` | int? | Placeholder mails: rows skipped, rows with an error |
+| `migrated` | boolean? | Closed by the upgrade from an older version |
+
+## `massmail:Progress`
+
+An object of its own per mailing, outside the state: the progress of the last work, written with
+every portion. Only the module writes it.
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `mailingId` | string, indexed | The mailing |
+| `job` | `prepare` \| `discard` \| `handover` | The work |
+| `done`, `total` | int, int? | How far |
+| `at` | datetime | When the last portion was written |
+
+## `massmail:Recipient`
+
+Subtype of a `mail:Mail` (`@requires(Mail)`): the row of a list the mail was made from. The module
+creates the mail with `mail:compose` (`campaign` the id of the mailing, `campaignKey` the line) and
+attaches this part. Only the module writes it (hook `checkRecipient`). The same hook lets only the
+module attach `mail:SendOrder` to such a mail, and nobody `mail:DepositOrder`.
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `mailingId` | string, indexed | The mailing |
+| `line` | int, indexed | The line of the row in the list; one mail per line and mailing |
+| `values` | string? | JSON: the values of the row, only the columns the mail uses |
+| `partsHash` | string? | The fingerprint of everything the mail is made of |
+| `warnings` | string? | JSON: what the build noticed |
+| `skipped` | string? | `column`: the skip column left the row out. A placeholder mail without recipients, never handed over |
+| `error` | string? | `<error_id>: <description>`: the mail could not be built. A placeholder mail without recipients, never handed over |
+
+The state of sending is at the mail itself: the order `mail:SendOrder` while it waits, and the
+send log of `mail` afterwards.
+
+## `massmail:Delivery` (deprecated)
+
+A row of a mailing of version 0.3.0 and earlier: the row and the result of checking its mail. It
+is no longer written. Frozen mailings of older versions keep their rows as records; the upgrade
+deletes the rows of drafts.
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `mailingId` | string, indexed | The mailing |
+| `line`, `values` | int, JSON | Line in the list and the row |
+| `seq` | int, indexed | Order of the row in the older version |
+| `status` | indexed | `pending`, `rendered`, `renderFailed` or `failed` |
+| `renderError`, `warnings`, `subject`, `bytes`, `file`, `partsHash`, `error` | | The result of the check and of the hand-over in the older version |
+| `mailing` | part of | The mailing |
 
 ## Removed: `massmail:Event`
 
-The type of the provider's reports is gone, with `recordEvent`, the profile `eventSink` and the
-filters `bounced` and `complained`. The separate module `mail-ses` records the provider's reports
-with a type of its own, which refers to the `mail:Mail` instead of a row.
+The type of the provider's reports is gone since 0.2.0. The separate module `mail-ses` records the
+provider's reports with a type of its own, which refers to the `mail:Mail`.

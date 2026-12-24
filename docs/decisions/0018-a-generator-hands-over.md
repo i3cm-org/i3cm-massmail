@@ -1,6 +1,6 @@
 # 0018 — A generator hands over, and removes itself
 
-- Status: accepted
+- Status: superseded by [0027](0027-prepared-mails-live-at-mail.md)
 - Date: 2026-12-20
 
 ## Context

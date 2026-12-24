@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+The module prepares finished mails at the module `mail` and hands them over by an order on each
+mail; the state of a mailing is no attribute any more but the subtypes attached to it. Requires
+kernel 0.13.0 (pre-releases of 0.13.0 count), `mail` with `compose` of a finished message,
+`mail:SendOrder` and the campaign operations (`pauseCampaign`, `resumeCampaign`,
+`cancelCampaign`, `deleteCampaign`), `tasks`, and the operations drone of
+[i3cm-drones](https://github.com/i3cm-org/i3cm-drones) for every list of more than 25 rows and
+for every hand-over. The details are in
+[the breaking changes](docs/developer/operations.md#breaking-changes-against-030).
+
+### Breaking
+
+1. The recipient list is an object of its own, `massmail:RecipientList`, linked from the mailing
+   (`list`). `acceptList` takes it in (`loadRecipients` stays as another name for it) and answers
+   `{mailing, list, state, prepared}`.
+2. The preparation makes one mail per row at `mail` (`mail:compose` with the finished message,
+   `campaign` the mailing, `campaignKey` the line), carrying the subtype `massmail:Recipient`.
+   `massmail:Delivery` is no longer written; it stays for frozen mailings of older versions.
+3. The state of a mailing follows from its subtypes `massmail:Preparing`, `Prepared`,
+   `Discarding`, `Approved`, `HandOver`, `Stopping` and `Closed`. `status`, `rows`,
+   `checkedSeq`, `handedSeq`, `generator` and the other state attributes are deprecated, written
+   by the module only, and emptied at open mailings by the upgrade.
+4. `approve` attaches `Approved` and `HandOver`; the operations drone hands the mails over
+   (`stepHandOver`) by attaching `mail:SendOrder`. There is no generator and no call of
+   `mail:sendRendered` any more. `approve` takes no `autoSend`.
+5. `stop`, `resume` and `stepCancel` replace `cancel`: stopping is the subtype `Stopping`, which
+   pauses the campaign at `mail`; with `final` the drone withdraws the mails not yet sent in
+   sections and the mailing is closed. `sendBatch`, `cancel`, `acknowledge` and `renderBatch`
+   answer `massmail.unknown_operation`.
+6. `discard` (or attaching `Discarding`) removes prepared mails again, then leaves a draft,
+   prepares anew or deletes the mailing. A mailing with prepared mails is not deleted directly
+   (`massmail.has_deliveries`).
+7. Errors of the list as a whole stand at `Preparing.listError` and give the author the task
+   `fix_list`. Failed work is counted by the kernel (`<Type>Failure`), not by the module; it
+   gives no task. `failPrepare` and the new `failStep` count nothing and answer
+   `{rolledBack: false}`.
+8. Tasks: `fix_list`, `fix_rows`, `prepare_again`, `approve`, `closed`. They follow the state
+   through an object hook; a transaction hook checks that the task fits the state.
+9. New profile `handover` (operations drone: hand-over and ending); `preparer` also covers
+   discarding. `author` and `approver` may stop, resume and end. The approver needs no right to
+   send at `mail` any more.
+10. A closed mailing is frozen once its closing task is done.
+11. `minKernel` 0.13.0; the component uses the module interface 0.12.0.
+
+### Added
+
+- `progress` shows `state`, the subtypes with their numbers, the progress of the last work
+  (`massmail:Progress`) and the task.
+- The schedule `watch` closes mailings whose mails are all out, freezes closed ones after their
+  task, and brings tasks in step after changes no hook sees (a new version of the letterhead).
+- The lifecycle hook `upgradeStock` brings mailings of 0.3.0 and earlier into this form.
+
+### Known limits of this version
+
+- The preparation and the hand-over run portion by portion, each portion one order: prepared
+  mails are visible at `mail` before the preparation is complete, and a hand-over stopped in the
+  middle has handed over the portions before. One transaction over all portions follows when the
+  kernel gives module code a transaction of its own.
+- Module code cannot yet report a failure to the kernel (`fail`): a step that fails for good
+  answers an error with `params.final`.
+- The numbers of a mailing are counted by reading its mails page by page.
+- The kernel does not check the version of `mail`: the module needs one with `compose` of a
+  finished message, `mail:SendOrder` and the campaign operations.
+
 ## 0.3.0
 
 A list is taken in with one call and prepared in portions by the operations drone of

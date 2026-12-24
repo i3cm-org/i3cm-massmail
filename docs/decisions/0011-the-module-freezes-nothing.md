@@ -1,6 +1,6 @@
 # 0011 — The module freezes nothing
 
-- Status: accepted (built)
+- Status: superseded by [0030](0030-a-closed-mailing-is-frozen.md)
 - Date: 2026-12-06
 
 ## Context

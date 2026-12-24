@@ -1,6 +1,6 @@
 # 0005 — A thin layer over the mail module
 
-- Status: accepted (built: the own queue is gone, and the mails are handed over through `mail:sendRendered`)
+- Status: accepted; `mail:sendRendered` and the packages of point 2 are superseded by [0027](0027-prepared-mails-live-at-mail.md), the cancelling of point 3 by [0029](0029-stopping-is-a-subtype.md)
 - Date: 2026-12-05
 
 ## Context

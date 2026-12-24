@@ -1,6 +1,6 @@
 # 0021 — One hourly check, no schedule per mailing
 
-- Status: accepted
+- Status: accepted (point 1); what the check does (points 2 to 6) is superseded by [0028](0028-tasks-from-an-object-hook-checked-by-a-transaction-hook.md) and [0030](0030-a-closed-mailing-is-frozen.md)
 - Date: 2026-12-20
 
 ## Context
