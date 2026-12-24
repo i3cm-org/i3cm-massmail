@@ -3,8 +3,8 @@
 //!
 //! - an approved mailing whose hand-over is done and none of whose mails still carries the order
 //!   to send (`mail:SendOrder`) is closed (`massmail:Closed`, reason `sent`, with its numbers);
-//! - a closed mailing gets its closing task, and once that task is done, the task is detached and
-//!   the mailing frozen;
+//! - a closed mailing gets its closing task, and once the author confirmed it (`confirmClose`) the
+//!   mailing is frozen;
 //! - a prepared mailing that is not approved, and one with an error of its list, get the task that
 //!   fits their state now: a change of the letterhead or of an asset makes a checked mailing
 //!   "changed" without any write on the mailing itself.
@@ -111,12 +111,11 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
             // closed mailings: the closing task, then the freeze
             State::Closed => {
-                if task::closing_done(&view) {
+                if task::confirmed(&view) {
                     let mut ops = Vec::new();
-                    if !refs(&view, "assignees").is_empty() {
-                        ops.push(json!({ "op": "unlink", "id": id, "end": "assignees" }));
+                    if task::held(&view).is_some_and(|(a, _)| task::is_own(&a)) {
+                        ops.extend(task::detach_ops(id, &view));
                     }
-                    ops.push(json!({ "op": "detach", "id": id, "type": task::TASK }));
                     ops.push(json!({ "op": "freeze", "id": id }));
                     crate::mailing::order_expecting(
                         host,

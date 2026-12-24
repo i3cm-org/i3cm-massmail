@@ -808,14 +808,40 @@ fn a_mailing_whose_mails_are_out_is_closed_and_frozen_after_its_task() {
     );
     h.run_as_system("watch", &json!({})).unwrap();
     assert!(h.view(&id).unwrap()["frozen"] == json!(false));
-    h.client_order(
-        json!([{ "op": "update", "id": id, "types": { task::TASK: { "status": "done" } } }]),
-    )
-    .unwrap();
+    // a task with a role is never set done: the author confirms the closing
+    let e = h
+        .client_order(
+            json!([{ "op": "update", "id": id, "types": { task::TASK: { "status": "done" } } }]),
+        )
+        .unwrap_err();
+    assert_eq!(err_id(&e), "tasks.status_reserved");
+    h.as_("acct-other");
+    h.deny("acct-other", &format!("write@{MAILING}"));
+    let e = h.run("confirmClose", &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "rights.denied");
+    h.as_("acct-author");
+    let r = h.run("confirmClose", &json!({ "id": id })).unwrap();
+    assert_eq!(r["closedBy"], json!("acct-author"));
+    assert!(!h.carries(&id, task::TASK));
+    assert_eq!(h.attrs(&id, CLOSED)["closedBy"], json!("acct-author"));
+    assert!(h.attrs(&id, CLOSED)["closedAt"].is_string());
+    // no new task, and watch freezes the mailing
+    assert_eq!(task_of(&h, &id), None);
     let r = h.run_as_system("watch", &json!({})).unwrap();
     assert_eq!(r["frozen"], 1);
     assert!(h.view(&id).unwrap()["frozen"] == json!(true));
     assert!(!h.carries(&id, task::TASK));
+    // confirming again answers as it is
+    let again = h.run("confirmClose", &json!({ "id": id })).unwrap();
+    assert_eq!(again["closedBy"], json!("acct-author"));
+}
+
+#[test]
+fn only_a_closed_mailing_is_confirmed() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    let e = h.run("confirmClose", &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.not_closed");
 }
 
 #[test]

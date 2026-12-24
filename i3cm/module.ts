@@ -110,6 +110,7 @@ export const filters: Record<string, FilterDef> = {
  * - `discard`, `stepDiscard`: removing prepared mails again;
  * - `approve`, `stepHandOver`, `failStep`: the approval of a person and the hand-over to `mail`;
  * - `stop`, `resume`, `stepCancel`: pausing, resuming and ending at `mail`;
+ * - `confirmClose`: the author confirms the closing task of a closed mailing;
  * - `watch`: the hourly schedule; `upgradeStock`: the lifecycle hook of an upgrade;
  * - the operations of the hooks below (`hookOnly`).
  * `renderBatch`, `sendBatch`, `cancel` and `acknowledge` are gone and answer
@@ -132,6 +133,7 @@ export const operations: OperationDef[] = [
   { name: "stop", impersonates: ["system"] },
   { name: "resume", impersonates: ["system"] },
   { name: "stepCancel", impersonates: ["system"] },
+  { name: "confirmClose", impersonates: ["system"] },
   { name: "watch", impersonates: ["system"] },
   { name: "upgradeStock", impersonates: ["system"], hookOnly: true },
   { name: "renderBatch" },

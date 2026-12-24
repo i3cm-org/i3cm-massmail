@@ -24,8 +24,10 @@
 //! run no hook of the mailing (`stepPrepare` writing an error of the list) call [`sync`] themselves,
 //! and the schedule `watch` repairs what changed without a hook (a new version of the
 //! letterhead). A change of the kind keeps the task and writes `role`, `subject`, `status` and
-//! `assignees` directly. A task with another role is someone else's and is left alone. The closing
-//! task, once done, stays until `watch` detaches it and freezes the mailing.
+//! `assignees` directly. A task with another role is someone else's and is left alone. A task with a
+//! role is never set `done` or `cancelled` (the module `tasks` refuses it): the module ends it by
+//! detaching it. The closing task ends when the author confirms it with `confirmClose`; `watch`
+//! freezes the mailing afterwards.
 //!
 //! **Who checks.** The transaction hook `checkTask` refuses an order that leaves a mailing with a
 //! task that does not fit its state ([`fits`]); "changed" and "checked" count as one there,
@@ -114,6 +116,8 @@ pub fn wanted(view: &Value, s: State) -> Option<Wanted> {
         {
             return None;
         }
+        // a closing the author confirmed (`confirmClose`) wants no task any more
+        State::Closed if confirmed(view) => return None,
         State::Closed => {
             let reason = part(view, CLOSED)
                 .and_then(|a| attr_str(a, "reason"))
@@ -162,13 +166,66 @@ pub fn shown(view: &Value) -> Option<Value> {
     }))
 }
 
-/// Whether the closing task of a closed mailing is done.
-pub fn closing_done(view: &Value) -> bool {
-    held(view).is_some_and(|(a, _)| {
-        is_own(&a)
-            && kind_of(&a) == "closed"
-            && attr_str(&a, "status").is_some_and(|s| STATUS_CLOSED.contains(&s.as_str()))
-    })
+/// Whether the closing of a closed mailing is confirmed (`Closed.closedAt`, by `confirmClose`).
+pub fn confirmed(view: &Value) -> bool {
+    part(view, CLOSED).is_some_and(|a| attr_str(a, "closedAt").is_some_and(|s| !s.is_empty()))
+}
+
+/// The ends of a task the module unlinks before it detaches the task.
+const TASK_ENDS: [&str; 4] = ["assignees", "escalateTo", "concerns", "editor"];
+
+/// The operations that detach the task of an object: every end of it unlinked first.
+pub(crate) fn detach_ops(id: &str, view: &Value) -> Vec<Value> {
+    let mut ops: Vec<Value> = TASK_ENDS
+        .iter()
+        .filter(|e| !refs(view, e).is_empty())
+        .map(|e| json!({ "op": "unlink", "id": id, "end": e }))
+        .collect();
+    ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
+    ops
+}
+
+/// `confirmClose {id}`: the author confirms the closing task of a closed mailing. The caller is
+/// one of the task's `assignees` or may write the mailing (profile `author`); others get
+/// `rights.denied`. The module unlinks the ends of the task, detaches it and writes
+/// `Closed.closedAt` and `closedBy`; `watch` freezes the mailing afterwards. A mailing that is not
+/// closed answers `massmail.not_closed`; one confirmed already answers as it is. Answers
+/// `{mailing, closedAt, closedBy}`.
+pub fn confirm_close(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = id_param(params, "give the id of the mailing")?;
+    let view = host
+        .get(&id)
+        .map_err(|_| crate::mailing::not_a_mailing(&id))?;
+    if !has(&view, MAILING) {
+        return Err(crate::mailing::not_a_mailing(&id));
+    }
+    let me = host.me();
+    let sys = host.get_as_system(&id)?;
+    let assigned = held(&sys).is_some_and(|(a, who)| is_own(&a) && who.contains(&me));
+    if !assigned && !host.may(&id, &format!("write@{MAILING}"))? {
+        return Err(crate::mailing::denied(&id));
+    }
+    if state::state(&sys, None) != State::Closed {
+        return Err(error(
+            "massmail.not_closed",
+            "only a closed mailing is confirmed",
+            json!({ "id": id, "state": state::state(&sys, None).key(), "hint": "wait until the mailing is closed" }),
+        ));
+    }
+    if confirmed(&sys) {
+        let c = part(&sys, CLOSED).cloned().unwrap_or_default();
+        return Ok(
+            json!({ "mailing": id, "closedAt": c.get("closedAt"), "closedBy": c.get("closedBy") }),
+        );
+    }
+    let at = stamp(host.now());
+    let mut ops = Vec::new();
+    if held(&sys).is_some_and(|(a, _)| is_own(&a)) {
+        ops.extend(detach_ops(&id, &sys));
+    }
+    ops.push(json!({ "op": "update", "id": id, "types": { CLOSED: { "closedAt": at, "closedBy": me } } }));
+    crate::mailing::order_expecting(host, &id, &crate::mailing::version_of(&sys), ops)?;
+    Ok(json!({ "mailing": id, "closedAt": at, "closedBy": me }))
 }
 
 fn link_ops(id: &str, accounts: &[String]) -> Vec<Value> {
@@ -190,18 +247,11 @@ pub fn plan(id: &str, view: &Value, w: Option<&Wanted>) -> Vec<Value> {
         }
         // someone else's task: never written, and none of the module's beside it
         (Some((a, _)), _) if !is_own(&a) => vec![],
-        (Some((_, assignees)), None) => {
-            let mut ops = Vec::new();
-            if !assignees.is_empty() {
-                ops.push(json!({ "op": "unlink", "id": id, "end": "assignees" }));
-            }
-            ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
-            ops
-        }
+        (Some(_), None) => detach_ops(id, view),
         (Some((a, assignees)), Some(w)) => {
             let kind = kind_of(&a);
             let status = attr_str(&a, "status").unwrap_or_default();
-            // a done closing task stays as it is, for `watch` to freeze the mailing
+            // the closing task stays as it is until the author confirms it
             if w.kind == "closed" && kind == "closed" {
                 return vec![];
             }

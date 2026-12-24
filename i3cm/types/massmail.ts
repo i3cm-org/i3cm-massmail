@@ -250,7 +250,9 @@ export class Stopping {
 /**
  * A closed mailing: `reason` `sent` (all mails out) or `ended` (stopped for good), at `at`, with
  * the numbers then: `mails`, `handed`, `sent`, `failed`, `cancelled`, `skippedRows`, `errorRows`.
- * `migrated`: closed by the upgrade from an older version. Frozen once its closing task is done.
+ * `migrated`: closed by the upgrade from an older version. `closedAt` and `closedBy` (an account
+ * id): when and by whom the author confirmed the closing task (`confirmClose`); the schedule
+ * freezes the mailing afterwards.
  */
 @ns("massmail")
 @requires(Mailing)
@@ -265,6 +267,8 @@ export class Closed {
   skippedRows?: Int;
   errorRows?: Int;
   migrated?: boolean;
+  closedAt?: DateTime;
+  closedBy?: string;
 }
 
 /**

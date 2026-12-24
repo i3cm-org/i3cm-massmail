@@ -53,13 +53,10 @@ fn remove_generator(host: &dyn Host, a: &Map<String, Value>) -> Result<(), Strin
 /// The operations that detach a task of the module and a preparation of the older version.
 fn detach_old(view: &Value, id: &str) -> Vec<Value> {
     let mut ops = Vec::new();
-    if let Some((a, assignees)) = task::held(view)
+    if let Some((a, _)) = task::held(view)
         && task::is_own(&a)
     {
-        if !assignees.is_empty() {
-            ops.push(json!({ "op": "unlink", "id": id, "end": "assignees" }));
-        }
-        ops.push(json!({ "op": "detach", "id": id, "type": task::TASK }));
+        ops.extend(task::detach_ops(id, view));
     }
     if has(view, PREPARING) {
         ops.push(json!({ "op": "detach", "id": id, "type": PREPARING }));

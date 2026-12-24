@@ -27,7 +27,9 @@
 //!   `mail.campaign_paused` (given with [`Fake::answer`]). [`Fake::send_all`] plays the sending
 //!   drone: every mail with `mail:SendOrder` whose campaign is not paused is sent.
 //! - **tasks:** one task per object (a second attach is `type.already_attached`), a status of
-//!   `open`, `done`, `cancelled`.
+//!   `open`, `done`, `cancelled`; a task with a `role` is never set `done` or `cancelled`
+//!   (`tasks.status_reserved`), and is not detached while `assignees` are linked
+//!   (`reference.type_lost`).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -735,9 +737,48 @@ impl Fake {
         Ok(Value::Object(refs))
     }
 
+    /// The rules of `tasks` the fake keeps: a task with a role is never set `done` or `cancelled`.
+    fn task_rules(&self, kind: &str, id: &str, op: &Value) -> Result<(), String> {
+        let values = match kind {
+            "attach" if op["type"] == json!(crate::task::TASK) => op.get("values").cloned(),
+            "update" => op
+                .pointer(&format!("/types/{}", crate::task::TASK))
+                .cloned(),
+            _ => None,
+        };
+        let Some(Value::Object(v)) = values else {
+            return Ok(());
+        };
+        let before = self
+            .k
+            .borrow()
+            .objects
+            .get(id)
+            .and_then(|o| o.parts.get(crate::task::TASK).cloned())
+            .unwrap_or_default();
+        let get = |k: &str| {
+            v.get(k)
+                .or_else(|| before.get(k))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let status = get("status");
+        if !get("role").is_empty() && ["done", "cancelled"].contains(&status.as_str()) {
+            return Err(kerr(
+                "tasks.status_reserved",
+                422,
+                "a task with a role ends when its module detaches it",
+                json!({ "id": id, "status": status }),
+            ));
+        }
+        Ok(())
+    }
+
     fn apply_op(&self, op: &Value) -> Result<Option<(String, String)>, String> {
         let kind = op["op"].as_str().unwrap_or_default();
         let id = op["id"].as_str().unwrap_or_default().to_string();
+        self.task_rules(kind, &id, op)?;
         match kind {
             "create" => {
                 let types = op["types"].as_object().cloned().unwrap_or_default();
@@ -943,6 +984,15 @@ impl Fake {
                         409,
                         "the type is not attached",
                         json!({ "id": id, "type": t }),
+                    ));
+                }
+                if t == crate::task::TASK && o.refs.get("assignees").is_some_and(|l| !l.is_empty())
+                {
+                    return Err(kerr(
+                        "reference.type_lost",
+                        409,
+                        "an end of the type is still linked",
+                        json!({ "id": id, "type": t, "end": "assignees" }),
                     ));
                 }
                 let all: Vec<String> = o.parts.keys().cloned().collect();
