@@ -24,8 +24,9 @@
 //!   differ from the To or Cc of the original; the
 //!   original as content, linked to its `mail:Campaign`, created with the first mail),
 //!   `pauseCampaign`, `resumeCampaign`, `cancelCampaign` (in sections of [`Fake::cancel_section`]
-//!   mails: the order to send is withdrawn and the mail stays in the send window), `deleteCampaign`
-//!   (releases the withdrawn mails of the send window first, 50 per call, answering `more`; then
+//!   mails: the order to send is detached and the send log says `withdrawn`), `deleteCampaign`
+//!   (releases the mails of older versions still in the send window, `inWindow`, first, 50 per
+//!   call, answering `more`; then
 //!   `mail.campaign_in_use` while open mails of it exist) and the errors
 //!   `mail.campaign_cancelled`, `mail.campaign_busy`, `mail.campaign_paused` (given with [`Fake::answer`]). [`Fake::send_all`] plays the sending
 //!   drone: every mail with `mail:SendOrder` whose campaign is not paused is sent.
@@ -1387,6 +1388,7 @@ impl Fake {
         let mut ops = vec![
             json!({ "op": "create", "ref": "m", "room": MAIL_ROOM, "types": { MAIL: {
                 "campaign": campaign, "campaignKey": key, "campaignSlot": slot, "title": "(no subject)",
+                "queueMailbox": mailbox,
                 "envelope": envelope } } }),
             json!({ "op": "link", "reference": "mail:Mail.campaignRef", "from": "m", "to": c }),
         ];
@@ -1431,10 +1433,7 @@ impl Fake {
             .collect();
         let n = (*self.cancel_section.borrow()).min(open.len());
         for m in &open[..n] {
-            let mut ops = vec![
-                json!({ "op": "detach", "id": m, "type": SEND_ORDER }),
-                json!({ "op": "update", "id": m, "types": { MAIL: { "inWindow": true } } }),
-            ];
+            let mut ops = vec![json!({ "op": "detach", "id": m, "type": SEND_ORDER })];
             ops.push(if self.carries(m, SEND_LOG) {
                 json!({ "op": "update", "id": m, "types": { SEND_LOG: { "outcome": "withdrawn" } } })
             } else {

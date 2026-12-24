@@ -7,12 +7,15 @@
 //! 1. `cancel`: `mail:cancelCampaign` until it answers `more: false` (nothing of an unapproved
 //!    mailing is queued, so this is one call as a rule);
 //! 2. `release`: while mails of the mailing are still counted in the send window of their mailbox
-//!    (`mail:Mail.inWindow`), `mail:deleteCampaign` until it answers `more: false`: it releases
+//!    (`mail:Mail.inWindow`, only mails queued by older versions of `mail`), `mail:deleteCampaign`
+//!    until it answers `more: false`: it releases
 //!    them. The module asks first, since a call `mail` refuses (`mail.campaign_in_use` while the
 //!    prepared mails are there) fails the whole step;
 //! 3. `mails`: the mails of the mailing (those carrying `massmail:Recipient`) are deleted, a
 //!    portion of [`PORTION`] per call;
-//! 4. `campaign`: `mail:deleteCampaign` until it answers `more: false`; the campaign is gone then;
+//! 4. `campaign`: once no mail of the campaign from the mailbox is open any more (asked first; else
+//!    `massmail.campaign_open`, and the drone tries again later), `mail:deleteCampaign` until it
+//!    answers `more: false`; the campaign is gone then;
 //! 5. then `Prepared` and `Discarding` are detached, and `then` is done: `draft` leaves a draft,
 //!    `prepare` attaches `Preparing`, `delete` deletes the mailing (its list and progress go with
 //!    it, see the hook `onDeleted`).
@@ -153,6 +156,13 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         phase = "campaign".into();
     }
+    if phase == "campaign" && !campaign_deletable(host, &m.mailbox, &m.id)? {
+        return Err(error(
+            "massmail.campaign_open",
+            "mails of the campaign are still open at mail",
+            json!({ "id": m.id, "hint": "the step is tried again later; mails of the campaign that are neither sent nor withdrawn keep it" }),
+        ));
+    }
     if phase == "campaign" && more(&delete_campaign()?) {
         order_expecting(host, &m.id, &version, vec![set_phase("campaign")])?;
         return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "campaign" }));
@@ -177,6 +187,27 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     order_expecting(host, &m.id, &version, ops)?;
     Ok(json!({ "more": false, "tx": "", "portion": n, "phase": "done", "then": then }))
+}
+
+/// Whether `mail:deleteCampaign` will delete the campaign: no mail of it from the mailbox is still
+/// open (neither frozen nor withdrawn). Asked first, since a refused call fails the whole step.
+/// Once `mail` answers `mail:deleteCampaign {probe: true}` (never refused, with `deletable`), that
+/// answer replaces this query.
+fn campaign_deletable(host: &dyn Host, mailbox: &str, id: &str) -> Result<bool, String> {
+    let w = format!("campaign = '{id}' and queueMailbox = '{mailbox}' and _frozen = false");
+    let Some(mails) = all_as_system(host, MAIL, &w, crate::mailing::MAX_ROWS * 2)? else {
+        return Ok(false);
+    };
+    Ok(mails.iter().all(|v| {
+        part(v, SEND_LOG)
+            .and_then(|l| attr_str(l, "outcome"))
+            .as_deref()
+            == Some("withdrawn")
+            || part(v, MAIL)
+                .and_then(|a| attr_str(a, "sendStatus"))
+                .as_deref()
+                == Some("cancelled")
+    }))
 }
 
 /// Whether mails of the mailing are still counted in the send window of their mailbox.

@@ -27,6 +27,8 @@ export class Mail {
   campaignRef?: Ref<Campaign, "mails">;
   @indexed campaignKey?: string;
   @indexed campaignSlot?: string;
+  @indexed queueMailbox?: string;
+  @indexed sendStatus?: string;
   inWindow?: boolean;
 }
 

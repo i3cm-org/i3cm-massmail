@@ -1775,3 +1775,44 @@ fn the_task_goes_also_with_ends_the_carrier_cannot_read() {
     h.run("confirmClose", &json!({ "id": id })).unwrap();
     assert!(!h.carries(&id, task::TASK));
 }
+
+#[test]
+fn the_campaign_is_deleted_only_when_no_mail_of_it_is_open() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    // a mail of the campaign that is not one of the prepared mails, still open at mail
+    h.put(
+        "mx",
+        "r-mail",
+        MAIL,
+        json!({ "campaign": id, "queueMailbox": "mb1" }),
+    );
+    h.run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap();
+    h.as_("acct-drone");
+    let e = loop {
+        match h.run("stepDiscard", &json!({ "id": id })) {
+            Ok(r) if r["more"] == json!(true) => continue,
+            Ok(r) => panic!("{r}"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(err_id(&e), "massmail.campaign_open");
+    assert_eq!(h.attrs(&id, DISCARDING)["phase"], json!("mails"));
+    assert!(recipients_of(&h, &id).is_empty());
+    let before = h.calls_of("mail:deleteCampaign").len();
+    // once it is withdrawn, the campaign goes
+    h.edit("mx", |o| {
+        o.parts.insert(
+            SEND_LOG.into(),
+            json!({ "outcome": "withdrawn" })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+    });
+    while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    assert_eq!(h.calls_of("mail:deleteCampaign").len(), before + 1);
+    assert!(h.of_type(CAMPAIGN).is_empty());
+    assert_eq!(state_of(&h, &id), "draft");
+}
