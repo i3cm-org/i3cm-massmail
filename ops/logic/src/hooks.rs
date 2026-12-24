@@ -432,6 +432,7 @@ pub(crate) struct Changed {
     pub id: String,
     pub kinds: Vec<String>,
     pub deleted: bool,
+    pub attached: Vec<String>,
 }
 
 pub(crate) fn changed(params: &Value) -> Vec<Changed> {
@@ -457,6 +458,16 @@ pub(crate) fn changed(params: &Value) -> Vec<Changed> {
                         })
                         .unwrap_or_default(),
                     deleted: c.get("deleted").and_then(Value::as_bool) == Some(true),
+                    attached: c
+                        .get("attached")
+                        .and_then(Value::as_array)
+                        .map(|k| {
+                            k.iter()
+                                .filter_map(Value::as_str)
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 })
                 .collect()
         })
@@ -487,11 +498,16 @@ pub fn check_task(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// `checkDeliveries` (transaction, `massmail:Recipient` created or attached): no line of a list
-/// has two mails.
+/// has two mails. Only mails created in the order, or with `massmail:Recipient` attached in it,
+/// count; a mail of a mailing that got another type (its order to send, its log) does not.
 pub fn check_deliveries(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let mut mailings = BTreeSet::new();
     for c in changed(params) {
-        if c.deleted || !c.kinds.iter().any(|k| k == "create" || k == "attach") {
+        // only mails that got their row now: created with it, or with it attached (not a mail
+        // that got its order to send or its log)
+        let new_row =
+            c.kinds.iter().any(|k| k == "create") || c.attached.iter().any(|t| t == RECIPIENT);
+        if c.deleted || !new_row {
             continue;
         }
         if let Ok(v) = host.get_as_system(&c.id)

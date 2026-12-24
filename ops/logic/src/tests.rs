@@ -1122,6 +1122,43 @@ fn discarding_attached_directly_during_preparation_ends_it_then_prepare() {
 }
 
 #[test]
+fn the_check_of_the_mails_looks_only_at_mails_that_got_their_row() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    let mail = recipients_of(&h, &id)[0].clone();
+    // a wrong count shows only when the check runs
+    h.edit(&id, |o| {
+        o.parts
+            .get_mut(PREPARED)
+            .unwrap()
+            .insert("total".into(), json!(9));
+    });
+    let entry = |kinds: Value, attached: Value| {
+        json!({ "phase": "transaction", "type": RECIPIENT, "changed": [
+            { "id": mail, "kinds": kinds, "deleted": false, "attached": attached, "detached": [], "by": "acct-drone" } ] })
+    };
+    h.run_as_system(
+        "checkDeliveries",
+        &entry(json!(["attach"]), json!([SEND_ORDER])),
+    )
+    .unwrap();
+    h.run_as_system(
+        "checkDeliveries",
+        &entry(json!(["attach"]), json!([SEND_LOG])),
+    )
+    .unwrap();
+    for (k, a) in [
+        (json!(["attach"]), json!([RECIPIENT])),
+        (json!(["create"]), json!([])),
+    ] {
+        let e = h
+            .run_as_system("checkDeliveries", &entry(k, a))
+            .unwrap_err();
+        assert_eq!(err_id(&e), "massmail.mails_mismatch");
+    }
+}
+
+#[test]
 fn a_prepared_mailing_has_as_many_mails_as_rows() {
     let h = Fake::new();
     let id = prepared(&h, &mailing_params(), &list_of(3));
