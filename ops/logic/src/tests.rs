@@ -910,6 +910,78 @@ fn transaction_hooks_only_read() {
 
 // ---------- discarding ----------
 
+/// The author attaches `Discarding` directly while the preparation is half done.
+fn discard_directly_while_preparing(h: &Fake, then: &str) -> String {
+    let id = new_mailing(h, &mailing_params());
+    accept(h, &id, &list_of(60)).unwrap();
+    h.as_("acct-drone");
+    h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    assert_eq!(recipients_of(h, &id).len(), 25);
+    h.as_("acct-author");
+    let e = h
+        .client_order(json!([{ "op": "attach", "id": id, "type": DISCARDING,
+            "values": { "then": then, "phase": "campaign", "portion": 7 } }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+    h.client_order(
+        json!([{ "op": "attach", "id": id, "type": DISCARDING, "values": { "then": then } }]),
+    )
+    .unwrap();
+    assert!(!h.carries(&id, PREPARING));
+    assert_eq!(h.attrs(&id, DISCARDING)["phase"], json!("cancel"));
+    h.as_("acct-drone");
+    assert_eq!(
+        h.run("stepPrepare", &json!({ "id": id })).unwrap()["more"],
+        json!(false)
+    );
+    while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    h.as_("acct-author");
+    assert!(recipients_of(h, &id).is_empty());
+    id
+}
+
+#[test]
+fn discarding_attached_directly_during_preparation_ends_it_then_draft() {
+    let h = Fake::new();
+    let id = discard_directly_while_preparing(&h, "draft");
+    assert!(!h.carries(&id, PREPARING));
+    assert!(!h.carries(&id, DISCARDING));
+    assert_eq!(state_of(&h, &id), "draft");
+    h.as_("acct-drone");
+    assert_eq!(
+        h.run("stepPrepare", &json!({ "id": id })).unwrap()["more"],
+        json!(false)
+    );
+    assert!(recipients_of(&h, &id).is_empty());
+}
+
+#[test]
+fn discarding_attached_directly_during_preparation_ends_it_then_prepare() {
+    let h = Fake::new();
+    let id = discard_directly_while_preparing(&h, "prepare");
+    assert_eq!(state_of(&h, &id), "preparing");
+    assert_eq!(h.attrs(&id, PREPARING)["done"], json!(0));
+    prepare_all(&h, &id);
+    assert_eq!(state_of(&h, &id), "checked");
+    assert_eq!(h.attrs(&id, PREPARED)["total"], json!(60));
+    assert_eq!(recipients_of(&h, &id).len(), 60);
+}
+
+#[test]
+fn a_prepared_mailing_has_as_many_mails_as_rows() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    h.put("mx", "r-mail", MAIL, json!({ "campaign": id }));
+    let e = h
+        .job(|| {
+            h.order_as_system(&json!([{ "op": "attach", "id": "mx", "type": RECIPIENT,
+                "values": { "mailingId": id, "line": 99 } }]))
+        })
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.count_mismatch");
+    assert_eq!(err_params(&e)["mails"], json!(4));
+}
+
 #[test]
 fn discarding_with_delete_takes_list_progress_and_campaign() {
     let h = Fake::new();

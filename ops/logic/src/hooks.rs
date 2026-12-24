@@ -10,7 +10,8 @@
 //!   `then: "delete"`), an approved one never.
 //! - `checkModuleOnly`: the subtypes of the state are attached, changed and detached by the module
 //!   only, with these exceptions: a writer of the mailing may detach `Preparing` (the preparation
-//!   stops; prepared mails are discarded) and attach `Discarding` (with `then`); `Stopping` is
+//!   stops; prepared mails are discarded) and attach `Discarding` (with `then` and nothing else);
+//!   `Stopping` is
 //!   attached, detached and set `final` by whoever may (profiles `author` and `approver`), but an
 //!   ending is not undone. Deleting the whole mailing passes (see `checkMailing`).
 //! - `checkRecipient`: `massmail:Recipient` is the module's; `mail:SendOrder` is attached to a mail
@@ -22,7 +23,8 @@
 //! - `syncTask`: brings the task of the mailing in step after a change of its template, a link of
 //!   its mailbox, letterhead or list, or a type attached or detached. When a writer detaches
 //!   `Preparing` from a mailing with mails already made, it attaches `Discarding` with `then:
-//!   "draft"`.
+//!   "draft"`. When a writer attaches `Discarding`, it detaches `Preparing` and sets the module's
+//!   attributes of `Discarding`.
 //! - `onStopping`: attaching `Stopping` pauses the campaign at `mail`, detaching it (by a person)
 //!   resumes it.
 //! - `onDeleted`: a deleted mailing takes its list and its progress object with it.
@@ -30,7 +32,8 @@
 //! Transaction hooks (read only, may refuse the whole order):
 //! - `checkTask`: the task of a mailing fits its state (`massmail.task_mismatch`).
 //! - `checkDeliveries`: no mailing has two mails for one line of its list
-//!   (`massmail.duplicate_line`).
+//!   (`massmail.duplicate_line`), and a prepared mailing has as many mails as it has rows
+//!   (`massmail.count_mismatch`).
 //! - `checkApproval` (`create`): a new approval stands only together with the `Approved` of its
 //!   mailing that links to it (`massmail.approval_mismatch`).
 
@@ -202,9 +205,19 @@ pub fn check_module_only(host: &dyn Host, params: &Value) -> Result<Value, Strin
             }
         }
         (DISCARDING, "attach") => {
-            let then = values_of(params, DISCARDING)
-                .and_then(|v| attr_str(v, "then"))
-                .unwrap_or_else(|| "draft".into());
+            let given = values_of(params, DISCARDING).cloned().unwrap_or_default();
+            if let Some(k) = given
+                .iter()
+                .find(|(k, x)| *k != "then" && !x.is_null())
+                .map(|(k, _)| k)
+            {
+                return Err(error(
+                    "massmail.module_only",
+                    &format!("{DISCARDING}.{k} is written by the module only"),
+                    json!({ "id": id, "hint": "give only then, or use the operation discard" }),
+                ));
+            }
+            let then = attr_str(&given, "then").unwrap_or_else(|| "draft".into());
             if let Some(v) = &view
                 && ["draft", "prepare", "delete"].contains(&then.as_str())
                 && !state::state(v, None).approved()
@@ -346,6 +359,15 @@ pub fn sync_task(host: &dyn Host, params: &Value) -> Result<Value, String> {
         host.order_as_system(&json!([{ "op": "attach", "id": id, "type": DISCARDING, "values": {
             "then": "draft", "since": stamp(host.now()), "phase": "cancel", "tx": "", "portion": 0 } }]))?;
         return Ok(json!({ "discarding": true }));
+    }
+    if on(params) == "attach" && attached == DISCARDING && !host.is_system()? {
+        let mut ops = Vec::new();
+        if has(&view, PREPARING) {
+            ops.push(json!({ "op": "detach", "id": id, "type": PREPARING }));
+        }
+        ops.push(json!({ "op": "update", "id": id, "types": { DISCARDING: {
+            "since": stamp(host.now()), "phase": "cancel", "tx": "", "portion": 0, "runBase": 0 } } }));
+        host.order_as_system(&Value::Array(ops))?;
     }
     let wrote = task::sync(host, &id)?;
     Ok(json!({ "task": wrote }))
@@ -502,6 +524,17 @@ pub fn check_deliveries(host: &dyn Host, params: &Value) -> Result<Value, String
                     json!({ "id": m, "line": line, "hint": "repeat the step; the module makes one mail per line" }),
                 ));
             }
+        }
+        if let Ok(view) = host.get_as_system(&m)
+            && let Some(p) = part(&view, PREPARED)
+            && !state::state(&view, None).approved()
+            && all.len() as u64 != attr_u64(p, "total")
+        {
+            return Err(error(
+                "massmail.count_mismatch",
+                "the mailing has another number of mails than it has rows prepared",
+                json!({ "id": m, "mails": all.len(), "total": attr_u64(p, "total"), "hint": "discard the mailing and prepare it again" }),
+            ));
         }
     }
     Ok(json!({}))

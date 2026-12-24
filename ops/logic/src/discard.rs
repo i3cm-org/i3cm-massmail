@@ -132,6 +132,9 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if has(&m.view, PREPARED) {
         ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARED }));
     }
+    if has(&m.view, PREPARING) {
+        ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
+    }
     ops.push(json!({ "op": "detach", "id": m.id, "type": DISCARDING }));
     match then.as_str() {
         "prepare" if m.list.is_some() => {
