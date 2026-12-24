@@ -1816,3 +1816,109 @@ fn the_campaign_is_deleted_only_when_no_mail_of_it_is_open() {
     assert!(h.of_type(CAMPAIGN).is_empty());
     assert_eq!(state_of(&h, &id), "draft");
 }
+
+// ---------- hand-over and ending ----------
+
+#[test]
+fn mails_sent_between_portions_of_the_hand_over_do_not_disturb_it() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(60));
+    approve(&h, &id, 60).unwrap();
+    h.as_("acct-drone");
+    h.run("stepHandOver", &json!({ "id": id })).unwrap();
+    let first = h.send_all(&[]);
+    assert!(first > 0 && first < 60);
+    hand_over_all(&h, &id);
+    assert!(!h.carries(&id, HANDOVER));
+    assert_eq!(h.send_all(&[]), 60 - first);
+    h.run_as_system("watch", &json!({})).unwrap();
+    let c = h.attrs(&id, CLOSED);
+    assert_eq!(c["sent"], 60);
+    assert_eq!(c["handed"], 60);
+}
+
+#[test]
+fn a_stop_during_the_hand_over_pauses_and_the_hand_over_goes_on() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(60));
+    approve(&h, &id, 60).unwrap();
+    h.as_("acct-drone");
+    h.run("stepHandOver", &json!({ "id": id })).unwrap();
+    h.as_("acct-approver");
+    h.run("stop", &json!({ "id": id })).unwrap();
+    assert_eq!(h.calls_of("mail:pauseCampaign").len(), 1);
+    hand_over_all(&h, &id);
+    assert_eq!(h.of_type(SEND_ORDER).len(), 60);
+    assert_eq!(h.send_all(&[]), 0, "paused");
+    h.as_("acct-approver");
+    h.run("resume", &json!({ "id": id })).unwrap();
+    assert_eq!(h.send_all(&[]), 60);
+}
+
+#[test]
+fn a_step_of_ending_can_be_repeated() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(9));
+    approve(&h, &id, 9).unwrap();
+    hand_over_all(&h, &id);
+    h.run("stop", &json!({ "id": id, "final": true })).unwrap();
+    h.as_("acct-drone");
+    let r = h.run("stepCancel", &json!({ "id": id })).unwrap();
+    assert_eq!(r["portion"], 1);
+    // the answer was lost: the drone repeats portion 2
+    for _ in 0..2 {
+        let r = h
+            .run("stepCancel", &json!({ "id": id, "portion": 2 }))
+            .unwrap();
+        assert_eq!(r["portion"], 2);
+    }
+    // a refusal of mail writes nothing; the next call goes on
+    h.answer(
+        "mail:cancelCampaign",
+        Err(json!({ "error_id": "mail.campaign_busy", "description": "busy", "params": {}, "status": 409 })
+            .to_string()),
+    );
+    assert_eq!(
+        err_id(&h.run("stepCancel", &json!({ "id": id })).unwrap_err()),
+        "mail.campaign_busy"
+    );
+    while h.run("stepCancel", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    assert_eq!(h.attrs(&id, CLOSED)["cancelled"], 9);
+    let again = h
+        .run("stepCancel", &json!({ "id": id, "portion": 9 }))
+        .unwrap();
+    assert_eq!(again["more"], json!(false));
+    assert_eq!(h.attrs(&id, CLOSED)["cancelled"], 9);
+}
+
+#[test]
+fn a_list_is_taken_in_after_a_failed_preparation() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(60)).unwrap();
+    // the kernel gave up on the preparation before any mail was made
+    h.edit(&id, |o| {
+        o.parts.insert(
+            PREPARING_FAILURE.into(),
+            json!({ "error": "module.timeout" })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+    });
+    assert_eq!(state_of(&h, &id), "prepare_failed");
+    let r = accept(&h, &id, &list_of(3)).unwrap();
+    // the new list is taken in and the preparation starts afresh; while the failure hangs (the
+    // kernel alone takes it off), nothing is prepared and nothing is said to be
+    assert_eq!(r["prepared"], json!(false));
+    assert_eq!(h.of_type(LIST).len(), 1, "the old list is gone");
+    assert_eq!(h.attrs(&id, PREPARING)["done"], json!(0));
+    assert!(recipients_of(&h, &id).is_empty());
+    // once the kernel took the failure off, the drone prepares the new list
+    h.edit(&id, |o| {
+        o.parts.remove(PREPARING_FAILURE);
+    });
+    prepare_all(&h, &id);
+    assert_eq!(recipients_of(&h, &id).len(), 3);
+    assert_eq!(state_of(&h, &id), "checked");
+}

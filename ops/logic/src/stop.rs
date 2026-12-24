@@ -162,7 +162,8 @@ pub(crate) fn close_ops(
 
 /// `stepCancel {id, portion?}`: one section of ending a mailing, by the operations drone (profile
 /// `handover`) or the carrier: `mail:cancelCampaign` once; when it answers `more: false`, the
-/// mailing is closed with reason `ended`. Answers `{more, tx: "", cancelled}`.
+/// mailing is closed with reason `ended`. Answers `{more, tx: "", portion, cancelled}`; every call
+/// may be repeated.
 pub fn step_cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     if !may_work(host, &id, STOPPING)? {
@@ -171,8 +172,11 @@ pub fn step_cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let view = host
         .get_as_system(&id)
         .map_err(|_| mailing::not_a_mailing(&id))?;
+    // nothing of a section is written by the module (`mail` withdraws), so a repeated call is
+    // harmless: the portion of the call is answered as it came, 1 for a call that starts a run
+    let portion = params.get("portion").and_then(Value::as_u64).unwrap_or(1);
     if state::state(&view, None) != State::Ending {
-        return Ok(json!({ "more": false, "tx": "" }));
+        return Ok(json!({ "more": false, "tx": "", "portion": portion }));
     }
     let mid = id_of(&view);
     let mailbox = refs(&view, "mailbox")
@@ -185,10 +189,10 @@ pub fn step_cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
     )?;
     let cancelled = r.get("cancelled").cloned().unwrap_or(json!(0));
     if r.get("more").and_then(Value::as_bool) == Some(true) {
-        return Ok(json!({ "more": true, "tx": "", "cancelled": cancelled }));
+        return Ok(json!({ "more": true, "tx": "", "portion": portion, "cancelled": cancelled }));
     }
     let n = counts(host, &mid)?;
     let ops = close_ops(host, &view, "ended", &n);
     order_expecting(host, &mid, &version_of(&view), ops)?;
-    Ok(json!({ "more": false, "tx": "", "cancelled": cancelled }))
+    Ok(json!({ "more": false, "tx": "", "portion": portion, "cancelled": cancelled }))
 }

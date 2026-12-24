@@ -420,10 +420,12 @@ const OWN_ERRORS: [&str; 4] = [
 
 /// Run the preparation of a small list within the call, portion by portion.
 fn short_way(host: &dyn Host, id: &str) -> Result<bool, String> {
-    for _ in 0..(SHORT_ROWS / PORTION_ROWS + 2) {
+    for n in 0..(SHORT_ROWS / PORTION_ROWS + 2) {
         let view = host.get_as_system(id)?;
         if state::state(&view, None) != State::Preparing {
-            return Ok(true);
+            // done by the portions before, or not to be worked here at all (a failure of the
+            // kernel still hangs on the mailing)
+            return Ok(n > 0 && has(&view, PREPARED));
         }
         let p = portion(host, view, &json!({}))?;
         if !p.more {
