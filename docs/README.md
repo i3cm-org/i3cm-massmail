@@ -39,8 +39,8 @@ What is built:
   asked for;
 - the hand-over in portions: the order to send on every valid mail; `mail` sends;
 - stopping, resuming and ending through a subtype and the campaign operations of `mail`;
-- closing a mailing whose mails are all out, with its numbers, and freezing it after its closing
-  task;
+- closing a mailing whose mails are all out, with its numbers, and freezing it once its author
+  confirmed the closing task (`confirmClose`);
 - a task of the module `tasks` at a mailing while a person has to act on it, written by a hook and
   checked at the end of every order;
 - the upgrade of mailings of `0.3.0`.

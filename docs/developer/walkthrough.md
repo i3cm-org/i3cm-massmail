@@ -149,7 +149,9 @@ A list of more than 25 rows (or more than 256 KiB) is only taken in: the answer 
 (see 5). A list with an error as a whole is taken in as well: `state` is `prepare_failed`, and
 `progress` names the cause in `preparing.listError`, for example
 `massmail.missing_columns: the list lacks the column(s) datum; …`. Call `acceptList` again with a
-corrected list.
+corrected list. A small list whose preparation fails for another cause (a broken template, say) is
+taken in too: the answer is `{…, "state": "preparing", "prepared": false}`, and the drone does
+the work and reports the error.
 
 `loadRecipients` is another name for the same operation.
 
@@ -249,7 +251,8 @@ pop approve "{\"id\": \"$MAILING\", \"count\": 2}"
 {"mailing": "<mailing id>", "approval": "<approval id>", "state": "handing_over"}
 ```
 
-An agent or drone gets `massmail.human_required`; a wrong number `massmail.count_mismatch`; a
+An agent or drone gets the kernel's `operation.human_only` (the operation is for persons only; the
+module's own check answers `massmail.human_required`); a wrong number `massmail.count_mismatch`; a
 change since the preparation `massmail.changed`; faulty rows `massmail.render_failed_rows`; with
 `fourEyes` the author `massmail.four_eyes`. The approval sends nothing. It records who approved,
 the number and the fingerprint of the prepared mails, and from now on the mailing and its list do
@@ -289,8 +292,21 @@ more, the module's hourly check closes the mailing, up to an hour later:
           "subject": "closed · sent", "assignees": ["<account of the author>"]}}
 ```
 
-`sent` means handed to the SMTP server of the mailbox, not delivered to the recipient. Once the
-closing task is done, the next hourly check freezes the mailing.
+`sent` means handed to the SMTP server of the mailbox, not delivered to the recipient.
+
+The author looks at the numbers and confirms the closing task. The task cannot be set done
+directly; only this call ends it:
+
+```sh
+op confirmClose "{\"id\": \"$MAILING\"}"
+```
+
+```json
+{"mailing": "<mailing id>", "closedAt": "2026-12-24T11:20:00Z", "closedBy": "<account of the author>"}
+```
+
+The task is gone, and the next hourly check freezes the mailing. Before the mailing is closed the
+call answers `massmail.not_closed`.
 
 ## 8. `stop`, `resume`, and ending
 
@@ -318,8 +334,7 @@ pop stop "{\"id\": \"$MAILING\", \"final\": true}"   # {"mailing": "<mailing id>
 ```
 
 An ending is not undone. The operations drone now withdraws the mails not yet sent, one section
-of the campaign per call, and closes the mailing. By hand (also the author and the approver may
-make this call):
+of the campaign per call, and closes the mailing. By hand:
 
 ```sh
 steps stepCancel
@@ -360,7 +375,8 @@ op discard "{\"id\": \"$MAILING\", \"then\": \"draft\"}"
 {"mailing": "<mailing id>", "state": "discarding"}
 ```
 
-The operations drone removes the mails, 25 per call. By hand:
+With `then: "delete"` the caller needs the right to delete the mailing as well. The operations
+drone removes the mails, 25 per call. By hand:
 
 ```sh
 steps stepDiscard
@@ -370,6 +386,10 @@ steps stepDiscard
 {"more": true, "tx": "", "portion": 1, "phase": "mails"}
 {"more": false, "tx": "", "portion": 1, "phase": "done", "then": "draft"}
 ```
+
+The same calls first cancel the campaign at `mail` and, where mails are still counted in the send
+window of the mailbox, release them; an answer with `more: true` then names `phase: "cancel"` or
+`phase: "release"`.
 
 The mailing is a draft again and keeps its list: take a corrected list in with `acceptList`, or
 call `prepare` to prepare the same list again. With `then: "prepare"` the last step starts the

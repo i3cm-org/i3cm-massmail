@@ -11,7 +11,7 @@ Up to 0.3.0 the module froze nothing ([0011](0011-the-module-freezes-nothing.md)
 
 1. The recipient list is frozen when the mailing is approved.
 2. A mailing whose mails are all out is closed by the hourly check: `massmail:Closed` with reason `sent` and the numbers counted over its mails. A mailing ended by a final stop is closed with reason `ended`.
-3. A closed mailing gets a closing task for its author. Once that task is done, the hourly check detaches the task and freezes the mailing.
+3. A closed mailing gets a closing task for its author. The author confirms it with `confirmClose`: the module detaches the task and records when and by whom. The hourly check then freezes the mailing.
 4. An approved mailing is never deleted, frozen or not. Before the approval a mailing is deleted with its prepared mails by discarding.
 5. Mailings of older versions that are finished are closed and frozen by the upgrade, without a closing task.
 
@@ -23,4 +23,4 @@ Up to 0.3.0 the module froze nothing ([0011](0011-the-module-freezes-nothing.md)
 
 ## Consequences
 
-What was approved and sent stays as it was, guaranteed by the kernel after the freeze and by the hooks before it. A frozen mailing and its frozen list are not deleted; how long recipient data is kept is therefore a matter of the tenant's rules for frozen objects, not of a delete by the author. The freeze waits for a person to close the task, and it needs a version of `tasks` that lets that task be closed; until then the mailing is closed, protected by the hooks, and not frozen. This supersedes [0011](0011-the-module-freezes-nothing.md).
+What was approved and sent stays as it was, guaranteed by the kernel after the freeze and by the hooks before it. A frozen mailing and its frozen list are not deleted; how long recipient data is kept is therefore a matter of the tenant's rules for frozen objects, not of a delete by the author. The freeze waits for a person to confirm the closing. A task with a role cannot be set done at `tasks`, so the confirmation is an operation of this module; until then the mailing is closed, protected by the hooks, and not frozen. This supersedes [0011](0011-the-module-freezes-nothing.md).

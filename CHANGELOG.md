@@ -30,9 +30,9 @@ for every hand-over. The details are in
    pauses the campaign at `mail`; with `final` the drone withdraws the mails not yet sent in
    sections and the mailing is closed. `sendBatch`, `cancel`, `acknowledge` and `renderBatch`
    answer `massmail.unknown_operation`.
-6. `discard` (or attaching `Discarding`) removes prepared mails again, then leaves a draft,
-   prepares anew or deletes the mailing. A mailing with prepared mails is not deleted directly
-   (`massmail.has_deliveries`).
+6. `discard` (or attaching `Discarding` with `then` alone) removes prepared mails again, then
+   leaves a draft, prepares anew or deletes the mailing. A mailing with prepared mails is not
+   deleted directly (`massmail.has_deliveries`).
 7. Errors of the list as a whole stand at `Preparing.listError` and give the author the task
    `fix_list`. Failed work is counted by the kernel (`<Type>Failure`), not by the module; it
    gives no task. `failPrepare` and the new `failStep` count nothing and answer
@@ -42,16 +42,65 @@ for every hand-over. The details are in
 9. New profile `handover` (operations drone: hand-over and ending); `preparer` also covers
    discarding. `author` and `approver` may stop, resume and end. The approver needs no right to
    send at `mail` any more.
-10. A closed mailing is frozen once its closing task is done.
+10. A closed mailing is frozen once its author confirmed the closing task with `confirmClose`.
 11. `minKernel` 0.13.0; the component uses the module interface 0.12.0.
 
 ### Added
 
 - `progress` shows `state`, the subtypes with their numbers, the progress of the last work
   (`massmail:Progress`) and the task.
-- The schedule `watch` closes mailings whose mails are all out, freezes closed ones after their
-  task, and brings tasks in step after changes no hook sees (a new version of the letterhead).
+- The schedule `watch` closes mailings whose mails are all out, freezes closed ones once their
+  closing task was confirmed, and brings tasks in step after changes no hook sees (a new version
+  of the letterhead).
 - The lifecycle hook `upgradeStock` brings mailings of 0.3.0 and earlier into this form.
+
+### Changed before the release
+
+Against earlier states of this unreleased version:
+
+- **Discarding.** A writer who attaches `Discarding` directly gives `then` alone
+  (`massmail.module_only` otherwise); the module detaches `Preparing` at once and writes the rest
+  (`Discarding.since` is optional). New phase `release` between `cancel` and `mails`: mails still
+  counted in the send window are released (`mail:deleteCampaign`) before they are deleted.
+  `lock.held` and `version.changed` of `mail` are passed on; the drone retries from the phase
+  written. `discard` with `then: "delete"` also needs the right to delete the mailing.
+- **Discarding and approving cannot cross.** `discard`, `prepare`, `acceptList` and the steps of
+  discarding write at the version of the mailing they read (`version.changed` otherwise); a step
+  that finds the mailing approved only detaches `Discarding`.
+- **Number of mails.** A prepared, not yet approved mailing must have as many mails as
+  `Prepared.total` (`massmail.mails_mismatch`, 409). `checkDeliveries` looks only at mails created
+  in the order or given `massmail:Recipient` in it.
+- **Inputs changed during a preparation** make the mailing `changed`: the fingerprint of the
+  inputs is taken with the first portion (`Preparing.input`). Only an input that is gone makes a
+  checked mailing `changed` for its task; other errors of reading are passed on.
+- **`approve` is `humanOnly`:** the kernel answers `operation.human_only` to agents, drones and
+  module code; the module's own check (`massmail.human_required`) stays.
+- **`confirmClose {id}`** (new) ends the closing task of a closed mailing and writes
+  `Closed.closedAt` and `closedBy`; `watch` freezes the mailing afterwards. A task with a role
+  cannot be set `done` or `cancelled`. `massmail.not_closed` (409) for a mailing that is not
+  closed.
+- **`watch`** lists only mailings that are not frozen, page by page, oldest first; writes at most
+  200 per run (parameter `max`) and works for 6 seconds; answers
+  `{visited, closed, frozen, tasks, left}`. More than 20000 open mailings of one kind:
+  `massmail.too_many_open` (409).
+- **Recipients go to `mail:compose`** as `to`, `cc` and `bcc`; `mail` builds the envelope and
+  checks To and Cc against the message (`mail.header_mismatch`). Blind copies never appear in the
+  message. The `Message-ID` is `massmail.<mailing>.<start of the preparation>.<line>@<domain>`,
+  so a mailing prepared again gets new ids; `Date` is the time the mail was prepared.
+- **Rights.** `author` only detaches `Preparing` and attaches `Discarding` (no write);
+  `approver` no longer writes `HandOver`: `stepPrepare`, `stepDiscard` and `stepHandOver` are the
+  work of the drones (profiles `preparer`, `handover`). The carrier profile `keeper` reads the
+  four failure types.
+- **`rights.denied`** of the module has status 404, as the kernel's.
+- **Hand-over.** `stepHandOver` skips mails that carry a send log or are frozen.
+- **`acceptList`.** A list of up to 25 rows (lines that are not empty) and 256 KiB is prepared
+  within the call; an error of the template or the sender there no longer fails the call: the
+  list is taken in and the drone does the work. A list linked to a draft directly attaches
+  `Preparing` as `acceptList` does.
+- **Names.** The state types, their values and the row of a mail have names in English and
+  German (`i3cm/i18n`).
+- **Documented limit.** Four eyes compares the approver only with the account that created the
+  mailing.
 
 ### Known limits of this version
 

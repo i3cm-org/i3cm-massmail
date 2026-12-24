@@ -106,8 +106,9 @@ mailing or letterhead and the asset is linked to it.
 
 Subtype of a mailing while its list is made into mails, portion by portion (`stepPrepare`). A
 processing type of the kernel: three attempts, failure context `massmail`, failure type
-`massmail:PreparingFailure`; not frozen. `acceptList` and `prepare` attach it, the last portion
-detaches it. A writer of the mailing may detach it to stop the preparation.
+`massmail:PreparingFailure`; not frozen. `acceptList` and `prepare` attach it, and so does a list
+linked to a draft directly; the last portion detaches it. A writer of the mailing may detach it to
+stop the preparation.
 
 | Attribute | Type | Meaning |
 |---|---|---|
@@ -118,6 +119,7 @@ detaches it. A writer of the mailing may detach it to stop the preparation.
 | `portion`, `runBase` | int? | The portions written in all, and that number when the drone's current run started ([step contract](operations.md#the-step-contract)) |
 | `tx` | string? | Stays empty |
 | `listError` | string? | An error of the list as a whole, `<error_id>: <description>`, without anything of the list's content. While set, the mailing is `prepare_failed` and the filter `readyToPrepare` leaves it out |
+| `input` | string? | The fingerprint of the inputs, taken with the first portion; `Prepared.input` gets it |
 
 ## `massmail:Prepared`
 
@@ -129,20 +131,21 @@ Subtype of a prepared mailing: every row of its list has a mail in the mailbox.
 | `total` | int | Rows of the list |
 | `skippedRows` | int? | Rows left out by the skip column. `total` less `skippedRows` is the number of mails to approve |
 | `errorRows` | int? | Rows whose mail could not be built; above 0 the mailing is `checked_with_errors` |
-| `input` | string | The fingerprint of the inputs the mails were made from (template, mailbox, letterhead, list, assets). When it differs from the inputs now, the mailing is `changed` |
+| `input` | string | The fingerprint of the inputs the mails were made from (template, mailbox, letterhead, list, assets), as they were when the preparation started. When it differs from the inputs now, the mailing is `changed` |
 | `fingerprint` | string | The fingerprint of the prepared mails; the approval names it |
 
 ## `massmail:Discarding`
 
 Subtype while the prepared mails are removed (`stepDiscard`). A processing type: three attempts,
 failure type `massmail:DiscardingFailure`; not frozen. `discard` attaches it; a writer of the
-mailing may attach it directly (with `then` and `since`) at a mailing that is not approved.
+mailing may attach it directly at a mailing that is not approved, with `then` and nothing else
+(`massmail.module_only` otherwise). The module writes the other attributes.
 
 | Attribute | Type | Meaning |
 |---|---|---|
 | `then` | `draft` \| `prepare` \| `delete` | What follows: a draft, a new preparation, or deleting the mailing |
-| `since` | datetime | Since when |
-| `phase` | `cancel` \| `mails` \| `campaign` | The step reached: cancelling the campaign at `mail`, deleting the mails, deleting the campaign |
+| `since` | datetime? | Since when; written by the module |
+| `phase` | `cancel` \| `release` \| `mails` \| `campaign` | The step reached: cancelling the campaign at `mail`, releasing mails still counted in the send window, deleting the mails, deleting the campaign |
 | `portion`, `runBase`, `tx` | | As at `Preparing` |
 
 ## `massmail:Approval`
@@ -199,7 +202,8 @@ or directly), set `final`, and detach it while it is not `final` (`resume` or di
 
 ## `massmail:Closed`
 
-Subtype of a closed mailing, with the numbers at the close. Frozen once its closing task is done.
+Subtype of a closed mailing, with the numbers at the close. The mailing is frozen by the hourly
+check once its author confirmed the closing task (`confirmClose`).
 
 | Attribute | Type | Meaning |
 |---|---|---|
@@ -210,6 +214,7 @@ Subtype of a closed mailing, with the numbers at the close. Frozen once its clos
 | `sent`, `failed`, `cancelled` | int? | By the outcome in the send log of `mail`: `sent`, `failed`, `withdrawn` |
 | `skippedRows`, `errorRows` | int? | Placeholder mails: rows skipped, rows with an error |
 | `migrated` | boolean? | Closed by the upgrade from an older version |
+| `closedAt`, `closedBy` | datetime?, string? | When the closing task was confirmed with `confirmClose`, and the id of the account that did it |
 
 ## `massmail:Progress`
 
@@ -226,9 +231,10 @@ every portion. Only the module writes it.
 ## `massmail:Recipient`
 
 Subtype of a `mail:Mail` (`@requires(Mail)`): the row of a list the mail was made from. The module
-creates the mail with `mail:compose` (`campaign` the id of the mailing, `campaignKey` the line) and
-attaches this part. Only the module writes it (hook `checkRecipient`). The same hook lets only the
-module attach `mail:SendOrder` to such a mail, and nobody `mail:DepositOrder`.
+creates the mail with `mail:compose` (`campaign` the id of the mailing, `campaignKey` the line,
+the recipients as `to`, `cc` and `bcc`) and attaches this part. Only the module writes it (hook
+`checkRecipient`). The same hook lets only the module attach `mail:SendOrder` to such a mail, and
+nobody `mail:DepositOrder`.
 
 | Attribute | Type | Meaning |
 |---|---|---|

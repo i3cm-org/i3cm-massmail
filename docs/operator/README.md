@@ -37,6 +37,9 @@ massmail-logic` in `ops/`.
 
 The module declares one schedule (`watch`, hourly); nothing is to be set up for it. It closes
 mailings whose mails are all out, so a mailing shows as closed up to an hour after its last mail.
+A run lists only mailings that are not frozen, writes at most 200 of them, oldest first, and works
+for 6 seconds; the rest waits for the next run. With more than 20000 open mailings of one kind it
+fails with `massmail.too_many_open`: close or delete old mailings.
 
 The module itself holds no credentials and opens no network connection. It makes the mails at
 `mail` (`mail:compose`) and gives them the order to send (`mail:SendOrder`); queueing, sending and

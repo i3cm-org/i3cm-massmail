@@ -39,7 +39,7 @@ with the numbers. While a person has to act on a mailing (mend a list, fix rows,
 after a change, approve, look at a closed mailing), the module attaches a task of the module
 `tasks` (`tasks:Task`) to it, with the responsible role `massmail:author` or `massmail:approver`,
 and detaches it as soon as the state of the mailing no longer asks for it. A closed mailing is
-frozen once its closing task is done.
+frozen once its author has confirmed the closing task (`confirmClose`).
 
 Known limits of this version: the preparation and the hand-over run portion by portion, each
 portion one order, because module code has no transaction of its own over several calls yet; so

@@ -26,12 +26,13 @@ subtypes attached to it, see [the state](#the-state-of-a-mailing).
 | `progress` | `id` | [the state](#progress) of the mailing, its numbers, the last work and the task |
 | `discard` | `id`; optional `then` (`draft`, default; `prepare`; `delete`) | `{mailing, state}`: starts [removing the prepared mails](#discarding) *(system)* |
 | `stepDiscard` | `id`; optional `tx`, `portion` | `{more, tx, portion, phase}`: the next step of discarding *(system)*; the last answer carries `phase: "done"` and `then` |
-| `approve` | `id`, `count` (the number of mails that will go out) | `{mailing, approval, state}`: the [approval](#approving) of a person; creates the `massmail:Approval` in the caller's identity and attaches `massmail:Approved` and `massmail:HandOver` *(system)* |
+| `approve` | `id`, `count` (the number of mails that will go out) | `{mailing, approval, state}`: the [approval](#approving) of a person (the operation is declared `humanOnly`); creates the `massmail:Approval` in the caller's identity and attaches `massmail:Approved` and `massmail:HandOver` *(system)* |
 | `stepHandOver` | `id`; optional `tx`, `portion` | `{more, tx, portion, progress}`: the next portion of the [hand-over](#handing-over) *(system)* |
 | `stop` | `id`; optional `final` (`true` or `false`, default `false`) | `{mailing, state}`: attaches `massmail:Stopping` in the caller's identity, or sets `final` at one that hangs; see [stopping](#stopping-resuming-and-ending) |
 | `resume` | `id` | `{mailing, state}`: detaches `massmail:Stopping` in the caller's identity |
 | `stepCancel` | `id` | `{more, tx, cancelled}`: one section of ending a mailing *(system)* |
-| `watch` | none | the module's [hourly check](#the-hourly-check-watch), run by the kernel as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{visited, closed, frozen, tasks}` |
+| `confirmClose` | `id` | `{mailing, closedAt, closedBy}`: the author confirms [the closing task](#tasks) of a closed mailing; the module ends the task and writes `Closed.closedAt` and `closedBy` *(system)*. The hourly check freezes the mailing afterwards |
+| `watch` | optional `max` (the most mailings the run writes; at most 200, the default) | the module's [hourly check](#the-hourly-check-watch), run by the kernel as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{visited, closed, frozen, tasks, left}` |
 
 `upgradeStock` and the handlers of the hooks are operations too, marked `hookOnly`: no request
 starts them. `renderBatch`, `sendBatch`, `cancel` and `acknowledge` of earlier versions are gone
@@ -109,7 +110,9 @@ What may change when:
 (all but `name` and `fourEyes`), the mailbox, id and version of the letterhead and of the list,
 and id and version of every asset of the mailing and of its letterhead. A new version of the
 letterhead or of an asset therefore makes every prepared, not yet approved mailing that uses it
-`changed`, without any write on the mailing.
+`changed`, without any write on the mailing. The fingerprint is taken with the first portion of
+the preparation and kept at `Preparing.input`; `Prepared.input` gets that value. So an input
+changed while the preparation runs makes the prepared mailing `changed` as well.
 
 ## Taking a list in
 
@@ -120,25 +123,37 @@ mailing whose preparation failed. It refuses only what the caller can mend:
   `massmail.bad_params`;
 - no right to write the mailing: `rights.denied`;
 - any other state: `massmail.not_draft`, with the state in `params.state`. A prepared mailing is
-  discarded first (`discard` with `then: "draft"`).
+  discarded first (`discard` with `then: "draft"`);
+- a failed preparation whose mails are still there: `massmail.has_deliveries`. Discard them first
+  (`discard` with `then: "draft"`, or with `then: "prepare"` to prepare the same list again).
 
 The list becomes an object of its own, a [`massmail:RecipientList`](types.md#massmailrecipientlist)
 in the room of the mailing, created in the caller's identity, with the file as content and the
 reading options in `options`. The mailing's `list` points to it. The list it pointed to before is
 deleted when no other mailing points to it. Then the module attaches `massmail:Preparing`
-*(system)*.
+*(system)*, at the version of the mailing it read: a mailing that changed its state meanwhile
+answers `massmail.not_draft` or the kernel's `version.changed`.
 
 The content of the list is not read at the door: the preparation reads it. A list of at most 25
-rows and 256 KiB is prepared within the call (`prepared: true`, `state` then `checked` or
-`checked_with_errors`; with an error of the list `prepared: false` and `state: "prepare_failed"`).
-With such a list an error that fails a portion (a broken template, no sender address) comes back
-from `acceptList` itself, and nothing is taken in. Any longer list waits for the operations drone
-(`state: "preparing"`, `prepared: false`).
+rows (for a CSV the lines that are not empty, less the header) and 256 KiB is prepared within the
+call (`prepared: true`, `state` then `checked` or `checked_with_errors`; with an error of the list
+`prepared: false` and `state: "prepare_failed"`). An error that fails the portion there (a broken
+template, no sender address) does not fail the call: the list is taken in, the answer names
+`prepared: false` and `state: "preparing"`, and the operations drone does the work and reports the
+error. Any longer list waits for the operations drone as well (`state: "preparing"`,
+`prepared: false`).
+
+**A list linked directly.** A writer who links a list to a draft with an order of the kernel, not
+through `acceptList` (a file put into the mailing's folder, say), gets the same: the hook
+`syncTask` attaches `massmail:Preparing`, and the drone prepares the list. The same holds after a
+failed preparation, as long as no mails of the mailing exist.
 
 `prepare {id}` asks for the preparation again: for a draft that has a list, also after an error of
 the list was mended at the mailing (a column setting corrected, say). It refuses a mailing without
-a list and any other state (`massmail.not_draft`). A prepared mailing is prepared anew with
-`discard` and `then: "prepare"`.
+a list and any other state (`massmail.not_draft`), and a failed preparation whose mails are still
+there (`massmail.has_deliveries`: discard them first). A prepared mailing is prepared anew with
+`discard` and `then: "prepare"`. `prepare` writes at the version of the mailing it read, as
+`acceptList` does.
 
 ## Preparing
 
@@ -151,12 +166,15 @@ Each row becomes one mail of the module `mail`:
 
 - The module builds the finished message (`message/rfc822`) itself: `From` the sender address of
   the mailbox with `fromName`, `Reply-To`, the recipients, the subject, the parts, the
-  attachments, the message id `massmail.<mailing id>.<line>@<domain of the sender>`. Blind copies
-  are envelope recipients only.
+  attachments, `Date` the time the mail was prepared, and the `Message-ID`
+  `massmail.<mailing id>.<start of the preparation>.<line>@<domain of the sender>`. The start of
+  the preparation is `Preparing.since`, its digits only, so a mailing prepared again gets new
+  message ids. Blind copies never appear in the message.
 - It creates the mail with `mail:compose` *(system)*: `mailbox` the mailbox of the mailing,
-  `original` the finished message, `campaign` the id of the mailing, `campaignKey` the line of the
-  row, without a copy in the sent folder and without archive. `mail` does not build the message
-  again.
+  `original` the finished message, `to`, `cc` and `bcc` the recipients, `campaign` the id of the
+  mailing, `campaignKey` the line of the row, without a copy in the sent folder and without
+  archive. `mail` does not build the message again. It builds the envelope from the three lists
+  and checks `to` and `cc` against the message (`mail.header_mismatch`).
 - It attaches [`massmail:Recipient`](types.md#massmailrecipient) to the mail: `mailingId`, `line`,
   `values` (only the columns the mail uses), `partsHash`, `warnings`.
 
@@ -172,10 +190,13 @@ is never handed over:
   row names that is missing).
 
 So every line of the list has exactly one mail; the transaction hook `checkDeliveries` refuses a
-second one (`massmail.duplicate_line`).
+second one (`massmail.duplicate_line`), and a prepared, not yet approved mailing whose number of
+mails is not `Prepared.total` (`massmail.mails_mismatch`). The hook looks only at mails created in
+the order, or given `massmail:Recipient` in it.
 
 The last portion attaches [`massmail:Prepared`](types.md#massmailprepared) (`total`,
-`skippedRows`, `errorRows`, `input`, `fingerprint`) and detaches `Preparing`. The mailing is then
+`skippedRows`, `errorRows`, `input`, `fingerprint`) and detaches `Preparing`. `input` is the
+fingerprint of the inputs as the first portion took it (`Preparing.input`). The mailing is then
 `checked`, or `checked_with_errors` when a row failed.
 
 **An error of the list as a whole** is no failure of the work. The module keeps it at
@@ -202,27 +223,49 @@ or calls `discard`. When mails were made already, the module attaches `massmail:
 `then: "draft"` and the drone removes them.
 
 **After a preparation that failed in the middle**, mails of the first portions exist. `discard`
-with `then: "prepare"` removes them and starts anew; `then: "draft"` leaves a draft.
+with `then: "prepare"` removes them and starts anew; `then: "draft"` leaves a draft. Until then
+`acceptList` and `prepare` refuse (`massmail.has_deliveries`). A failed preparation without mails
+takes a new list, or `prepare`, at once.
 
 ## Discarding
 
 `discard {id, then}` removes the prepared mails of a mailing that is not approved: `then` is
 `draft` (back to a draft, default), `prepare` (prepare anew) or `delete` (delete the mailing). It
-also stops a running preparation. An approved mailing is never discarded (`massmail.approved`;
-stop it with `final` instead). A mailing already being discarded answers as it is. The author may
-also attach `massmail:Discarding` with `then` and `since` directly, with an order of the kernel.
+also stops a running preparation. The caller must be able to write the mailing, and with
+`then: "delete"` to delete it as well (`rights.denied` otherwise). An approved mailing is never
+discarded (`massmail.approved`; stop it with `final` instead). A mailing already being discarded
+answers as it is.
+
+A writer of the mailing may also attach `massmail:Discarding` directly, with an order of the
+kernel, giving `then` and nothing else; any other attribute is refused (`massmail.module_only`).
+The module then detaches `Preparing` at once and writes `since`, `phase`, `portion`, `runBase` and
+`tx` itself (hook `syncTask`).
 
 The drone calls `stepDiscard` until `more` is false. The steps go by `Discarding.phase`, each one
 repeatable:
 
 1. `cancel`: `mail:cancelCampaign` until it answers `more: false`. Nothing of an unapproved
    mailing is queued, so this is one call as a rule.
-2. `mails`: the mails of the mailing (those carrying `massmail:Recipient`) are deleted, 25 per
+2. `release`: only while mails of the mailing are still counted in the send window of their
+   mailbox (`inWindow` at the mail): `mail:deleteCampaign` until it answers `more: false`, which
+   releases them. The module asks first whether such mails exist, because a call that `mail`
+   refuses fails the whole step.
+3. `mails`: the mails of the mailing (those carrying `massmail:Recipient`) are deleted, 25 per
    call.
-3. `campaign`: `mail:deleteCampaign` until it answers `more: false`.
-4. Then `Prepared` and `Discarding` are detached and `then` is done: `draft` leaves a draft,
-   `prepare` attaches `Preparing` (when the mailing has a list), `delete` deletes the mailing; its
-   list and its progress object go with it (hook `onDeleted`).
+4. `campaign`: `mail:deleteCampaign` until it answers `more: false`.
+5. Then `Prepared`, a `Preparing` that still hangs, and `Discarding` are detached, and `then` is
+   done: `draft` leaves a draft, `prepare` attaches a new `Preparing` (when the mailing has a
+   list), `delete` deletes the mailing; its list and its progress object go with it (hook
+   `onDeleted`).
+
+An error of `mail` in a step (`lock.held` or `version.changed` while the drone of `mail` holds the
+mails, say) is passed on. The step then wrote nothing, and the drone tries again later from the
+phase written.
+
+**Discarding and approving cannot cross.** `discard`, and every step of discarding, write as the
+carrier at the version of the mailing they read. An approval in between makes the write fail with
+the kernel's `version.changed`. A step that finds the mailing approved only detaches `Discarding`
+and touches neither mails nor campaign; it answers `more: false` with `phase: "approved"`.
 
 A mailing with prepared mails is not deleted directly (`massmail.has_deliveries`); `discard` with
 `then: "delete"` is the way.
@@ -233,7 +276,8 @@ A mailing with prepared mails is not deleted directly (`massmail.has_deliveries`
 
 | Refusal | When |
 |---|---|
-| `massmail.human_required` | The caller is no account of a person (`base:PersonAccount`): agents and drones never approve |
+| `operation.human_only` | From the kernel, before the module runs: the operation is declared `humanOnly`, and the caller is an agent, a drone or module code |
+| `massmail.human_required` | The module's own check: the caller is no account of a person (`base:PersonAccount`). Agents and drones never approve |
 | `massmail.not_a_mailing`, `massmail.not_readable` | The caller cannot read the mailing, or its mailbox |
 | `rights.denied` | The caller may not create a `massmail:Approval` beside the mailing (profile `approver`) |
 | `massmail.render_failed_rows` | The mailing is `checked_with_errors`: take a corrected list in |
@@ -252,6 +296,10 @@ list *(system)*. The answer names the state `handing_over`. Nothing is sent yet.
 A person who approves needs `massmail:approver` and read on the mailbox (`mail:mailboxUser`), no
 right to send at `mail`: the module hands over as its carrier.
 
+**What four eyes compares.** `fourEyes` compares the approver with one account only: the one that
+created the mailing. An agent that worked for the approver, and people who changed the mailing
+later, are not considered.
+
 ## Handing over
 
 `stepHandOver` gives the mails their order to send, 50 mails per call, going by id from where the
@@ -261,8 +309,8 @@ last portion ended (`HandOver.after`):
    names the fingerprint `Prepared` holds. Otherwise `massmail.approval_mismatch` with
    `params.final: true`, and nothing is handed over.
 2. Every mail of the portion that is valid (no `error`, not `skipped`) and has no order yet gets
-   `mail:SendOrder` *(system)*. The hook `checkRecipient` lets nobody else attach it, and nobody
-   before the approval.
+   `mail:SendOrder` *(system)*. A mail that carries a send log already, or is frozen, is skipped.
+   The hook `checkRecipient` lets nobody else attach the order, and nobody before the approval.
 3. It writes `HandOver.after`, `done` and the progress object; the last portion detaches
    `HandOver`. The mailing is then `sending`.
 
@@ -306,10 +354,14 @@ is false.
 **The caller** is the module's carrier, or an account that may write the work type at the
 mailing: `massmail:Preparing` for `stepPrepare`, `massmail:Discarding` for `stepDiscard`,
 `massmail:HandOver` for `stepHandOver`, `massmail:Stopping` for `stepCancel`. The profile
-`preparer` carries the first two, `handover` the last two; `author` and `approver` carry
-`massmail:Stopping`. The step itself reads and writes as the carrier, so the drone needs no right
-at the mailing, its list or the mails. Anyone else gets `massmail.not_preparing` (`stepPrepare`)
-or `massmail.not_a_mailing` (the others), as for an object that is no mailing.
+`preparer` carries the first two, `handover` the last two. The steps are the drone's work: the
+profiles for persons carry no write on `massmail:Preparing`, `massmail:Discarding` or
+`massmail:HandOver` (`author` may only detach `Preparing` and attach `Discarding`), so an author
+or approver calls none of `stepPrepare`, `stepDiscard` and `stepHandOver`; only their right at
+`massmail:Stopping` passes the check of `stepCancel`. The step itself reads
+and writes as the carrier, so the drone needs no right at the mailing, its list or the mails.
+Anyone else gets `massmail.not_preparing` (`stepPrepare`) or `massmail.not_a_mailing` (the
+others), as for an object that is no mailing.
 
 **The call** is `{id, tx?, portion?}`. `portion` numbers the portions of one run of the drone from
 1; the first call of a run may leave it out. `tx` is passed back as the module answered it.
@@ -342,8 +394,8 @@ mailing the step read. A portion that lost a race with another write fails with 
 conflict of the kernel (`version.changed`, `order.retry`, `lock.held`) and is repeated. Repeating
 a call never makes a mail twice.
 
-**By hand.** Whoever may call a step may call it by hand in a loop until `more` is false, without
-`tx` and `portion`; every answer then names `portion: 1`.
+**By hand.** An account that holds the drone's profile for a step may call it by hand in a loop
+until `more` is false, without `tx` and `portion`; every answer then names `portion: 1`.
 
 ### Failures
 
@@ -383,7 +435,7 @@ report a failure to the kernel itself, see [known limits](#known-limits-of-this-
 | `approved` | `{at}` |
 | `handOver` | `{since, done}` |
 | `stopping` | `{at, final}` |
-| `closed` | `{at, reason, mails, handed, sent, failed, cancelled, skippedRows, errorRows}` |
+| `closed` | `{at, reason, mails, handed, sent, failed, cancelled, skippedRows, errorRows, closedAt, closedBy}` (the last two once the author confirmed the closing) |
 | `progress` | The last work, from the object `massmail:Progress`: `{mailingId, job, done, total, at}`, `job` being `prepare`, `discard` or `handover` |
 | `task` | The task at the mailing: `{kind, role, status, subject, assignees}` |
 
@@ -412,7 +464,12 @@ most one task.
 
 The author is the account that created the mailing. A preparation that failed for another cause
 than its list, and a failed hand-over or discarding, get no task: the kernel lists them for the
-administrators. A mailing closed by the upgrade from an older version gets none either.
+administrators. A mailing closed by the upgrade from an older version gets none either, nor does
+a closed mailing whose closing was confirmed (`confirmClose`).
+
+For the task, a prepared mailing whose inputs cannot be read any more counts as `changed`, but
+only when an input is gone: the object is not found, not readable, has no content, or has too many
+parts. Any other error of reading is passed on.
 
 The task carries `status: "open"`, the `role`, `origin: "massmail"` and a `subject` of the form
 `<kind> · <detail>`: `fix_list · massmail.missing_columns`, `fix_rows · 3/2000` (rows with errors
@@ -434,10 +491,15 @@ task of the module that does not fit its state, or without the task its state wa
 (`massmail.task_mismatch`). `checked` and `changed` count as one there, because a foreign object
 (the letterhead) can change a mailing without an order on it. Frozen mailings are not checked.
 
-**The closing task.** A closed mailing keeps its task `closed` until someone closes that task
-(`done` or `cancelled`); the hourly check then detaches it and freezes the mailing. See
-[known limits](#known-limits-of-this-version) for versions of `tasks` that do not let a task with
-a role be closed.
+**The closing task.** A closed mailing keeps its task `closed` until its author confirms it with
+`confirmClose {id}`. Nothing else ends it: the module `tasks` never lets a task with a role be set
+`done` or `cancelled` (`tasks.status_reserved`). The caller of `confirmClose` is one of the task's
+`assignees`, or whoever may write the mailing; anyone else gets `rights.denied`. A mailing that is
+not closed answers `massmail.not_closed`. The module unlinks the ends of the task (`assignees`,
+`escalateTo`, `concerns`, `editor`), detaches it, and writes `Closed.closedAt` and
+`Closed.closedBy` (the caller's account). It answers `{mailing, closedAt, closedBy}`; a repeated
+call answers the same values and writes nothing. A confirmed mailing wants no task any more, and
+the next hourly check freezes it.
 
 The task is a notice, never a condition: no operation asks whether a task hangs.
 
@@ -450,14 +512,20 @@ happen:
   carries the order to send, is closed: `massmail:Closed` with `reason: "sent"` and the numbers
   counted over its mails (`mails`, `handed`, `sent`, `failed`, `cancelled`, `skippedRows`,
   `errorRows`).
-- A closed mailing gets its closing task; once that task is done, the task is detached and the
-  mailing frozen.
+- A closed mailing gets its closing task; once its author confirmed it (`confirmClose`), the
+  mailing is frozen.
 - A prepared mailing that is not approved, and one with an error of its list, get the task that
   fits their state now.
 
-Each mailing is read afresh and written in an order of its own, at the version read. A run visits
-at most 2000 mailings of each kind. So a mailing is closed up to an hour after `mail` sent its
-last mail.
+Each mailing is read afresh and written in an order of its own, at the version read. A run lists
+only the mailings that are not frozen (`_frozen = false`), page by page, and works them oldest
+first, by the time of the subtype it found them by. It writes at most 200 mailings (fewer with the
+parameter `max`) and reads on only while 6 seconds have not passed since it started; the others
+wait for the next run. More than 20000 open mailings of one kind are an error
+(`massmail.too_many_open`): close or delete old mailings. The answer is
+`{visited, closed, frozen, tasks, left}`: mailings looked at, closed, frozen, with a task brought
+in step, and left for the next run. So a mailing is closed up to an hour after `mail` sent its last
+mail, or later when many mailings are open.
 
 ## Hooks
 
@@ -467,14 +535,14 @@ transaction hooks read at the end of an order and may refuse it as a whole.
 | Hook | On | What it does |
 |---|---|---|
 | `checkMailing` | *before* create, update, delete of `massmail:Mailing`, and link and unlink of `mailbox`, `letterhead`, `list` | Template, mailbox, letterhead and list change only in a state that allows it (`massmail.loading`, `massmail.mailing_fixed`). The values `replyTo`, `fromName` and `maxMailSizeKb` are checked as in `createMailing`. The deprecated attributes of older versions are the module's (`massmail.module_only`). `fourEyes` cannot be switched off (`massmail.four_eyes`). A mailing with prepared mails is not deleted (`massmail.has_deliveries`), an approved one never (`massmail.mailing_fixed`) |
-| `checkModuleOnly` | *before* create, update, delete of `massmail:Preparing`, `Prepared`, `Discarding`, `Approved`, `HandOver`, `Stopping`, `Closed` and `massmail:Progress` | These are attached, changed and detached by the module only (`massmail.module_only`), with these exceptions: a writer of the mailing may detach `Preparing` and attach `Discarding` (with `then`) at a mailing that is not approved; `Stopping` is attached at an approved mailing that is not closed, set `final`, and detached while not `final`, by whoever holds the right. Deleting the whole mailing passes here; `checkMailing` decides |
+| `checkModuleOnly` | *before* create, update, delete of `massmail:Preparing`, `Prepared`, `Discarding`, `Approved`, `HandOver`, `Stopping`, `Closed` and `massmail:Progress` | These are attached, changed and detached by the module only (`massmail.module_only`), with these exceptions: a writer of the mailing may detach `Preparing` (while it is prepared or after a failed preparation) and attach `Discarding` (with `then` and nothing else) at a mailing that is not approved; `Stopping` is attached at an approved mailing that is not closed, set `final`, and detached while not `final`, by whoever holds the right. Deleting the whole mailing passes here; `checkMailing` decides |
 | `checkRecipient` | *before* create, update, delete of `massmail:Recipient`, and attach of a type to a mail carrying it | `massmail:Recipient` is the module's. `mail:SendOrder` is attached to a mail of a mailing only by the module, only to a valid mail, and only while the mailing is approved, not closed and not ending. `mail:DepositOrder` never: the mails of a mailing stay out of the archive (`massmail.module_only`) |
 | `checkApproval` | *before* update and delete of `massmail:Approval`; transaction, on create | Only the module changes or deletes an approval (`massmail.module_only`). A new approval stands only together with the `massmail:Approved` of its mailing that links to it (`massmail.approval_mismatch`): an approval made by hand is refused |
-| `syncTask` | *after* update, attach, detach at `massmail:Mailing`, and link and unlink of `mailbox`, `letterhead`, `list` | Brings the [task](#tasks) in step. When a writer detaches `Preparing` from a mailing with mails already made, it attaches `Discarding` with `then: "draft"` |
+| `syncTask` | *after* update, attach, detach at `massmail:Mailing`, and link and unlink of `mailbox`, `letterhead`, `list` | Brings the [task](#tasks) in step. When a writer detaches `Preparing` from a mailing with mails already made, it attaches `Discarding` with `then: "draft"`. When a writer attaches `Discarding`, it detaches `Preparing` and writes the module's attributes of `Discarding`. When a writer links a list to a draft directly, it attaches `Preparing`, as `acceptList` does |
 | `onStopping` | *after* create and delete of `massmail:Stopping` | Attaching pauses the campaign at `mail`, detaching by a person resumes it; nothing at a closed mailing |
 | `onDeleted` | *after* delete of `massmail:Mailing` | The list and the progress object of the mailing are deleted with it (not a frozen list) |
 | `checkTask` | transaction, `massmail:Mailing` | The task fits the state (`massmail.task_mismatch`) |
-| `checkDeliveries` | transaction, `massmail:Recipient` created or attached | No mailing has two mails for one line of its list (`massmail.duplicate_line`) |
+| `checkDeliveries` | transaction, `massmail:Recipient` created or attached | No mailing has two mails for one line of its list (`massmail.duplicate_line`), and a prepared, not yet approved mailing has as many mails as `Prepared.total` (`massmail.mails_mismatch`). Only mails created in the order, or with `massmail:Recipient` attached in it, are looked at: a mail that got its order to send or its send log is not |
 | `upgradeStock` | lifecycle `upgrade` | Brings mailings of older versions into this form, see [the upgrade](#the-upgrade-from-030) |
 
 ## Filters
@@ -498,22 +566,22 @@ and `status`.
 | HTTP | Codes |
 |---|---|
 | 400 | `massmail.bad_params` (a parameter is missing or wrong; `params.param` names it), `massmail.unknown_operation` (no operation of that name; also `renderBatch`, `sendBatch`, `cancel` and `acknowledge`, which are gone) |
-| 404 | `massmail.not_a_mailing` (also: a step by a caller without the right at the work type), `massmail.not_readable` (the mailbox or the letterhead cannot be read by the caller), `massmail.no_line` |
-| 409 | `massmail.not_draft`, `massmail.loading`, `massmail.mailing_fixed`, `massmail.module_only`, `massmail.not_preparing`, `massmail.approved` (`discard` at an approved mailing), `massmail.has_deliveries` (deleting a mailing with prepared mails), `massmail.changed`, `massmail.render_failed_rows`, `massmail.not_approvable`, `massmail.count_mismatch`, `massmail.four_eyes`, `massmail.human_required`, `massmail.approval_mismatch`, `massmail.not_stoppable`, `massmail.task_mismatch`, `massmail.duplicate_line`, `massmail.upgrade_pending` |
+| 404 | `massmail.not_a_mailing` (also: a step by a caller without the right at the work type), `massmail.not_readable` (the mailbox or the letterhead cannot be read by the caller), `massmail.no_line`, `rights.denied` (the module's own, see below) |
+| 409 | `massmail.not_draft`, `massmail.loading`, `massmail.mailing_fixed`, `massmail.module_only`, `massmail.not_preparing`, `massmail.approved` (`discard` at an approved mailing), `massmail.has_deliveries` (deleting a mailing with prepared mails), `massmail.changed`, `massmail.render_failed_rows`, `massmail.not_approvable`, `massmail.count_mismatch`, `massmail.four_eyes`, `massmail.human_required`, `massmail.approval_mismatch`, `massmail.not_stoppable`, `massmail.task_mismatch`, `massmail.duplicate_line`, `massmail.mails_mismatch` (a prepared mailing has another number of mails than rows), `massmail.too_many_open` (`watch`: more than 20000 open mailings of one kind), `massmail.not_closed` (`confirmClose` at a mailing that is not closed), `massmail.upgrade_pending` |
 | 422 | `massmail.bad_template`, `massmail.no_sender`, `massmail.too_many_parts` (more than 500 assets, or more than 8 MiB of assets), `massmail.bad_answer` (`mail:compose` named no mail); as an error of `preview` and otherwise recorded at the row (`Recipient.error`): `massmail.render_failed`, `massmail.bad_address`, `massmail.no_recipient`, `massmail.too_large`; as an error of `preview` and otherwise recorded at the preparation (`Preparing.listError`): `massmail.bad_list`, `massmail.missing_columns`, `massmail.no_rows`, `massmail.list_too_large` |
 
 The kernel passes on only these four statuses from module code; every error of the module has
 one of them. `massmail.not_approved` is declared with status 409 and not raised.
 
 Where an operation itself finds that the caller lacks a right (`acceptList`, `prepare`,
-`discard`, `approve`, `stop`, `confirmClose`), it answers `rights.denied` with status 404, as the kernel
-does, and a hint; a right the
-kernel refuses is the kernel's own `rights.denied`. Errors of the kernel and of `mail` are passed
-on unchanged, among them `module.timeout` (the call ran too long and wrote nothing),
+`discard`, `approve`, `stop`, `confirmClose`), it answers `rights.denied` with status 404, as the
+kernel does, and a hint; a right the kernel refuses is the kernel's own `rights.denied`. Errors of
+the kernel and of `mail` are passed on unchanged, among them `operation.human_only` (`approve` by
+an agent, a drone or module code), `module.timeout` (the call ran too long and wrote nothing),
 `module.upgrade_pending` (the upgrade is still running), the passing conflicts `version.changed`,
-`order.retry` and `lock.held`, and whatever `mail:compose` and the campaign operations refuse. A
-failed call of another module aborts the whole order, so a step in which `mail` refuses wrote
-nothing.
+`order.retry` and `lock.held`, and whatever `mail:compose` and the campaign operations refuse
+(`mail.header_mismatch`, `mail.campaign_in_use`, …). A failed call of another module aborts the
+whole order, so a step in which `mail` refuses wrote nothing.
 
 ## The upgrade from 0.3.0
 
@@ -551,14 +619,18 @@ carry, so a call that fails is simply repeated.
   finished message (`original`), `mail:SendOrder`, and the campaign operations `pauseCampaign`,
   `resumeCampaign`, `cancelCampaign` and `deleteCampaign`. `requires` names the module, not a
   version, so the kernel does not check it; with a `mail` that lacks them the preparation fails.
-- **The closing task needs a `tasks` that lets it be closed.** The mailing is frozen once its
-  task `closed` is `done` or `cancelled`. A version of `tasks` that refuses these statuses for a
-  task with a role (`tasks.status_reserved`) leaves the mailing closed and not frozen.
+- **The closing task is ended by `confirmClose` only.** The module `tasks` refuses `done` and
+  `cancelled` for a task with a role (`tasks.status_reserved`). A closed mailing nobody confirms
+  stays closed and is not frozen.
+- **Four eyes compares one account.** `fourEyes` compares the approver with the account that
+  created the mailing, and with nothing else: not with an agent that worked for the approver, and
+  not with people who changed the mailing later.
 - **Reading the rows that failed.** `progress` gives the number of rows with errors, not the
   rows. The reason of each stands at `Recipient.error` of its placeholder mail; the profiles for
   persons name no right on `massmail:Recipient`. `preview` with the line of a row answers the
   error of that row.
-- **A mailing is closed by the hourly check**, up to an hour after its last mail went out.
+- **A mailing is closed by the hourly check**, up to an hour after its last mail went out. One
+  run writes at most 200 mailings and works for 6 seconds; with more work it takes several runs.
 
 ## Breaking changes against 0.3.0
 
@@ -595,7 +667,8 @@ A client, a drone or a tenant written against `0.3.0` breaks at these points.
 10. **A change after the preparation** makes the mailing `changed`; `prepare` no longer checks it
     again. `discard` with `then: "prepare"` prepares it anew.
 11. **A mailing with prepared mails is not deleted directly** (`massmail.has_deliveries`), an
-    approved one never. A closed mailing is frozen once its closing task is done.
+    approved one never. A closed mailing is frozen once its author confirmed the closing task with
+    the new operation `confirmClose`.
 12. **Tasks** are `fix_list`, `fix_rows`, `prepare_again`, `approve` and `closed`. The kinds
     `prepare_failed`, `prepare_stalled`, `check_needed`, `rows_failed`, `handover_stopped` and
     `rows_not_handed` are gone. An order that leaves a mailing with a task that does not fit is
@@ -607,7 +680,8 @@ A client, a drone or a tenant written against `0.3.0` breaks at these points.
     `readyToHandOver` and `readyToCancel` are new; `needsPrepare`, `preparing`, `handingOver`,
     `taskDue`, `renderFailed` and `handFailed` are gone.
 15. **Errors.** New: `massmail.approved`, `massmail.has_deliveries`, `massmail.task_mismatch`,
-    `massmail.duplicate_line`, `massmail.not_stoppable`, `massmail.approval_mismatch`,
+    `massmail.duplicate_line`, `massmail.mails_mismatch`, `massmail.too_many_open`,
+    `massmail.not_closed`, `massmail.not_stoppable`, `massmail.approval_mismatch`,
     `massmail.upgrade_pending`. Gone: `massmail.already_loaded`, `massmail.bad_rows`,
     `massmail.too_many_rows`, `massmail.not_dispatcher`, `massmail.not_sender`,
     `massmail.unknown`.

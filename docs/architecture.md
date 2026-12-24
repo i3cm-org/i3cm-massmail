@@ -51,7 +51,7 @@ createMailing ──► draft
                     │  stop ──► stopped (campaign paused) ── resume ──► back
                     │  stop final ──► ending ── stepCancel … ──► closed, reason ended
                     ▼
-                 closed ── closing task done ──► frozen
+                 closed ── confirmClose (the author) ──► watch: frozen
 ```
 
 1. **Create.** `createMailing` stores the template (subject, body in Markdown, HTML or text,
@@ -69,7 +69,8 @@ createMailing ──► draft
    attaches `massmail:Recipient` to it. A row that is skipped or cannot be built gets a
    placeholder mail without recipients. An error of the list as a whole is kept at the
    preparation and gives the author a task. The last portion attaches `massmail:Prepared` with
-   the numbers and two fingerprints: of the inputs, and of the prepared mails.
+   the numbers and two fingerprints: of the inputs as they were when the preparation started, and
+   of the prepared mails.
 4. **Preview.** `preview` builds the mail of one row and returns its parts and size without
    storing anything.
 5. **Change and discard.** A prepared mailing may still be changed; it then counts as `changed`
@@ -87,8 +88,8 @@ createMailing ──► draft
    campaign at `mail`; detaching it resumes. With `final` the drone cancels the campaign in
    sections (`stepCancel`) and the mailing is closed with reason `ended`.
 9. **Close.** The hourly check `watch` closes a mailing whose mails are all out (reason `sent`),
-   with the numbers counted over its mails. A closed mailing gets a closing task; once that task
-   is done, the mailing is frozen.
+   with the numbers counted over its mails. A closed mailing gets a closing task; once its author
+   confirmed it (`confirmClose`), the next check freezes the mailing.
 
 [developer/walkthrough.md](developer/walkthrough.md) shows these steps as HTTP calls,
 [developer/operations.md](developer/operations.md) every operation, the step contract, the hooks
@@ -103,16 +104,17 @@ it is approved, keeps `fourEyes` on, and refuses to delete a mailing with prepar
 **The state** is the subtypes, and they are the module's: the operations check the caller, then
 attach, write and detach them as the module's carrier `system` with the profile `keeper`. The hook
 `checkModuleOnly` refuses everyone else, with three exceptions that are meant as ways to act: a
-writer of the mailing detaches `Preparing` (stop the preparation) and attaches `Discarding`; the
-author and an approver attach and detach `Stopping` and set `final`. So a person can act with a
-plain order of the kernel as well as with an operation
+writer of the mailing detaches `Preparing` (stop the preparation) and attaches `Discarding` (with
+`then` alone; the module writes the rest); the author and an approver attach and detach `Stopping`
+and set `final`. So a person can act with a plain order of the kernel as well as with an operation
 ([0026](decisions/0026-the-state-follows-from-subtypes.md)).
 
 **The work in portions** is done by the operations drone. Each kind of work is a subtype that is a
 processing type of the kernel (`Preparing`, `Discarding`, `HandOver`, `Stopping` with `final`) and
 has a filter the drone finds it by. The drone's profiles (`preparer`, `handover`) reach these
-subtypes only; the step operations do the work as the carrier. The kernel counts failed attempts
-and attaches the failure type; the module counts nothing
+subtypes only; the step operations do the work as the carrier. The profiles for persons carry no
+write on `Preparing`, `Discarding` and `HandOver`, so these steps are not theirs. The kernel
+counts failed attempts and attaches the failure type; the module counts nothing
 ([0031](decisions/0031-the-kernel-counts-failed-work.md)).
 
 **The mails** are objects of `mail` in the room of the mailbox, created by the module's carrier
@@ -130,8 +132,8 @@ approval made by hand is refused.
 carrier, whenever a subtype is attached or detached or the mailing changes; the transaction hook
 `checkTask` refuses any order that leaves a mailing with a task that does not fit its state
 ([0028](decisions/0028-tasks-from-an-object-hook-checked-by-a-transaction-hook.md)). What no hook
-sees is the business of the one schedule, `watch`: mails that are all out, a closing task that is
-done, a letterhead that changed
+sees is the business of the one schedule, `watch`: mails that are all out, a closing that was
+confirmed, a letterhead that changed
 ([0021](decisions/0021-one-hourly-check-no-schedule-per-mailing.md)).
 
 **Stopping** is a subtype too. The hook `onStopping` pauses and resumes the campaign at `mail`;
@@ -163,7 +165,8 @@ ending is work of the drone ([0029](decisions/0029-stopping-is-a-subtype.md)).
 | Mails deleted per call of `stepDiscard` | 25 |
 | Mails handed over per portion of `stepHandOver` | 50 |
 | Attempts of failed work before the kernel attaches the failure type | 3 |
-| Mailings of each kind one run of `watch` visits | 2000 |
+| Mailings one run of `watch` writes, and the time it works | 200, 6 s |
+| Open mailings of one kind `watch` lists | 20000 |
 | Mailings per section of the upgrade, old rows deleted per call and mailing | 10, 200 |
 | Size of one mail (`maxMailSizeKb`) | default and at most 2 MiB, counted as `mail` counts it: the base64 length of HTML, text, images and attachments |
 | Recipients, images, attachments of one mail | 100, 100, 50 |

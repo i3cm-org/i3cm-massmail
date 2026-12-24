@@ -15,7 +15,7 @@ profiles an account holds the kernel lists with `GET /v1/assignments`.
 | `massmail:approver` | persons who release mailings | Everything of `reader`; approve; stop, resume and end approved mailings; work on the task of a mailing. The responsible role of the task `approve` |
 | `massmail:preparer` | the account of the operations drone that prepares and discards | Read and write `massmail:Preparing` and `massmail:Discarding` and nothing else: it finds and locks the mailings with that work and calls `stepPrepare` and `stepDiscard`. It cannot read a mailing, a list or a mail; the module does the work as its carrier |
 | `massmail:handover` | the account of the operations drone that hands over and ends | Read and write `massmail:HandOver` and `massmail:Stopping` and nothing else: it calls `stepHandOver` and `stepCancel` |
-| `massmail:keeper` | nobody | Held by the module's carrier `system` only. In the room `massmail` it writes the state of mailings, the lists, the progress and the tasks. In the room `root` it writes the part `massmail:Recipient` of the mails and their order to send, makes mails through `mail:compose`, and reads mailboxes, campaigns, send logs, accounts of persons and carriers |
+| `massmail:keeper` | nobody | Held by the module's carrier `system` only. In the room `massmail` it writes the state of mailings, the lists, the progress and the tasks, and reads the failures of the work (the four failure types). In the room `root` it writes the part `massmail:Recipient` of the mails and their order to send, makes mails through `mail:compose`, and reads mailboxes, campaigns, send logs, accounts of persons and carriers |
 
 Each profile says whom it is for (`assign`): `reader`, `author` and `approver` are given to
 persons, `preparer` and `handover` to an account, `keeper` to the carrier.
@@ -26,7 +26,7 @@ send at `mail`: the module makes the mails and gives them the order to send as i
 
 The state of a mailing is written by the module only. People act through the operations, or
 through the few direct steps the module allows: detaching `massmail:Preparing`, attaching
-`massmail:Discarding`, attaching and detaching `massmail:Stopping`
+`massmail:Discarding` (with `then` only), attaching and detaching `massmail:Stopping`
 ([operations](../developer/operations.md#hooks)).
 
 ## The operations drone
@@ -39,7 +39,8 @@ its documentation describes, with an account that holds `massmail:preparer` and
 
 **Without the drone** a list of more than 25 rows is not prepared, prepared mails are not
 discarded, and **no approved mailing is handed over**: nothing goes out. An account with these
-two profiles can do each step by hand ([walkthrough](../developer/walkthrough.md)).
+two profiles can do each step by hand ([walkthrough](../developer/walkthrough.md)). `author` and
+`approver` do not carry the rights to prepare, discard or hand over step by step.
 
 When work fails, the drone reports it to the kernel. The kernel counts three attempts with a
 waiting time between them, then marks the mailing as failed (`prepare_failed`, `discard_failed`,
@@ -52,11 +53,12 @@ anew.
 
 Nothing gets the order to send until a person approves the mailing:
 
-- **Only persons approve.** `approve` refuses agents and drones (`massmail.human_required`), even
-  when they hold `approver`. The module knows a person by the account type
-  (`base:PersonAccount`): an agent given a person's credentials counts as that person, so keep
-  the credentials of approvers to the people themselves. Give `approver` to people who check what
-  goes out.
+- **Only persons approve.** `approve` is an operation for persons only: the kernel refuses agents,
+  drones and module code (`operation.human_only`), even when they hold `approver`, and the module
+  checks it again (`massmail.human_required`). The module knows a person by the account type
+  (`base:PersonAccount`): an agent given a person's credentials counts as that person, so keep the
+  credentials of approvers to the people themselves. Give `approver` to people who check what goes
+  out.
 - **The approval is bound to what was prepared.** It names the number of mails and the
   fingerprint of the prepared mails. A change of the template, the mailbox, the letterhead, the
   list or an asset after the preparation makes the mailing `changed`, and `approve` refuses until
@@ -68,7 +70,9 @@ Nothing gets the order to send until a person approves the mailing:
   it) may not approve it; once on, it stays on. Set it when the mailing is created, for example
   `createMailing {"name": "Invitation", "mailbox": "<id>", "subject": "…", "body": "…",
   "toColumns": ["to"], "fourEyes": true}`; `approve` by its author then answers
-  `massmail.four_eyes`.
+  `massmail.four_eyes`. Four eyes compares the approver only with the account that created the
+  mailing. It does not consider an agent that worked for the approver, nor people who changed the
+  mailing later.
 - **Without `approver`.** `approve` by a person who may not create a `massmail:Approval` answers
   `rights.denied`, with the hint to ask for `massmail:approver`.
 - **What is fixed after approval.** The mails are finished messages at `mail` when the person
@@ -97,12 +101,14 @@ The author of a mailing and every holder of `approver` may stop an approved mail
 
 - A mailing whose mails are all out is closed by the module's hourly check, up to an hour after
   the last mail. `progress` then shows `closed` with the numbers.
-- A closed mailing gets the task `closed` for its author. Once that task is done, the next hourly
-  check freezes the mailing: it stays as the record of what was sent. With a version of `tasks`
-  that does not let a task with a role be closed, the mailing stays closed and is not frozen.
+- A closed mailing gets the task `closed` for its author. The author confirms it with
+  `confirmClose {id}`; the task cannot be set done in the views of `tasks`. A person the task is
+  assigned to, or whoever may write the mailing, may confirm. The next hourly check then freezes
+  the mailing: it stays as the record of what was sent. A mailing nobody confirms stays closed and
+  is not frozen.
 - An approved mailing is never deleted. A draft is deleted with the kernel's delete; a mailing
   with prepared mails with `discard {id, then: "delete"}`, which removes its mails at `mail` as
-  well.
+  well and needs the right to delete the mailing.
 - The mails themselves belong to `mail` and follow its rules. The module asks that they are kept
   out of the archive and get no copy in the sent folder.
 
@@ -112,7 +118,8 @@ The author of a mailing and every holder of `approver` may stop an approved mail
 at most 25 rows (and 256 KiB) is prepared within that call. Any longer list is prepared by the
 operations drone, 25 rows per portion; `progress` shows how far it is (`preparing.done` of
 `preparing.total`). Every row becomes a mail in the mailbox of the mailing, visible at `mail`
-while the preparation still runs; none of them is sent before the approval.
+while the preparation still runs; none of them is sent before the approval. A list linked to a
+draft directly (a file put into the mailing's folder) is prepared in the same way.
 
 - **An error of the list as a whole** (not readable, a column missing, no row, more than 5000
   rows, larger than 16 MiB) stops the preparation. The author gets the task `fix_list`; `progress`
@@ -123,7 +130,11 @@ while the preparation still runs; none of them is sent before the approval.
   `checked_with_errors`, and the author gets the task `fix_rows`. `preview` with the line of a row
   tells why it fails. Correct the list, `discard` the prepared mails, and take the list in again.
 - **Any other failure** (a broken template, a mailbox without a sender address, an asset that
-  cannot be read) is failed work: see [the operations drone](#the-operations-drone).
+  cannot be read) is failed work: see [the operations drone](#the-operations-drone). `acceptList`
+  itself does not fail with it; the list is taken in.
+- **After a failed preparation** a new list is taken in at once when no mails were made. When
+  mails of the first portions exist, `acceptList` answers `massmail.has_deliveries`: `discard`
+  first.
 
 ## Tasks
 
@@ -138,7 +149,7 @@ in the views of `tasks`. No profile of `tasks` is needed for that: whoever holds
 | `fix_rows` | the mailing is prepared and some rows could not be built | `massmail:author` | the author | correct the list or the template, `discard`, and take the list in again |
 | `prepare_again` | a prepared mailing was changed (also: its letterhead or an asset) | `massmail:author` | the author | `discard {id, then: "prepare"}` |
 | `approve` | the mailing is prepared without faulty rows | `massmail:approver` | nobody: everyone holding the role sees it | a person holding `massmail:approver` looks at the mails (`preview`) and calls `approve` |
-| `closed` | the mailing is closed | `massmail:author` | the author | look at the numbers (`progress`), then close the task; the mailing is frozen after that |
+| `closed` | the mailing is closed | `massmail:author` | the author | look at the numbers (`progress`), then call `confirmClose`; the mailing is frozen after that |
 
 The subject of a task is short and names no content of the mailing, for example
 `fix_list · massmail.missing_columns`, `fix_rows · 3/2000`, `prepare_again`, `approve · 1997`,
@@ -151,9 +162,10 @@ is refused (`massmail.task_mismatch`). A change of a letterhead shows in the tas
 that use it at the next hourly check, up to an hour later; `progress` shows `changed` at once.
 
 **The hourly check.** The module declares one schedule, `watch`, which the kernel runs every hour:
-it closes mailings whose mails are all out, freezes closed ones after their task, and brings tasks
-in step. Like every schedule of the kernel it can come to rest after repeated failures; you see
-its notice with the kernel's schedules and set it going again there.
+it closes mailings whose mails are all out, freezes closed ones once their closing task was
+confirmed, and brings tasks in step. A run writes at most 200 mailings, oldest first; the rest
+waits for the next run. Like every schedule of the kernel it can come to rest after repeated
+failures; you see its notice with the kernel's schedules and set it going again there.
 
 ## Updating from 0.3.0
 
@@ -183,6 +195,7 @@ With the sample in [`examples/club-invitation`](../../examples/club-invitation):
 5. A person with `approver` calls `approve` with the number of mails. The operations drone gives
    the mails their order to send, and `mail` sends them; `progress` shows `handing_over`, then
    `sending`, and after the hourly check `closed` with the numbers.
+6. The author calls `confirmClose`; the next hourly check freezes the mailing.
 
 [developer/walkthrough.md](../developer/walkthrough.md) has every step as a `curl` call,
 [developer/templates.md](../developer/templates.md) explains templates, letterheads and lists.
