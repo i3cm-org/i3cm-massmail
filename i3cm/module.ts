@@ -36,8 +36,8 @@ export const profiles: Profile[] = [
    */
   { name: "author", assign: "person", includes: ["massmail:reader"], rights: [
     { sign: "+", art: ["create", "write", "delete"], types: ["massmail:Mailing", "massmail:Letterhead", "massmail:Asset", "massmail:RecipientList"], room: "massmail" },
-    { sign: "+", art: ["write", "delete"], types: ["massmail:Preparing"], room: "massmail" },
-    { sign: "+", art: ["create", "write"], types: ["massmail:Discarding"], room: "massmail" },
+    { sign: "+", art: ["delete"], types: ["massmail:Preparing"], room: "massmail" },
+    { sign: "+", art: ["create"], types: ["massmail:Discarding"], room: "massmail" },
     { sign: "+", art: ["create", "write", "delete"], types: ["massmail:Stopping"], room: "massmail" },
     { sign: "+", art: ["write"], types: ["tasks:Task"], room: "massmail" } ] },
   /**
@@ -50,7 +50,6 @@ export const profiles: Profile[] = [
    */
   { name: "approver", assign: "person", includes: ["massmail:reader"], rights: [
     { sign: "+", art: ["create"], types: ["massmail:Approval"], room: "massmail" },
-    { sign: "+", art: ["write"], types: ["massmail:HandOver"], room: "massmail" },
     { sign: "+", art: ["create", "write", "delete"], types: ["massmail:Stopping"], room: "massmail" },
     { sign: "+", art: ["write"], types: ["tasks:Task"], room: "massmail" } ] },
   /**

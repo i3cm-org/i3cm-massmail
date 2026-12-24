@@ -38,7 +38,7 @@ pub const PORTION: usize = 25;
 
 const THEN: [&str; 3] = ["draft", "prepare", "delete"];
 
-/// `discard {id, then?}`: by a writer of the mailing; `then` is `draft` (default), `prepare` or
+/// `discard {id, then?}`: by a writer of the mailing (with `then: "delete"` one who may delete it as well); `then` is `draft` (default), `prepare` or
 /// `delete`. Stops a running preparation. Refused for an approved mailing (`massmail.approved`);
 /// a mailing already being discarded answers as it is. Answers `{mailing, state}`.
 pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -52,7 +52,9 @@ pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ));
     }
     let m = mailing::load(host, &id, false)?;
-    if !host.may(&m.id, &format!("write@{MAILING}"))? {
+    if !host.may(&m.id, &format!("write@{MAILING}"))?
+        || (then == "delete" && !host.may(&m.id, &format!("delete@{MAILING}"))?)
+    {
         return Err(mailing::denied(&m.id));
     }
     let s = state::state(&m.view, None);
@@ -79,7 +81,7 @@ pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
 }
 
 /// `stepDiscard {id, tx?, portion?}`: the next step of discarding, by the operations drone
-/// (profile `preparer`) or by a writer of the mailing. Answers `{more, tx: "", phase}`.
+/// (profile `preparer`) or the carrier. Answers `{more, tx: "", phase}`.
 pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     if !may_work(host, &id, DISCARDING)? {

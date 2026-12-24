@@ -284,6 +284,16 @@ pub fn plan(id: &str, view: &Value, w: Option<&Wanted>) -> Vec<Value> {
     }
 }
 
+/// The errors that tell an input of a mailing is gone or out of reach (a mailbox, letterhead or
+/// list deleted or unlinked): the mailing counts as changed. Any other error is passed on.
+const GONE: [&str; 5] = [
+    "object.not_found",
+    "massmail.not_a_mailing",
+    "massmail.not_readable",
+    "massmail.too_many_parts",
+    "content.none",
+];
+
 /// The state of a mailing as the task follows it: with the fingerprint of its inputs now when it
 /// is prepared and not approved, so that "changed" shows.
 pub(crate) fn state_now(host: &dyn Host, view: &Value) -> Result<State, String> {
@@ -292,10 +302,13 @@ pub(crate) fn state_now(host: &dyn Host, view: &Value) -> Result<State, String> 
         // inputs that cannot be read any more (a mailbox unlinked) count as a change
         let input = crate::mailing::from_view(host, view.clone(), true)
             .and_then(|m| crate::mailing::input_fingerprint(host, &m));
-        return Ok(match input {
-            Ok(i) => state::state(view, Some(&i)),
-            Err(_) => State::Changed,
-        });
+        return match input {
+            Ok(i) => Ok(state::state(view, Some(&i))),
+            Err(e) if GONE.contains(&error_id_of(&e).as_deref().unwrap_or_default()) => {
+                Ok(State::Changed)
+            }
+            Err(e) => Err(e),
+        };
     }
     Ok(s)
 }

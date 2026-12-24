@@ -196,6 +196,8 @@ pub fn step_hand_over(host: &dyn Host, params: &Value) -> Result<Value, String> 
         if attr_str(&r, "error").is_some()
             || attr_str(&r, "skipped").is_some()
             || has(v, SEND_ORDER)
+            || has(v, SEND_LOG)
+            || v.get("frozen").and_then(Value::as_bool) == Some(true)
         {
             continue;
         }

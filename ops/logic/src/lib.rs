@@ -222,7 +222,7 @@ pub fn status(id: &str) -> u16 {
         | "massmail.no_recipient"
         | "massmail.too_many_parts"
         | "massmail.bad_answer" => 422,
-        "rights.denied" => 403,
+        "rights.denied" => 404,
         _ => 400,
     }
 }

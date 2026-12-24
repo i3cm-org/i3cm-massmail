@@ -506,7 +506,8 @@ The kernel passes on only these four statuses from module code; every error of t
 one of them. `massmail.not_approved` is declared with status 409 and not raised.
 
 Where an operation itself finds that the caller lacks a right (`acceptList`, `prepare`,
-`discard`, `approve`, `stop`), it answers `rights.denied` with status 400 and a hint; a right the
+`discard`, `approve`, `stop`, `confirmClose`), it answers `rights.denied` with status 404, as the kernel
+does, and a hint; a right the
 kernel refuses is the kernel's own `rights.denied`. Errors of the kernel and of `mail` are passed
 on unchanged, among them `module.timeout` (the call ran too long and wrote nothing),
 `module.upgrade_pending` (the upgrade is still running), the passing conflicts `version.changed`,

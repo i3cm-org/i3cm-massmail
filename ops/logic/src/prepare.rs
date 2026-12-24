@@ -101,7 +101,7 @@ pub(crate) fn repeated(params: &Value, a: &Map<String, Value>) -> bool {
 }
 
 /// May the caller do the work of a step on this mailing: the carrier, or whoever may write the
-/// work type (`write@<type>`, the drone's profile and the author's).
+/// work type (`write@<type>`: the profiles of the drones).
 pub(crate) fn may_work(host: &dyn Host, id: &str, t: &str) -> Result<bool, String> {
     Ok(host.is_system()? || host.may(id, &format!("write@{t}"))?)
 }
@@ -310,7 +310,7 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
 }
 
 /// `stepPrepare {id, tx?, portion?}`: the next portion of the preparation, by the operations
-/// drone (profile `preparer`) or by a writer of the mailing. Answers `portion`, the number of the
+/// drone (profile `preparer`) or the carrier. Answers `portion`, the number of the
 /// portion applied in the drone's run (1 for a call without `tx` or `portion`). A `portion` the
 /// module wrote already answers `repeated: true` and does nothing. Answers `{more, tx: "", progress:
 /// {done, total}}`; `more: false` also when there is nothing to do (no `Preparing`, or an error of

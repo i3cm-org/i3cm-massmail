@@ -1546,3 +1546,92 @@ fn a_portion_the_drone_repeats_is_not_done_twice() {
         .unwrap();
     assert_eq!(r["rolledBack"], json!(false));
 }
+
+// ---------- smaller findings ----------
+
+fn module_ts() -> String {
+    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../i3cm/module.ts")).unwrap()
+}
+
+fn profile_rows(module: &str, name: &str) -> Vec<String> {
+    let p = &module[module.find(&format!("name: \"{name}\"")).unwrap()..];
+    let p = &p[..p.find("] },").unwrap()];
+    p.lines()
+        .filter(|l| l.contains("sign:"))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn author_and_approver_hold_only_the_rights_of_their_steps() {
+    let module = module_ts();
+    let author = profile_rows(&module, "author");
+    let row = |rows: &[String], t: &str| {
+        rows.iter()
+            .filter(|r| r.contains(&format!("\"{t}\"")))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(row(&author, PREPARING).len(), 1);
+    assert!(row(&author, PREPARING)[0].contains("art: [\"delete\"]"));
+    assert!(row(&author, DISCARDING)[0].contains("art: [\"create\"]"));
+    let approver = profile_rows(&module, "approver");
+    assert!(row(&approver, HANDOVER).is_empty());
+}
+
+#[test]
+fn discarding_to_delete_needs_the_right_to_delete() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    h.deny("acct-author", &format!("delete@{MAILING}"));
+    let e = h
+        .run("discard", &json!({ "id": id, "then": "delete" }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "rights.denied");
+    h.run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap();
+}
+
+#[test]
+fn every_status_of_the_module_passes_the_kernel() {
+    for id in [
+        "rights.denied",
+        "massmail.not_a_mailing",
+        "massmail.mails_mismatch",
+        "massmail.too_many_open",
+        "massmail.not_closed",
+        "massmail.bad_template",
+        "massmail.whatever",
+    ] {
+        assert!(STATUSES.contains(&status(id)), "{id}");
+    }
+    assert_eq!(status("rights.denied"), 404);
+}
+
+#[test]
+fn the_hand_over_skips_a_mail_that_has_its_log_already() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    approve(&h, &id, 3).unwrap();
+    let mails = recipients_of(&h, &id);
+    h.edit(&mails[0], |o| {
+        o.parts.insert(
+            SEND_LOG.into(),
+            json!({ "outcome": "sent" }).as_object().cloned().unwrap(),
+        );
+        o.frozen = true;
+    });
+    hand_over_all(&h, &id);
+    assert!(!h.carries(&mails[0], SEND_ORDER));
+    assert!(h.carries(&mails[1], SEND_ORDER));
+    assert!(h.carries(&mails[2], SEND_ORDER));
+}
+
+#[test]
+fn an_input_gone_makes_the_mailing_changed() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    h.k.borrow_mut().objects.remove("lh1");
+    h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(task_of(&h, &id).unwrap().0, "prepare_again");
+}
