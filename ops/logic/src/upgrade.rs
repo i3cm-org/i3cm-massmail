@@ -574,9 +574,9 @@ pub fn watch_upgrade(host: &dyn Host, _params: &Value) -> Result<Value, String> 
 /// `discard` of a mailing of an older version the upgrade left waiting (not approved): tries it
 /// again as `watchUpgrade` does (again while rows or mails are still to delete and
 /// [`BUDGET_MS`] have not passed) and brings it over as the upgrade would: one with `status`
-/// `cancelled` is closed (`massmail:Closed`, reason `ended`) and frozen, any other becomes a draft (its campaign
-/// cancelled, its mails that never went out and the campaign deleted; prepared anew when it has a
-/// list). Answers `{mailing, state}`, with `upgradeWaiting` while it still waits.
+/// `cancelled` is closed (`massmail:Closed`, reason `ended`) and frozen, any other becomes a
+/// draft (its campaign cancelled, its mails that never went out and the campaign deleted;
+/// prepared anew when it has a list). Answers `{mailing, state}`, with `upgradeWaiting` while it still waits.
 pub(crate) fn discard_waiting(host: &dyn Host, v: &Value) -> Result<Value, String> {
     let id = id_of(v);
     let mut view = v.clone();
@@ -609,8 +609,8 @@ pub(crate) fn discard_waiting(host: &dyn Host, v: &Value) -> Result<Value, Strin
 /// cursor in `state.after`, up to [`SECTION`] each and for [`BUDGET_MS`] at most (the rest
 /// of a page follows in the next section, `state.page` naming those of it worked already). A
 /// mailing already left waiting (by an earlier upgrade, or a section run twice) is left as it is;
-/// one with `status` but without a reason (restored from elsewhere, say) is worked as new. Answers `{more, state: {after, done,
-/// waiting, waitingCount}}`.
+/// one with `status` but without a reason (restored from elsewhere, say) is worked as new.
+/// Answers `{more, state: {after, page, done, waiting, waitingCount}}`.
 pub fn upgrade_stock(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !host.is_system()? {
         return Err(module_only());

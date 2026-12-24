@@ -168,7 +168,10 @@ Against earlier states of this unreleased version:
   for 6 seconds at most and reads at most 200 mails of an approved mailing (`counting` with
   more); `watchUpgrade` reads only the mailings that wait, `discard` of one stops after 6 seconds.
   A finished mailing loses its old `dispatcher` (the approving person), so `mail` lets nobody
-  queue under its campaign again. The module never writes `status`.
+  queue under its campaign again. The section's time counts from its start; `state.page` names
+  only the mailings of the current page worked already. A mailing with `status` but without
+  `upgradeWaiting` (restored after the upgrade) is left by `watchUpgrade` to the upgrade hook of
+  the next version, which works it as new. The module never writes `status`.
 - **`approve` requires `fingerprint`**: without it `massmail.fingerprint_required` (400), another
   one than `Prepared.fingerprint` is `massmail.fingerprint_mismatch` (409); prepared mails without
   a fingerprint are `massmail.not_approvable`. `preview` answers the

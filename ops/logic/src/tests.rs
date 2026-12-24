@@ -3698,3 +3698,74 @@ fn watch_upgrade_leaves_a_mailing_without_a_reason_to_the_hook() {
     upgrade_only(&h);
     assert!(h.attrs("oc", MAILING).get("status").is_none());
 }
+
+#[test]
+fn discard_of_an_old_mailing_without_a_reason() {
+    // not approved: brought over
+    let h = Fake::new();
+    legacy_with_queued(&h, "oc", "cancelled", 1);
+    let r = h
+        .run("discard", &json!({ "id": "oc", "then": "draft" }))
+        .unwrap();
+    assert_eq!(r["state"], json!("closed"));
+    assert!(h.attrs("oc", MAILING).get("status").is_none());
+    // approved: refused, it waits for the hook of the next version
+    let h = Fake::new();
+    legacy_with_queued(&h, "oa", "approved", 1);
+    let e = h
+        .run("discard", &json!({ "id": "oa", "then": "draft" }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.approved");
+    assert_eq!(h.attrs("oa", MAILING)["status"], json!("approved"));
+}
+
+#[test]
+fn a_section_whose_time_is_up_at_once_still_works_one_mailing() {
+    let h = Fake::new();
+    for i in 0..3 {
+        legacy_with_queued(&h, &format!("o{i}"), "approved", 0);
+    }
+    // every reading of the clock takes longer than the budget of a section
+    *h.tick.borrow_mut() = upgrade::BUDGET_MS + 1;
+    let mut state = Value::Null;
+    for n in 1..=3u64 {
+        let r = h
+            .run_as_system("upgradeStock", &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0", "state": state }))
+            .unwrap();
+        state = r["state"].clone();
+        assert_eq!(state["done"], json!(n));
+    }
+    assert!(
+        h.of_type(MAILING)
+            .iter()
+            .all(|m| h.attrs(m, MAILING).get("status").is_none())
+    );
+}
+
+#[test]
+fn the_page_keeps_only_the_mailings_still_listed() {
+    let h = Fake::new();
+    h.put(
+        "ob",
+        MODULE_ROOM,
+        MAILING,
+        json!({ "name": "ob", "subject": "s", "body": "b", "status": "draft", "rows": 450 }),
+    );
+    for i in 0..450 {
+        h.put(
+            &format!("d{i:03}"),
+            MODULE_ROOM,
+            DELIVERY,
+            json!({ "mailingId": "ob", "line": i + 2 }),
+        );
+    }
+    // a page that names a mailing brought over meanwhile
+    let state =
+        json!({ "after": null, "page": ["oa-gone"], "done": 1, "waiting": [], "waitingCount": 0 });
+    let r = h
+        .run_as_system("upgradeStock", &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0", "state": state }))
+        .unwrap();
+    assert_eq!(r["more"], json!(true));
+    assert_eq!(r["state"]["page"], json!([]));
+    assert_eq!(r["state"]["done"], json!(1));
+}

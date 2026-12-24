@@ -780,7 +780,8 @@ deleted at `mail`. The next run of `watchUpgrade` then brings the mailing over.
 - **A mailing with `status` but without `upgradeWaiting`** (one put back from elsewhere, a
   restore, after the upgrade ran) is not picked up by `watchUpgrade`. The upgrade hook of the
   next version of the module works it as new; until then `discard` brings one that is not
-  approved over.
+  approved over. An approved one has no way out until then (`discard` answers
+  `massmail.approved`).
 - **A draft of an older version without mails** is brought over without asking `mail`: an empty
   campaign of it that `mail` still holds is not deleted. If that campaign was cancelled, the
   preparation fails with `mail.campaign_cancelled`; `discard` the mailing (it deletes the
