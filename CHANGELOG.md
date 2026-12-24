@@ -142,8 +142,12 @@ Against earlier states of this unreleased version:
   and then deleted, so that a draft is prepared with a new one. One that has to wait keeps
   `status`, gets the reason at `upgradeWaiting` and `upgradeWaitingAt` (shown by `progress` as
   state `upgrade_pending`, and in the params of `massmail.upgrade_pending`), and is named in
-  `state.waiting`; the hourly `watch` tries two of them per run, those tried longest ago first
-  (`migrated`). The module never writes `status`.
+  `state.waiting`; the new hourly schedule `watchUpgrade` tries two of them per run, in turn by the
+  hour. Of a mailing not approved the mails that never went out (drafts, failed ones without the
+  order to send) are deleted before the campaign; a mail sent but not frozen yet keeps a draft
+  waiting until `mail` freezes it. `discard` tries a waiting mailing once more and brings it over.
+  An error of the module's own is kept as the reason (`error:<id>`) and the next mailing goes on.
+  The module never writes `status`.
 - **A mail of a row's key with another message** (but for `Date` and `Message-ID`) is deleted and
   the row stored again, when it is the mailing's, unsent and not frozen.
 - **`approve` takes `fingerprint`** (optional; clients should send it): another one than

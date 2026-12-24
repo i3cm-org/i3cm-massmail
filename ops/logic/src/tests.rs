@@ -2692,7 +2692,7 @@ fn a_mail_of_an_older_version_without_a_mailbox_keeps_the_status() {
                 .unwrap(),
         );
     });
-    let r = h.run_as_system("watch", &json!({})).unwrap();
+    let r = h.run_as_system("watchUpgrade", &json!({})).unwrap();
     assert_eq!(r["migrated"], 1);
     assert!(h.attrs("oc", MAILING).get("status").is_none());
     assert!(h.attrs("oc", MAILING).get("upgradeWaiting").is_none());
@@ -2706,34 +2706,28 @@ fn the_hourly_check_tries_the_waiting_mailings_in_turn() {
     }
     upgrade_all(&h);
     let at = |h: &Fake, id: &str| h.attrs(id, MAILING)["upgradeWaitingAt"].clone();
-    let before: Vec<Value> = ["oa", "ob", "oc"].iter().map(|id| at(&h, id)).collect();
-    // two per run, those tried longest ago first
-    h.advance(3600);
-    h.run_as_system("watch", &json!({})).unwrap();
-    let first: Vec<bool> = ["oa", "ob", "oc"]
-        .iter()
-        .zip(&before)
-        .map(|(id, b)| at(&h, id) != *b)
-        .collect();
-    assert_eq!(
-        first.iter().filter(|x| **x).count(),
-        upgrade::WATCH_MAILINGS
-    );
-    h.advance(3600);
-    h.run_as_system("watch", &json!({})).unwrap();
-    // the one left out before is tried now
-    let left = ["oa", "ob", "oc"]
-        .iter()
-        .zip(&first)
-        .find(|(_, t)| !**t)
-        .map(|(id, _)| *id)
-        .unwrap();
-    let i = ["oa", "ob", "oc"].iter().position(|x| *x == left).unwrap();
-    assert_ne!(at(&h, left), before[i]);
+    // two per run, in turn by the hour: within three hours every one is tried
+    let mut tried = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        let before: Vec<Value> = ["oa", "ob", "oc"].iter().map(|id| at(&h, id)).collect();
+        h.advance(3600);
+        let r = h.run_as_system("watchUpgrade", &json!({})).unwrap();
+        assert_eq!(r["waiting"], 3);
+        let now: Vec<&str> = ["oa", "ob", "oc"]
+            .iter()
+            .zip(&before)
+            .filter(|(id, b)| at(&h, id) != **b)
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(now.len(), upgrade::WATCH_MAILINGS);
+        tried.extend(now);
+    }
+    assert_eq!(tried.len(), 3);
     assert_eq!(h.send_all(&[]), 3);
     let mut migrated = 0;
     for _ in 0..2 {
-        migrated += h.run_as_system("watch", &json!({})).unwrap()["migrated"]
+        h.advance(3600);
+        migrated += h.run_as_system("watchUpgrade", &json!({})).unwrap()["migrated"]
             .as_u64()
             .unwrap();
     }
@@ -2784,7 +2778,7 @@ fn an_approved_mailing_still_sending_keeps_its_status_until_its_mails_are_out() 
     assert_eq!(err_params(&e)["waiting"], p["upgradeWaiting"]);
     // its mails go out as approved; the hourly check brings it over then
     assert_eq!(h.send_all(&[]), 3);
-    let r = h.run_as_system("watch", &json!({})).unwrap();
+    let r = h.run_as_system("watchUpgrade", &json!({})).unwrap();
     assert_eq!(r["migrated"], 1);
     assert!(h.attrs("oa", MAILING).get("status").is_none());
     assert_eq!(h.attrs("oa", CLOSED)["reason"], json!("sent"));
@@ -2927,4 +2921,139 @@ fn a_row_taken_in_twice_at_one_moment_gets_two_message_ids() {
     unique.sort();
     unique.dedup();
     assert_eq!(unique.len(), 3);
+}
+
+#[test]
+fn the_upgrade_deletes_the_mails_that_never_went_out_and_then_the_campaign() {
+    for status in ["draft", "cancelled"] {
+        let h = Fake::new();
+        legacy_with_queued(&h, "od", status, 1);
+        // a draft and a failed mail of the campaign: nothing holds them, they keep the campaign
+        for (m, s) in [("od-d", "draft"), ("od-f", "failed")] {
+            h.put(
+                m,
+                MAIL_ROOM,
+                MAIL,
+                json!({ "campaign": "od", "queueMailbox": "mb1", "sendStatus": s }),
+            );
+        }
+        let state = upgrade_all(&h);
+        assert_eq!(state["waiting"], json!([]), "{status}");
+        assert!(!h.exists("od-d") && !h.exists("od-f"));
+        assert!(h.of_type(CAMPAIGN).is_empty(), "{status}");
+        assert!(h.attrs("od", MAILING).get("status").is_none());
+        assert_eq!(h.send_all(&[]), 0);
+    }
+}
+
+#[test]
+fn a_mail_sent_but_not_frozen_keeps_a_draft_waiting_and_discard_tries_again() {
+    let h = Fake::new();
+    legacy_with_queued(&h, "od", "draft", 0);
+    h.put(
+        "od-s",
+        MAIL_ROOM,
+        MAIL,
+        json!({ "campaign": "od", "queueMailbox": "mb1", "sendStatus": "sent" }),
+    );
+    h.edit("od-s", |o| {
+        o.parts.insert(
+            SEND_LOG.into(),
+            json!({ "outcome": "sent" }).as_object().cloned().unwrap(),
+        );
+    });
+    let state = upgrade_all(&h);
+    assert_eq!(state["waiting"][0]["reason"], json!("campaign:mb1"));
+    // discard tries once more: still waiting
+    let r = h
+        .run("discard", &json!({ "id": "od", "then": "draft" }))
+        .unwrap();
+    assert_eq!(r["state"], json!("upgrade_pending"));
+    assert_eq!(r["upgradeWaiting"]["reason"], json!("campaign:mb1"));
+    // once mail froze the sent mail, discard brings the mailing over
+    h.edit("od-s", |o| o.frozen = true);
+    let r = h
+        .run("discard", &json!({ "id": "od", "then": "draft" }))
+        .unwrap();
+    assert_eq!(r["state"], json!("draft"));
+    let a = h.attrs("od", MAILING);
+    assert!(a.get("status").is_none() && a.get("upgradeWaiting").is_none());
+    assert!(h.of_type(CAMPAIGN).is_empty());
+}
+
+#[test]
+fn an_error_of_one_mailing_keeps_the_next_from_waiting() {
+    let h = Fake::new();
+    legacy_with_queued(&h, "oa", "cancelled", 0);
+    legacy_with_queued(&h, "ob", "cancelled", 0);
+    // mail answers no probe for the first: its error, and the next goes on
+    h.answer("mail:deleteCampaign", Ok(json!({ "campaign": "x" })));
+    let state = h
+        .run_as_system(
+            "upgradeStock",
+            &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0" }),
+        )
+        .unwrap()["state"]
+        .clone();
+    assert_eq!(state["waiting"][0]["id"], json!("oa"));
+    assert_eq!(
+        state["waiting"][0]["reason"],
+        json!("error:massmail.bad_answer")
+    );
+    assert_eq!(
+        h.attrs("oa", MAILING)["upgradeWaiting"],
+        json!("error:massmail.bad_answer")
+    );
+    assert!(h.attrs("oa", MAILING)["upgradeWaitingAt"].is_string());
+    assert!(h.attrs("ob", MAILING).get("status").is_none());
+    // a call of mail that fails aborts the whole run (the kernel's rule): nothing is written,
+    // and the next hour's run takes the mailings in another turn
+    h.answer(
+        "mail:deleteCampaign",
+        Err(
+            json!({ "error_id": "lock.held", "description": "held", "params": {}, "status": 409 })
+                .to_string(),
+        ),
+    );
+    let before = h.attrs("oa", MAILING);
+    h.run_as_system("watchUpgrade", &json!({})).unwrap_err();
+    assert_eq!(h.attrs("oa", MAILING), before);
+    h.advance(3600);
+    h.run_as_system("watchUpgrade", &json!({})).unwrap();
+    assert!(h.attrs("oa", MAILING).get("status").is_none());
+}
+
+#[test]
+fn a_queued_mail_of_an_older_version_without_the_order_keeps_the_status() {
+    let h = Fake::new();
+    legacy_with_queued(&h, "oc", "cancelled", 0);
+    // queued in the way of an older version, from the mailbox, without mail:SendOrder: the
+    // cancelling of mail does not reach it
+    h.put(
+        "oc-q",
+        MAIL_ROOM,
+        MAIL,
+        json!({ "campaign": "oc", "queueMailbox": "mb1", "sendStatus": "queued" }),
+    );
+    let state = upgrade_all(&h);
+    assert_eq!(state["waiting"][0]["reason"], json!("queued:oc-q"));
+    assert_eq!(h.attrs("oc", MAILING)["status"], json!("cancelled"));
+    assert!(h.exists("oc-q"));
+}
+
+#[test]
+fn a_campaign_with_too_many_mails_to_count_waits() {
+    let h = Fake::new();
+    legacy_with_queued(&h, "oc", "cancelled", 0);
+    for i in 0..=upgrade::COUNT_MAX {
+        h.put(
+            &format!("oc-w{i}"),
+            MAIL_ROOM,
+            MAIL,
+            json!({ "campaign": "oc", "queueMailbox": "mb1", "sendStatus": "withdrawn" }),
+        );
+    }
+    let state = upgrade_all(&h);
+    assert_eq!(state["waiting"][0]["reason"], json!("counting"));
+    assert_eq!(h.attrs("oc", MAILING)["status"], json!("cancelled"));
 }

@@ -117,6 +117,7 @@ pub fn operation(name: &str) -> Option<Op> {
         "skip" => rows::skip,
         "unskip" => rows::unskip,
         "watch" => watch::watch,
+        "watchUpgrade" => upgrade::watch_upgrade,
         "upgradeStock" => upgrade::upgrade_stock,
         "checkMailing" => hooks::check_mailing,
         "checkModuleOnly" => hooks::check_module_only,

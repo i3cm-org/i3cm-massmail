@@ -118,10 +118,6 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
         .and_then(Value::as_u64)
         .map_or(MAX_PER_RUN, |m| (m as usize).min(MAX_PER_RUN));
     let start = host.now();
-    // mailings of an older version the upgrade left waiting (something still queued at mail);
-    // a failure here keeps them waiting and does not stop the rest
-    let migrated =
-        crate::upgrade::go_on(host, start + chrono::Duration::milliseconds(BUDGET_MS)).unwrap_or(0);
     let mut found = Vec::new();
     for t in [APPROVED, CLOSED, PREPARED, PREPARING] {
         listed(host, t, &mut found)?;
@@ -191,6 +187,6 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     let left = found.len() as u64 - visited;
     Ok(
-        json!({ "visited": visited, "closed": closed, "frozen": frozen_n, "tasks": tasks, "left": left, "unfreezable": unfreezable, "migrated": migrated }),
+        json!({ "visited": visited, "closed": closed, "frozen": frozen_n, "tasks": tasks, "left": left, "unfreezable": unfreezable }),
     )
 }

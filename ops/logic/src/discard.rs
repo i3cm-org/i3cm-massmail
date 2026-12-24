@@ -57,6 +57,25 @@ pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
             "give then draft, prepare or delete",
         ));
     }
+    // a mailing of an older version the upgrade left waiting: tried once more and brought over
+    if let Ok(v) = host.get(&id)
+        && let Some(a) = part(&v, MAILING)
+        && a.get("status").is_some_and(|s| !s.is_null())
+        && v.get("frozen").and_then(Value::as_bool) != Some(true)
+    {
+        let id = id_of(&v);
+        if !host.may(&id, &format!("write@{MAILING}"))? {
+            return Err(mailing::denied(&id));
+        }
+        if attr_str(a, "status").as_deref() == Some("approved") {
+            return Err(error(
+                "massmail.approved",
+                "an approved mailing is not discarded",
+                json!({ "id": id, "hint": "it is brought over once its mails are out" }),
+            ));
+        }
+        return crate::upgrade::discard_waiting(host, &v);
+    }
     let m = mailing::load(host, &id, false)?;
     if !host.may(&m.id, &format!("write@{MAILING}"))?
         || (then == "delete" && !host.may(&m.id, &format!("delete@{MAILING}"))?)

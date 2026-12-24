@@ -22,7 +22,7 @@
 //! no unfrozen mail of the campaign (whatever mailbox it names, or none) may still go out, deleted
 //! (`mail:deleteCampaign`), so that a preparation starts a new one. One that is not settled keeps
 //! its `status`, gets the reason at `upgradeWaiting`, is tried again in a further round, and after
-//! [`ROUNDS`] is named in `state.waiting`; the hourly `watch` goes on with it.
+//! [`ROUNDS`] is named in `state.waiting`; the hourly `watchUpgrade` goes on with it.
 //!
 //! Every step goes by what the objects carry (an attribute `status` at an open mailing), so a call
 //! that fails is simply repeated.
@@ -162,15 +162,25 @@ fn draft(host: &dyn Host, view: &Value) -> Result<bool, String> {
 /// Calls of `mail:cancelCampaign` (and of `mail:deleteCampaign`) per mailbox and mailing in one
 /// call at most.
 const CANCEL_CALLS: usize = 20;
-/// Rounds over the mailings left waiting within one upgrade; the hourly `watch` goes on after it.
+/// Rounds over the mailings left waiting within one upgrade; `watchUpgrade` goes on after it.
 const ROUNDS: u64 = 3;
-/// Mailings left waiting the hourly `watch` tries per run at most.
+/// Mailings left waiting `watchUpgrade` tries per run at most.
 pub const WATCH_MAILINGS: usize = 2;
+/// Unfrozen mails of one campaign read per try at most; with more the mailing waits (`counting`).
+pub const COUNT_MAX: usize = 2000;
+/// Mails of a campaign never sent (drafts, failed ones) deleted per try at most, 50 per order.
+const DELETE_MAX: usize = 200;
 
 /// The attributes the upgrade writes at a mailing it left waiting: why (`upgradeWaiting`) and
 /// when it last tried (`upgradeWaitingAt`). Written by the module only; emptied when the mailing is
 /// brought over.
 pub(crate) const UPGRADE_ATTRS: &[&str] = &["upgradeWaiting", "upgradeWaitingAt"];
+
+fn send_status(mail: &Value) -> String {
+    part(mail, MAIL)
+        .and_then(|a| attr_str(a, "sendStatus"))
+        .unwrap_or_default()
+}
 
 /// Whether a mail at `mail` may still go out: it has the order to send, or it is queued in the
 /// way of an older version (no outcome yet, and neither a draft nor cancelled, withdrawn, sent
@@ -186,68 +196,104 @@ fn queued(mail: &Value) -> bool {
     {
         return false;
     }
-    let status = part(mail, MAIL)
-        .and_then(|a| attr_str(a, "sendStatus"))
-        .unwrap_or_default();
-    !["draft", "cancelled", "withdrawn", "sent", "failed"].contains(&status.as_str())
+    !["draft", "cancelled", "withdrawn", "sent", "failed"].contains(&send_status(mail).as_str())
 }
 
-/// The mailboxes the mails of a campaign name, and the first mail that may still go out with the
-/// mailbox it names, if any.
-type CampaignMails = (Vec<String>, Option<(String, Option<String>)>);
+/// Whether a mail of the campaign never went out and nothing holds it: a draft or a failed one
+/// without the order to send. It would keep the campaign from being deleted; the module deletes it.
+fn unsent(mail: &Value) -> bool {
+    !has(mail, SEND_ORDER) && ["draft", "failed"].contains(&send_status(mail).as_str())
+}
 
-/// The unfrozen mails of a mailing's campaign at `mail`, whatever mailbox they name (or none):
-/// the mailboxes they name, and the first that may still go out with its mailbox, if any.
-fn campaign_mails(host: &dyn Host, id: &str) -> Result<CampaignMails, String> {
-    let all = all_as_system(
+/// The unfrozen mails of a mailing's campaign at `mail`, whatever mailbox they name (or none).
+struct CampaignMails {
+    /// The mailboxes they name.
+    boxes: Vec<String>,
+    /// The first that may still go out, with the mailbox it names.
+    open: Option<(String, Option<String>)>,
+    /// Those never sent that nothing holds ([`unsent`]).
+    unsent: Vec<String>,
+}
+
+/// Reads the unfrozen mails of a mailing's campaign, at most [`COUNT_MAX`]: `None` with more.
+fn campaign_mails(host: &dyn Host, id: &str) -> Result<Option<CampaignMails>, String> {
+    let Some(all) = all_as_system(
         host,
         MAIL,
         &format!("campaign = '{id}' and _frozen = false"),
-        usize::MAX / 2,
+        COUNT_MAX,
     )?
-    .unwrap_or_default();
-    let (mut boxes, mut open) = (Vec::new(), None);
+    else {
+        return Ok(None);
+    };
+    let mut c = CampaignMails {
+        boxes: Vec::new(),
+        open: None,
+        unsent: Vec::new(),
+    };
     for m in &all {
         let mb = part(m, MAIL).and_then(|a| attr_str(a, "queueMailbox"));
         if let Some(b) = &mb
-            && !boxes.contains(b)
+            && !c.boxes.contains(b)
         {
-            boxes.push(b.clone());
+            c.boxes.push(b.clone());
         }
-        if open.is_none() && queued(m) {
-            open = Some((id_of(m), mb));
+        if c.open.is_none() && queued(m) {
+            c.open = Some((id_of(m), mb));
+        }
+        if unsent(m) {
+            c.unsent.push(id_of(m));
         }
     }
-    Ok((boxes, open))
+    Ok(Some(c))
 }
 
 /// Whether nothing of a mailing of an older version can go out at `mail` any more, so that its
 /// `status` may go (`mail` asks a mailing with a `status` for its approval when it sends: emptied,
 /// mails it held back would go out). A mailing that is not approved has its campaign cancelled
 /// first (only where there is a campaign or a mail to withdraw: cancelling creates a cancelled
-/// campaign) and deleted after, so that a preparation can start one anew. Answers `Ok(Err(reason))`
-/// while it has to wait.
-fn settled(host: &dyn Host, view: &Value, status: &str) -> Result<Result<(), String>, String> {
+/// campaign), its mails that never went out deleted, and the campaign deleted after, so that a
+/// preparation can start one anew. A mail sent but not frozen yet keeps the campaign until `mail`
+/// freezes it. Answers `Ok(Err(reason))` while it has to wait.
+pub(crate) fn settled(
+    host: &dyn Host,
+    view: &Value,
+    status: &str,
+) -> Result<Result<(), String>, String> {
     let approved = status == "approved";
     let id = id_of(view);
-    let (found, _) = campaign_mails(host, &id)?;
+    let read = |host: &dyn Host| campaign_mails(host, &id);
+    let Some(first) = read(host)? else {
+        return Ok(Err("counting".into()));
+    };
     let mut boxes = refs(view, "mailbox");
-    for b in found {
+    for b in first.boxes {
         if !boxes.contains(&b) {
             boxes.push(b);
         }
     }
-    let probe = |mb: &str| {
-        host.call_as_system(
+    let probe = |mb: &str| -> Result<Value, String> {
+        let p = host.call_as_system(
             "mail:deleteCampaign",
             &json!({ "mailbox": mb, "campaign": id, "probe": true }),
-        )
+        )?;
+        if p.get("deletable").and_then(Value::as_bool).is_none() {
+            return Err(error(
+                "massmail.bad_answer",
+                "mail:deleteCampaign answered no probe",
+                json!({ "hint": "update the module mail" }),
+            ));
+        }
+        Ok(p)
     };
     let has_campaign = |p: &Value| p.get("campaign").is_some_and(|c| !c.is_null());
     if !approved {
         for mb in &boxes {
-            let (_, open) = campaign_mails(host, &id)?;
-            let mine = open
+            let Some(now) = read(host)? else {
+                return Ok(Err("counting".into()));
+            };
+            let mine = now
+                .open
                 .as_ref()
                 .is_some_and(|(_, b)| b.as_deref() == Some(mb.as_str()));
             if !has_campaign(&probe(mb)?) && !mine {
@@ -263,13 +309,27 @@ fn settled(host: &dyn Host, view: &Value, status: &str) -> Result<Result<(), Str
             }
         }
     }
-    if let Some((mail, mb)) = campaign_mails(host, &id)?.1 {
+    let Some(now) = read(host)? else {
+        return Ok(Err("counting".into()));
+    };
+    if let Some((mail, mb)) = now.open {
         return Ok(Err(match mb {
             Some(_) => format!("queued:{mail}"),
             None => format!("no_mailbox:{mail}"),
         }));
     }
     if !approved {
+        // the mails that never went out: deleted, they keep the campaign from going
+        for part in now.unsent.chunks(50).take(DELETE_MAX / 50) {
+            let ops: Vec<Value> = part
+                .iter()
+                .map(|m| json!({ "op": "delete", "id": m }))
+                .collect();
+            host.order_as_system(&Value::Array(ops))?;
+        }
+        if now.unsent.len() > DELETE_MAX {
+            return Ok(Err("deleting".into()));
+        }
         for mb in &boxes {
             let p = probe(mb)?;
             if !has_campaign(&p) {
@@ -285,8 +345,8 @@ fn settled(host: &dyn Host, view: &Value, status: &str) -> Result<Result<(), Str
                     }
                 }
             }
-            // a draft is prepared anew and needs its campaign gone; of a finished mailing a
-            // cancelled campaign may stay until mail deletes it
+            // a draft is prepared anew and needs its campaign gone (a mail sent but not frozen
+            // yet keeps it); of a finished mailing a cancelled campaign may stay
             if status != "cancelled" && has_campaign(&probe(mb)?) {
                 return Ok(Err(format!("campaign:{mb}")));
             }
@@ -303,15 +363,9 @@ fn more(answer: &Value) -> bool {
 /// there were any to work.
 type Section = (u64, Vec<(String, String)>, bool);
 
-/// Works one section: up to `max` mailings with a `status` that are not frozen and not in
-/// `tried`, those tried longest ago first, and none after `until`. A mailing left waiting gets
-/// the reason and the time at `upgradeWaiting` and `upgradeWaitingAt`.
-fn section(
-    host: &dyn Host,
-    tried: &[String],
-    max: usize,
-    until: Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<Section, String> {
+/// The mailings of an older version not brought over yet (a `status` at the mailing itself, not
+/// frozen), by id.
+fn legacy(host: &dyn Host) -> Result<Vec<Value>, String> {
     let all = all_as_system(
         host,
         MAILING,
@@ -319,58 +373,116 @@ fn section(
         100_000,
     )?
     .unwrap_or_default();
-    let mut list: Vec<(String, &Value)> = all
-        .iter()
+    let mut list: Vec<Value> = all
+        .into_iter()
         // the attribute of the mailing itself (a task beside it has a `status` of its own)
         .filter(|v| part(v, MAILING).is_some_and(|a| a.get("status").is_some_and(|s| !s.is_null())))
-        .filter(|v| !tried.contains(&id_of(v)))
-        .map(|v| {
-            let at = part(v, MAILING)
-                .and_then(|a| attr_str(a, "upgradeWaitingAt"))
-                .unwrap_or_default();
-            (format!("{at}|{}", id_of(v)), v)
-        })
         .collect();
-    list.sort_by(|a, b| a.0.cmp(&b.0));
-    list.truncate(max);
-    let (mut done, mut waiting) = (0, Vec::new());
-    for (_, v) in &list {
-        if until.is_some_and(|u| host.now() >= u) {
-            break;
-        }
-        let a = part(v, MAILING).cloned().unwrap_or_default();
-        let status = attr_str(&a, "status").unwrap_or_default();
-        // `status` goes only once nothing it holds back can go out at `mail` any more
-        if let Err(why) = settled(host, v, &status)? {
-            let id = id_of(v);
-            host.order_as_system(&json!([{ "op": "update", "id": id, "types": { MAILING: {
-                "upgradeWaiting": why, "upgradeWaitingAt": stamp(host.now()) } } }]))?;
-            waiting.push((id, why));
-            continue;
+    list.sort_by_key(id_of);
+    Ok(list)
+}
+
+/// What became of one mailing of an older version.
+enum Outcome {
+    Done,
+    /// Rows of the older version left to delete: again in this round.
+    Rows,
+    Waiting(String),
+}
+
+/// Brings one mailing of an older version over, once nothing it holds back can go out at `mail`.
+/// A reason to wait, also an error of this module's own, is written at `upgradeWaiting` and
+/// `upgradeWaitingAt`, and the next mailing goes on. (An `order` or `call` that fails aborts the
+/// whole order in the kernel: those end the call; the next tries the mailings in another turn.)
+fn one(host: &dyn Host, v: &Value) -> Result<Outcome, String> {
+    let a = part(v, MAILING).cloned().unwrap_or_default();
+    let status = attr_str(&a, "status").unwrap_or_default();
+    let tried = settled(host, v, &status).and_then(|s| {
+        if s.is_err() {
+            return Ok(s);
         }
         match status.as_str() {
-            "approved" | "cancelled" => {
-                finish(host, v, &a)?;
-                done += 1;
-            }
-            _ => {
-                if draft(host, v)? {
-                    done += 1;
-                } else {
-                    // rows left to delete: the same mailing again in this round
-                    waiting.push((id_of(v), "rows".into()));
-                }
-            }
+            "approved" | "cancelled" => finish(host, v, &a).map(|_| Ok(())),
+            _ => draft(host, v).map(|d| if d { Ok(()) } else { Err("rows".into()) }),
+        }
+    });
+    let why = match tried {
+        Ok(Ok(())) => return Ok(Outcome::Done),
+        Ok(Err(r)) if r == "rows" => return Ok(Outcome::Rows),
+        Ok(Err(r)) => r,
+        Err(e) => format!(
+            "error:{}",
+            error_id_of(&e).unwrap_or_else(|| "unknown".into())
+        ),
+    };
+    let id = id_of(v);
+    host.order_as_system(&json!([{ "op": "update", "id": id, "types": { MAILING: {
+        "upgradeWaiting": why, "upgradeWaitingAt": stamp(host.now()) } } }]))?;
+    Ok(Outcome::Waiting(why))
+}
+
+/// Works one section: up to [`SECTION`] mailings of an older version not in `tried`.
+fn section(host: &dyn Host, tried: &[String]) -> Result<Section, String> {
+    let list: Vec<Value> = legacy(host)?
+        .into_iter()
+        .filter(|v| !tried.contains(&id_of(v)))
+        .take(SECTION)
+        .collect();
+    let (mut done, mut waiting) = (0, Vec::new());
+    for v in &list {
+        match one(host, v)? {
+            Outcome::Done => done += 1,
+            Outcome::Rows => waiting.push((id_of(v), "rows".into())),
+            Outcome::Waiting(why) => waiting.push((id_of(v), why)),
         }
     }
     Ok((done, waiting, !list.is_empty()))
 }
 
-/// The mailings of an older version the upgrade left waiting (something could still go out at
-/// `mail`): the hourly `watch` tries up to [`WATCH_MAILINGS`] of them per run, those tried longest
-/// ago first, while its time lasts. Answers how many it brought into the new form.
-pub(crate) fn go_on(host: &dyn Host, until: chrono::DateTime<chrono::Utc>) -> Result<u64, String> {
-    Ok(section(host, &[], WATCH_MAILINGS, Some(until))?.0)
+/// `watchUpgrade {}`: the hourly schedule for the mailings of an older version the upgrade left
+/// waiting (something could still go out at `mail`); only the module's carrier runs it. It tries
+/// up to [`WATCH_MAILINGS`] of them per run, in turn by the hour (so that one whose call of `mail`
+/// fails, which aborts the run, keeps none of the others waiting). Answers `{migrated, waiting}`.
+pub fn watch_upgrade(host: &dyn Host, _params: &Value) -> Result<Value, String> {
+    if !host.is_system()? {
+        return Err(module_only());
+    }
+    let list = legacy(host)?;
+    if list.is_empty() {
+        return Ok(json!({ "migrated": 0, "waiting": 0 }));
+    }
+    let start = (host.now().timestamp() / 3600).rem_euclid(list.len() as i64) as usize;
+    let mut migrated = 0;
+    for i in 0..WATCH_MAILINGS.min(list.len()) {
+        if matches!(one(host, &list[(start + i) % list.len()])?, Outcome::Done) {
+            migrated += 1;
+        }
+    }
+    Ok(json!({ "migrated": migrated, "waiting": list.len() as u64 - migrated }))
+}
+
+/// `discard` of a mailing of an older version the upgrade left waiting (not approved): tries it
+/// once as the upgrade does (cancel, delete the mails that never went out and the campaign) and
+/// brings it over as a draft (prepared anew when it has a list). Answers `{mailing, state}`, with
+/// `upgradeWaiting` while it still waits.
+pub(crate) fn discard_waiting(host: &dyn Host, v: &Value) -> Result<Value, String> {
+    let id = id_of(v);
+    let mut view = v.clone();
+    for _ in 0..50 {
+        match one(host, &view)? {
+            Outcome::Done => {
+                let now = host.get_as_system(&id)?;
+                return Ok(json!({ "mailing": id, "state": state::state(&now, None).key() }));
+            }
+            Outcome::Rows => view = host.get_as_system(&id)?,
+            Outcome::Waiting(why) => {
+                return Ok(json!({ "mailing": id, "state": "upgrade_pending",
+                    "upgradeWaiting": { "reason": why, "at": stamp(host.now()) } }));
+            }
+        }
+    }
+    Ok(json!({ "mailing": id, "state": "upgrade_pending",
+        "upgradeWaiting": { "reason": "rows", "at": stamp(host.now()) } }))
 }
 
 /// `upgradeStock {on, module, from, to, section?, state?}` (lifecycle hook `upgrade`).
@@ -411,7 +523,7 @@ pub fn upgrade_stock(host: &dyn Host, params: &Value) -> Result<Value, String> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let (n, left, any) = section(host, &tried, SECTION, None)?;
+    let (n, left, any) = section(host, &tried)?;
     done += n;
     for (id, why) in left {
         // a mailing that still deletes its rows is not waiting for mail

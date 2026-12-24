@@ -26,7 +26,7 @@ subtypes attached to it, see [the state](#the-state-of-a-mailing).
 | `progress` | `id` | [the state](#progress) of the mailing, its numbers, the last work and the task |
 | `skip` | `id`, `line`; optional `reason` (at most 200 characters, default `author`) | `{mailing, line, skipped: true, changed, state}`: [leaves a row out](#leaving-rows-out) of a prepared mailing; its mail is deleted *(system)* |
 | `unskip` | `id`, `line` | `{mailing, line, skipped: false, changed, state}`, with `error` when the row cannot be built: [takes a row in again](#leaving-rows-out) and stores its mail *(system)* |
-| `discard` | `id`; optional `then` (`draft`, default; `prepare`; `delete`) | `{mailing, state}`: starts [removing the prepared mails](#discarding) *(system)* |
+| `discard` | `id`; optional `then` (`draft`, default; `prepare`; `delete`) | `{mailing, state}`: starts [removing the prepared mails](#discarding) *(system)*. At a mailing of an older version the upgrade left waiting (not approved) it tries that mailing once more as the upgrade does and brings it over (`then` does not apply); while it still waits it answers `{mailing, state: "upgrade_pending", upgradeWaiting}` |
 | `stepDiscard` | `id`; optional `tx`, `portion` | `{more, tx, portion, phase}`: the next step of discarding *(system)*; the last answer carries `phase: "done"` and `then` |
 | `approve` | `id`, `count` (the number of mails that will go out); optional `fingerprint` (`Prepared.fingerprint` as shown; clients should send it) | `{mailing, approval, state}`: the [approval](#approving) of a person (the operation is declared `humanOnly`); creates the `massmail:Approval` in the caller's identity and attaches `massmail:Approved` and `massmail:HandOver` *(system)* |
 | `stepHandOver` | `id`; optional `tx`, `portion` | `{more, tx, portion, progress}`: the next portion of the [hand-over](#handing-over) *(system)* |
@@ -34,7 +34,8 @@ subtypes attached to it, see [the state](#the-state-of-a-mailing).
 | `resume` | `id` | `{mailing, state}`: detaches `massmail:Stopping` in the caller's identity |
 | `stepCancel` | `id`, optional `portion` | `{more, tx, portion, cancelled}`: one section of ending a mailing *(system)*; every call may be repeated |
 | `confirmClose` | `id` | `{mailing, closedAt, closedBy}`: the author confirms [the closing task](#tasks) of a closed mailing; the module ends the task and writes `Closed.closedAt` and `closedBy` *(system)*. The hourly check freezes the mailing afterwards |
-| `watch` | optional `max` (the most mailings the run writes; at most 200, the default) | the module's [hourly check](#the-hourly-check-watch), run by the kernel as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{visited, closed, frozen, tasks, left, unfreezable, migrated}` |
+| `watch` | optional `max` (the most mailings the run writes; at most 200, the default) | the module's [hourly check](#the-hourly-check-watch), run by the kernel as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{visited, closed, frozen, tasks, left, unfreezable}` |
+| `watchUpgrade` | none | the hourly schedule for the mailings of an older version [the upgrade](#the-upgrade-from-030) left waiting, run as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{migrated, waiting}` |
 
 `upgradeStock` and the handlers of the hooks are operations too, marked `hookOnly`: no request
 starts them. `renderBatch`, `sendBatch`, `cancel` and `acknowledge` of earlier versions are gone
@@ -590,12 +591,10 @@ fingerprint of its inputs is read on the visit), and any other not approved whos
 step. A confirmed mailing that cannot be frozen (a failure of the kernel or open work of another
 module hangs on it; filter `freezable`) is skipped and counted, so that the others go on. More
 than 20000 open mailings of one kind are an error (`massmail.too_many_open`): close or delete old
-mailings. It also goes on with the mailings of an older version the upgrade left waiting (see
-[the upgrade](#the-upgrade-from-030)), two per run, those tried longest ago first, while its time
-lasts. The answer is `{visited, closed, frozen,
-tasks, left, unfreezable, migrated}`: mailings looked at, closed, frozen, with a task brought in
-step, left for the next run, confirmed but not to be frozen, and of an older version brought
-over. So a mailing is closed up to an hour after `mail` sent its last
+mailings. The answer is `{visited, closed, frozen, tasks, left, unfreezable}`: mailings looked
+at, closed, frozen, with a task brought in step, left for the next run, and confirmed but not to
+be frozen. The mailings of an older version the upgrade left waiting have a schedule of their own,
+`watchUpgrade` (see [the upgrade](#the-upgrade-from-030)). So a mailing is closed up to an hour after `mail` sent its last
 mail, or later when many mailings are open.
 
 ## Hooks
@@ -683,18 +682,27 @@ and 3:
   (`mail:cancelCampaign`, until `more: false`, per mailbox it linked or its mails name) where a
   campaign exists or a mail is to be withdrawn (`mail` creates a cancelled campaign otherwise);
 - the unfrozen mails of its campaign are read, all of them and whatever mailbox they name, or
-  none: while one may still go out (it has the order to send, or it is queued in the way of an
-  older version and neither cancelled, withdrawn, sent nor failed), the mailing waits;
-- then the campaign of a mailing that is not approved is deleted (`mail:deleteCampaign` once the
-  probe says `deletable`), so that a draft is prepared with a new one; a draft whose campaign
-  cannot be deleted yet waits.
+  none (at most 2000 per try; with more the mailing waits, reason `counting`): while one may still
+  go out (it has the order to send, or it is queued in the way of an older version and neither
+  cancelled, withdrawn, sent nor failed), the mailing waits (`queued:<mail>`, or
+  `no_mailbox:<mail>` for one that names no mailbox);
+- then, of a mailing that is not approved, the mails of the campaign that never went out and that
+  nothing holds (a draft or a failed one without the order to send) are deleted, at most 200 per
+  try, and the campaign is deleted (`mail:deleteCampaign` once the probe says `deletable`), so
+  that a draft is prepared with a new one. A mail sent but not frozen yet keeps the campaign until
+  `mail` freezes it: a draft waits for that (`campaign:<mailbox>`).
 
 An approved mailing still sending waits until its mails are out. A mailing that waits keeps its
 `status`, gets the reason and the time at `upgradeWaiting` and `upgradeWaitingAt`, and is tried
 again in a further round (three at most); the answer names it in `state.waiting` (`{id,
-reason}`). The [hourly check](#the-hourly-check-watch) goes on with two of them per run, those
-tried longest ago first. Until then `progress` answers the state `upgrade_pending` with the
-reason, and every other operation `massmail.upgrade_pending` with it in `params.waiting`. The
+reason}`). An error of the module's own while trying one (an answer of `mail` it cannot use) is
+kept as the reason `error:<error id>`, and the next mailing goes on. A call of `mail` that fails
+aborts the whole run, as every failed call in the kernel does: nothing of it is written. The
+schedule `watchUpgrade` goes on every hour with two of the waiting mailings, in turn by the hour,
+so that one whose call fails keeps none of the others waiting. Until then `progress` answers the
+state `upgrade_pending` with the reason, `discard` tries the mailing once more (see the table
+above), and every other operation answers `massmail.upgrade_pending` with the reason in
+`params.waiting`. The
 module never writes `status` (a client neither: `massmail.module_only`).
 
 ## Known limits of this version
