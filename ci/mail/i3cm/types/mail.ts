@@ -27,6 +27,7 @@ export class Mail {
   campaignRef?: Ref<Campaign, "mails">;
   @indexed campaignKey?: string;
   @indexed campaignSlot?: string;
+  inWindow?: boolean;
 }
 
 /** The order to send a mail (stand-in). */

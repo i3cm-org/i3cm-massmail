@@ -1222,6 +1222,103 @@ fn discarding_with_delete_takes_list_progress_and_campaign() {
     assert!(h.of_type(MAIL).is_empty());
 }
 
+fn ops_called(h: &Fake) -> Vec<String> {
+    h.calls
+        .borrow()
+        .iter()
+        .map(|(op, _)| op.clone())
+        .filter(|op| op.contains("Campaign"))
+        .collect()
+}
+
+#[test]
+fn discarding_cancels_releases_deletes_the_mails_and_then_the_campaign() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(60));
+    // mails the campaign still counts in its send window
+    for m in recipients_of(&h, &id) {
+        h.edit(&m, |o| {
+            o.parts
+                .get_mut(MAIL)
+                .unwrap()
+                .insert("inWindow".into(), json!(true));
+        });
+    }
+    h.calls.borrow_mut().clear();
+    h.run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap();
+    h.as_("acct-drone");
+    let mut phases = Vec::new();
+    loop {
+        let r = h.run("stepDiscard", &json!({ "id": id })).unwrap();
+        phases.push(r["phase"].as_str().unwrap().to_string());
+        if r["more"] != json!(true) {
+            break;
+        }
+    }
+    assert_eq!(
+        phases,
+        ["release", "release", "mails", "mails", "mails", "done"]
+    );
+    assert_eq!(
+        ops_called(&h),
+        [
+            "mail:cancelCampaign",
+            "mail:deleteCampaign",
+            "mail:deleteCampaign",
+            "mail:deleteCampaign"
+        ]
+    );
+    assert!(recipients_of(&h, &id).is_empty());
+    assert!(h.of_type(CAMPAIGN).is_empty());
+    assert_eq!(state_of(&h, &id), "draft");
+}
+
+#[test]
+fn a_held_mail_while_releasing_is_tried_again_later() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    for m in recipients_of(&h, &id) {
+        h.edit(&m, |o| {
+            o.parts
+                .get_mut(MAIL)
+                .unwrap()
+                .insert("inWindow".into(), json!(true));
+        });
+    }
+    h.run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap();
+    h.as_("acct-drone");
+    h.answer(
+        "mail:deleteCampaign",
+        Err(
+            json!({ "error_id": "lock.held", "description": "held", "params": {}, "status": 409 })
+                .to_string(),
+        ),
+    );
+    let e = h.run("stepDiscard", &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "lock.held");
+    assert_eq!(h.attrs(&id, DISCARDING)["phase"], json!("cancel"));
+    while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    assert!(recipients_of(&h, &id).is_empty());
+    assert!(h.of_type(CAMPAIGN).is_empty());
+}
+
+#[test]
+fn discarding_without_a_campaign() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    for c in h.of_type(CAMPAIGN) {
+        h.k.borrow_mut().objects.remove(&c);
+    }
+    h.run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap();
+    h.as_("acct-drone");
+    while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    assert!(recipients_of(&h, &id).is_empty());
+    assert_eq!(state_of(&h, &id), "draft");
+}
+
 #[test]
 fn a_campaign_in_use_is_not_deleted() {
     let h = Fake::new();

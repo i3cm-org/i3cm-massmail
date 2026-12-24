@@ -22,8 +22,9 @@
 //! - **mail:** `compose` (a mail with `campaign`, `campaignKey`, the unique `campaignSlot`, the
 //!   original as content, linked to its `mail:Campaign`, created with the first mail),
 //!   `pauseCampaign`, `resumeCampaign`, `cancelCampaign` (in sections of [`Fake::cancel_section`]
-//!   mails: the order to send is withdrawn), `deleteCampaign` (`mail.campaign_in_use` while mails
-//!   of it exist) and the errors `mail.campaign_cancelled`, `mail.campaign_busy`,
+//!   mails: the order to send is withdrawn and the mail stays in the send window), `deleteCampaign`
+//!   (releases the withdrawn mails of the send window first, 50 per call, answering `more`; then
+//!   `mail.campaign_in_use` while open mails of it exist) and the errors `mail.campaign_cancelled`, `mail.campaign_busy`,
 //!   `mail.campaign_paused` (given with [`Fake::answer`]). [`Fake::send_all`] plays the sending
 //!   drone: every mail with `mail:SendOrder` whose campaign is not paused is sent.
 //! - **tasks:** one task per object (a second attach is `type.already_attached`), a status of
@@ -57,6 +58,9 @@ pub(crate) const MAIL_CARRIER: &str = "mail:system";
 pub(crate) const MAIL_ROOM: &str = "r-mail";
 /// The module room.
 pub(crate) const MODULE_ROOM: &str = "r1";
+/// Cancelled mails `deleteCampaign` releases per call.
+pub const RELEASE_SECTION: usize = 50;
+
 /// Types that refuse a freeze while attached.
 const NO_FREEZE: [&str; 4] = [PREPARING, DISCARDING, HANDOVER, STOPPING];
 
@@ -1339,7 +1343,10 @@ impl Fake {
             .collect();
         let n = (*self.cancel_section.borrow()).min(open.len());
         for m in &open[..n] {
-            let mut ops = vec![json!({ "op": "detach", "id": m, "type": SEND_ORDER })];
+            let mut ops = vec![
+                json!({ "op": "detach", "id": m, "type": SEND_ORDER }),
+                json!({ "op": "update", "id": m, "types": { MAIL: { "inWindow": true } } }),
+            ];
             ops.push(if self.carries(m, SEND_LOG) {
                 json!({ "op": "update", "id": m, "types": { SEND_LOG: { "outcome": "withdrawn" } } })
             } else {
@@ -1350,36 +1357,59 @@ impl Fake {
         Ok(json!({ "cancelled": n, "more": open.len() > n }))
     }
 
+    /// `deleteCampaign` as `mail` builds it: first it releases the cancelled mails still in the
+    /// send window (`inWindow`, [`RELEASE_SECTION`] per call, `{deleted: false, released, more:
+    /// true}`), then it deletes the campaign once no open mail of it is left (neither frozen nor
+    /// withdrawn), else `mail.campaign_in_use` with `open`, `sent`, `failed`, `more`, `until`.
     fn delete_campaign(&self, p: &Value) -> Result<Value, String> {
         let mailbox = p["mailbox"].as_str().unwrap_or_default();
         let campaign = p["campaign"].as_str().unwrap_or_default();
         let Some(c) = self.campaign_of(mailbox, campaign) else {
-            return Ok(json!({ "more": false }));
+            return Ok(json!({ "deleted": false, "released": 0, "more": false }));
         };
         let mails = self.mails_of(campaign);
-        if !mails.is_empty() {
+        let held: Vec<&String> = mails
+            .iter()
+            .filter(|m| self.attrs(m, MAIL).get("inWindow") == Some(&json!(true)))
+            .collect();
+        if !held.is_empty() {
+            let n = held.len().min(RELEASE_SECTION);
+            let ops: Vec<Value> = held[..n]
+                .iter()
+                .map(|m| json!({ "op": "update", "id": m, "types": { MAIL: { "inWindow": false } } }))
+                .collect();
+            self.mail_write(Value::Array(ops))?;
+            return Ok(json!({ "deleted": false, "released": n, "more": true }));
+        }
+        let outcome = |m: &str| {
+            self.attrs(m, SEND_LOG)
+                .get("outcome")
+                .and_then(Value::as_str)
+                .map(String::from)
+        };
+        let open: Vec<&String> = mails
+            .iter()
+            .filter(|m| {
+                !self.view(m).is_ok_and(|v| v["frozen"] == json!(true))
+                    && outcome(m).as_deref() != Some("withdrawn")
+            })
+            .collect();
+        if !open.is_empty() {
             let count = |o: &str| {
-                mails
-                    .iter()
-                    .filter(|m| {
-                        self.attrs(m, SEND_LOG)
-                            .get("outcome")
-                            .and_then(Value::as_str)
-                            == Some(o)
-                    })
+                open.iter()
+                    .filter(|m| outcome(m).as_deref() == Some(o))
                     .count()
             };
-            let open = mails.iter().filter(|m| self.carries(m, SEND_ORDER)).count();
             return Err(kerr(
                 "mail.campaign_in_use",
                 409,
-                "the campaign still has mails",
+                "the campaign still has open mails",
                 json!({
-                "open": open, "sent": count("sent"), "failed": count("failed"), "more": true, "until": null }),
+                "open": open.len().min(100), "sent": count("sent"), "failed": count("failed"), "more": open.len() > 100, "until": null }),
             ));
         }
         self.mail_write(json!([{ "op": "delete", "id": c }]))?;
-        Ok(json!({ "more": false }))
+        Ok(json!({ "deleted": true, "released": 0, "more": false }))
     }
 
     /// The sending drone of `mail`: every mail with the order to send whose campaign is not paused

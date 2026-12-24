@@ -6,12 +6,20 @@
 //!
 //! 1. `cancel`: `mail:cancelCampaign` until it answers `more: false` (nothing of an unapproved
 //!    mailing is queued, so this is one call as a rule);
-//! 2. `mails`: the mails of the mailing (those carrying `massmail:Recipient`) are deleted, a
+//! 2. `release`: while mails of the mailing are still counted in the send window of their mailbox
+//!    (`mail:Mail.inWindow`), `mail:deleteCampaign` until it answers `more: false`: it releases
+//!    them. The module asks first, since a call `mail` refuses (`mail.campaign_in_use` while the
+//!    prepared mails are there) fails the whole step;
+//! 3. `mails`: the mails of the mailing (those carrying `massmail:Recipient`) are deleted, a
 //!    portion of [`PORTION`] per call;
-//! 3. `campaign`: `mail:deleteCampaign` until it answers `more: false`;
-//! 4. then `Prepared` and `Discarding` are detached, and `then` is done: `draft` leaves a draft,
+//! 4. `campaign`: `mail:deleteCampaign` until it answers `more: false`; the campaign is gone then;
+//! 5. then `Prepared` and `Discarding` are detached, and `then` is done: `draft` leaves a draft,
 //!    `prepare` attaches `Preparing`, `delete` deletes the mailing (its list and progress go with
 //!    it, see the hook `onDeleted`).
+//!
+//! An error of `mail` (`lock.held` or `version.changed` while the drone of `mail` holds the mails)
+//! is passed on: the step writes nothing, and the drone tries it again later from the phase
+//! written.
 //!
 //! An approved mailing is never discarded (`massmail.approved`). Every write of the module is
 //! bound to the version of the mailing it read, so an approval in between makes it fail; a step
@@ -105,11 +113,21 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let base = crate::prepare::run_base(params, &d);
     let n = portion - base;
     let set_phase = |phase: &str| json!({ "op": "update", "id": m.id, "types": { DISCARDING: { "phase": phase, "portion": portion, "runBase": base, "tx": "" } } });
+    let delete_campaign = || host.call_as_system("mail:deleteCampaign", &campaign);
+    let more = |r: &Value| r.get("more").and_then(Value::as_bool) == Some(true);
     if phase == "cancel" {
-        let r = host.call_as_system("mail:cancelCampaign", &campaign)?;
-        if r.get("more").and_then(Value::as_bool) == Some(true) {
+        if more(&host.call_as_system("mail:cancelCampaign", &campaign)?) {
             order_expecting(host, &m.id, &version, vec![set_phase("cancel")])?;
             return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "cancel" }));
+        }
+        phase = "release".into();
+    }
+    if phase == "release" {
+        // the cancelled mails still in the send window are released before they are deleted;
+        // asked first, since a refused call would fail the whole step
+        if in_window(host, &m.id)? && more(&delete_campaign()?) {
+            order_expecting(host, &m.id, &version, vec![set_phase("release")])?;
+            return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "release" }));
         }
         phase = "mails".into();
     }
@@ -132,12 +150,9 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         phase = "campaign".into();
     }
-    if phase == "campaign" {
-        let r = host.call_as_system("mail:deleteCampaign", &campaign)?;
-        if r.get("more").and_then(Value::as_bool) == Some(true) {
-            order_expecting(host, &m.id, &version, vec![set_phase("campaign")])?;
-            return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "campaign" }));
-        }
+    if phase == "campaign" && more(&delete_campaign()?) {
+        order_expecting(host, &m.id, &version, vec![set_phase("campaign")])?;
+        return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "campaign" }));
     }
     let then = attr_str(&d, "then").unwrap_or_else(|| "draft".into());
     let mut ops = Vec::new();
@@ -159,6 +174,15 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     order_expecting(host, &m.id, &version, ops)?;
     Ok(json!({ "more": false, "tx": "", "portion": n, "phase": "done", "then": then }))
+}
+
+/// Whether mails of the mailing are still counted in the send window of their mailbox.
+fn in_window(host: &dyn Host, id: &str) -> Result<bool, String> {
+    let found = host.query_as_system(
+        MAIL,
+        &json!({ "where": format!("campaign = '{id}' and inWindow = true"), "limit": 1 }),
+    )?;
+    Ok(!items(&found).0.is_empty())
 }
 
 fn progress_done(host: &dyn Host, id: &str) -> Result<u64, String> {
