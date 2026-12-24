@@ -842,7 +842,7 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "approved": pick(APPROVED, &["at"]),
         "handOver": pick(HANDOVER, &["since", "done"]),
         "stopping": pick(STOPPING, &["at", "final"]),
-        "closed": pick(CLOSED, &["at", "reason", "mails", "handed", "sent", "failed", "cancelled", "skippedRows", "errorRows"]),
+        "closed": pick(CLOSED, &["at", "reason", "mails", "handed", "sent", "failed", "cancelled", "skippedRows", "errorRows", "closedAt", "closedBy"]),
         "progress": progress,
         "task": crate::task::shown(&m.view),
         "open": s != State::Closed,

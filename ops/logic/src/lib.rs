@@ -21,7 +21,7 @@
 //!    detaching it resumes. With `final` the drone cancels the campaign in sections
 //!    (`stepCancel`) and the mailing is closed (`massmail:Closed`).
 //! 5. The hourly schedule `watch` closes a mailing whose mails are all out, freezes a closed one
-//!    once its closing task is done, and brings tasks in step with changes it alone sees.
+//!    once its author confirmed the closing (`confirmClose`), and brings tasks in step with changes it alone sees.
 //!
 //! `massmail:Discarding` (by `discard` or directly) removes the prepared mails again and leads
 //! back to a draft, to a new preparation, or to deleting the mailing.
