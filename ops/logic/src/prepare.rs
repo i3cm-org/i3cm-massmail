@@ -408,6 +408,16 @@ pub(crate) fn fresh(host: &dyn Host) -> Value {
         "digest": null, "portion": 0, "runBase": 0, "tx": "", "listError": null, "input": null })
 }
 
+/// The errors of the module's own that end the short way without failing `acceptList`: the
+/// drone meets them again and reports them. Any other error (of the kernel, of `mail`) is passed
+/// on; a refused call fails the whole order anyway.
+const OWN_ERRORS: [&str; 4] = [
+    "massmail.bad_template",
+    "massmail.no_sender",
+    "massmail.too_many_parts",
+    "massmail.not_readable",
+];
+
 /// Run the preparation of a small list within the call, portion by portion.
 fn short_way(host: &dyn Host, id: &str) -> Result<bool, String> {
     for _ in 0..(SHORT_ROWS / PORTION_ROWS + 2) {
@@ -506,7 +516,12 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let short = bytes.len() <= SHORT_BYTES && count_lines(&bytes, &opts) <= SHORT_ROWS;
     // an error of the module's own (the template, the sender) leaves the work to the drone, which
     // reports it; the list is taken in all the same
-    let prepared = short && short_way(host, &m.id).unwrap_or(false);
+    let prepared = short
+        && match short_way(host, &m.id) {
+            Ok(done) => done,
+            Err(e) if OWN_ERRORS.contains(&error_id_of(&e).as_deref().unwrap_or_default()) => false,
+            Err(e) => return Err(e),
+        };
     let view = host.get_as_system(&m.id)?;
     Ok(
         json!({ "mailing": m.id, "list": list, "state": state::state(&view, None).key(), "prepared": prepared }),
