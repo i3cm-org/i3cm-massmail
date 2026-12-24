@@ -1,0 +1,500 @@
+//! The hooks of the module (`i3cm/module.ts`).
+//!
+//! Object hooks, phase `before` (read only, may refuse):
+//! - `checkMailing`: what a writer of a mailing may change. Template, mailbox, letterhead and list
+//!   change only in a draft, after a failed preparation, or while the mailing is prepared and not
+//!   approved (it is "changed" then); not while it is prepared or discarded
+//!   (`massmail.loading`), never once it is approved (`massmail.mailing_fixed`). The attributes of
+//!   older versions are the module's (`massmail.module_only`); `fourEyes` cannot be switched off.
+//!   A mailing with prepared mails is not deleted (`massmail.has_deliveries`: discard it with
+//!   `then: "delete"`), an approved one never.
+//! - `checkModuleOnly`: the subtypes of the state are attached, changed and detached by the module
+//!   only, with these exceptions: a writer of the mailing may detach `Preparing` (the preparation
+//!   stops; prepared mails are discarded) and attach `Discarding` (with `then`); `Stopping` is
+//!   attached, detached and set `final` by whoever may (profiles `author` and `approver`), but an
+//!   ending is not undone. Deleting the whole mailing passes (see `checkMailing`).
+//! - `checkRecipient`: `massmail:Recipient` is the module's; `mail:SendOrder` is attached to a mail
+//!   of a mailing only by the module, and only once the mailing is approved; `mail:DepositOrder`
+//!   never (a prepared mail does not go to the archive).
+//! - `checkApproval` (`update`, `delete`): only the module changes or deletes an approval.
+//!
+//! Object hooks, phase `after` (as the carrier):
+//! - `syncTask`: brings the task of the mailing in step after a change of its template, a link of
+//!   its mailbox, letterhead or list, or a type attached or detached. When a writer detaches
+//!   `Preparing` from a mailing with mails already made, it attaches `Discarding` with `then:
+//!   "draft"`.
+//! - `onStopping`: attaching `Stopping` pauses the campaign at `mail`, detaching it (by a person)
+//!   resumes it.
+//! - `onDeleted`: a deleted mailing takes its list and its progress object with it.
+//!
+//! Transaction hooks (read only, may refuse the whole order):
+//! - `checkTask`: the task of a mailing fits its state (`massmail.task_mismatch`).
+//! - `checkDeliveries`: no mailing has two mails for one line of its list
+//!   (`massmail.duplicate_line`).
+//! - `checkApproval` (`create`): a new approval stands only together with the `Approved` of its
+//!   mailing that links to it (`massmail.approval_mismatch`).
+
+use std::collections::BTreeSet;
+
+use serde_json::{Map, Value, json};
+
+use crate::mailing::{self, LEGACY_ATTRS, TEMPLATE_ATTRS};
+use crate::state::{self, State};
+use crate::task;
+use crate::*;
+
+fn op_kind(params: &Value) -> String {
+    params
+        .pointer("/op/op")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn on(params: &Value) -> String {
+    str_param(params, "on").unwrap_or_default()
+}
+
+fn values_of<'a>(params: &'a Value, t: &str) -> Option<&'a Map<String, Value>> {
+    params.pointer("/op/types")?.get(t)?.as_object()
+}
+
+fn fixed(id: &str, s: State) -> String {
+    if matches!(
+        s,
+        State::Preparing | State::Discarding | State::DiscardFailed
+    ) {
+        return error(
+            "massmail.loading",
+            "the mailing is being prepared or discarded",
+            json!({ "id": id, "state": s.key(), "hint": "wait until it is done, or detach massmail:Preparing to stop the preparation" }),
+        );
+    }
+    error(
+        "massmail.mailing_fixed",
+        "an approved mailing does not change",
+        json!({ "id": id, "state": s.key(), "hint": "stop it (stop) or let it finish" }),
+    )
+}
+
+fn mails_exist(host: &dyn Host, id: &str) -> Result<bool, String> {
+    let found = host.query_as_system(
+        RECIPIENT,
+        &json!({ "where": format!("mailingId = '{id}'"), "limit": 1 }),
+    )?;
+    Ok(!items(&found).0.is_empty())
+}
+
+/// `checkMailing` (before `create`, `update`, `delete`, and `link`/`unlink` of `mailbox`,
+/// `letterhead` and `list`).
+pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    if host.is_system()? {
+        return Ok(json!({}));
+    }
+    let id = str_param(params, "id").unwrap_or_default();
+    let values = values_of(params, MAILING);
+    if let Some(v) = values {
+        if let Some(k) = LEGACY_ATTRS
+            .iter()
+            .find(|k| v.get(**k).is_some_and(|x| !x.is_null()))
+        {
+            return Err(error(
+                "massmail.module_only",
+                &format!("{k} is written by the module only"),
+                json!({ "id": id, "hint": "leave it out" }),
+            ));
+        }
+        mailing::check_call_values(
+            v.iter()
+                .filter(|(k, _)| TEMPLATE_ATTRS.iter().any(|(t, _)| t == k))
+                .map(|(k, x)| (k.as_str(), x)),
+        )?;
+    }
+    let kind = on(params);
+    if kind == "create" && op_kind(params) == "create" {
+        return Ok(json!({}));
+    }
+    let view = match host.get_as_system(&id) {
+        Ok(v) => v,
+        Err(_) if kind == "create" => return Ok(json!({})),
+        Err(e) => return Err(e),
+    };
+    let s = state::state(&view, None);
+    match kind.as_str() {
+        "delete" => {
+            if s.approved() {
+                return Err(fixed(&id, s));
+            }
+            if mails_exist(host, &id)? {
+                return Err(error(
+                    "massmail.has_deliveries",
+                    "the mailing has prepared mails",
+                    json!({ "id": id, "hint": "discard it with then delete" }),
+                ));
+            }
+        }
+        "update" | "create" => {
+            let Some(v) = values else {
+                return Ok(json!({}));
+            };
+            if v.is_empty() {
+                return Ok(json!({}));
+            }
+            if !s.editable() {
+                return Err(fixed(&id, s));
+            }
+            let was = part(&view, MAILING)
+                .and_then(|a| a.get("fourEyes"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if was && v.get("fourEyes").is_some_and(|x| x.as_bool() != Some(true)) {
+                return Err(error(
+                    "massmail.four_eyes",
+                    "fourEyes cannot be switched off",
+                    json!({ "id": id, "hint": "leave fourEyes on" }),
+                ));
+            }
+        }
+        _ => {
+            if !s.editable() {
+                return Err(fixed(&id, s));
+            }
+        }
+    }
+    Ok(json!({}))
+}
+
+/// The mailing an object of a subtype belongs to: the object itself.
+fn mailing_view(host: &dyn Host, id: &str) -> Result<Option<Value>, String> {
+    match host.get_as_system(id) {
+        Ok(v) if has(&v, MAILING) => Ok(Some(v)),
+        Ok(_) => Ok(None),
+        Err(e) if error_id_of(&e).as_deref() == Some("object.not_found") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `checkModuleOnly` (before `create`, `update`, `delete` of the subtypes of the state and of
+/// `massmail:Progress`).
+pub fn check_module_only(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    if host.is_system()? {
+        return Ok(json!({}));
+    }
+    let t = str_param(params, "type").unwrap_or_default();
+    let id = str_param(params, "id").unwrap_or_default();
+    let op = op_kind(params);
+    // deleting the whole mailing: `checkMailing` decides
+    if op == "delete" && t != PROGRESS {
+        return Ok(json!({}));
+    }
+    let view = mailing_view(host, &id)?;
+    let may_write = || host.may(&id, &format!("write@{MAILING}"));
+    match (t.as_str(), op.as_str()) {
+        (PREPARING, "detach") => {
+            if let Some(v) = &view
+                && matches!(
+                    state::state(v, None),
+                    State::Preparing | State::PrepareFailed
+                )
+                && may_write()?
+            {
+                return Ok(json!({}));
+            }
+        }
+        (DISCARDING, "attach") => {
+            let then = values_of(params, DISCARDING)
+                .and_then(|v| attr_str(v, "then"))
+                .unwrap_or_else(|| "draft".into());
+            if let Some(v) = &view
+                && ["draft", "prepare", "delete"].contains(&then.as_str())
+                && !state::state(v, None).approved()
+                && may_write()?
+            {
+                return Ok(json!({}));
+            }
+        }
+        (STOPPING, "attach") => {
+            if let Some(v) = &view {
+                let s = state::state(v, None);
+                if s.approved() && s != State::Closed {
+                    return Ok(json!({}));
+                }
+            }
+        }
+        (STOPPING, "update") => {
+            let v = values_of(params, STOPPING).cloned().unwrap_or_default();
+            let only_final = v.keys().all(|k| k == "final")
+                && v.get("final").and_then(Value::as_bool) == Some(true);
+            if only_final {
+                return Ok(json!({}));
+            }
+        }
+        (STOPPING, "detach") => {
+            if let Some(v) = &view
+                && state::state(v, None) == State::Stopped
+            {
+                return Ok(json!({}));
+            }
+        }
+        _ => {}
+    }
+    Err(error(
+        "massmail.module_only",
+        &format!("{t} is written by the module only"),
+        json!({ "id": id, "hint": "use the operations of the module (prepare, discard, approve, stop, resume)" }),
+    ))
+}
+
+/// The mailing of a mail carrying `massmail:Recipient`, read as the carrier.
+fn mailing_of_mail(host: &dyn Host, mail: &Value) -> Result<Option<Value>, String> {
+    let Some(m) = part(mail, RECIPIENT).and_then(|r| attr_str(r, "mailingId")) else {
+        return Ok(None);
+    };
+    mailing_view(host, &m)
+}
+
+/// `checkRecipient` (before `create`, `update`, `delete` of `massmail:Recipient`, and before
+/// `attach` of any type to a mail carrying it).
+pub fn check_recipient(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let system = host.is_system()?;
+    let id = str_param(params, "id").unwrap_or_default();
+    if on(params) == "attach" {
+        let attached = str_param(params, "typeName").unwrap_or_default();
+        if attached == DEPOSIT_ORDER {
+            return Err(error(
+                "massmail.module_only",
+                "a mail of a mailing is not deposited",
+                json!({ "id": id, "hint": "the mails of a mailing stay out of the archive" }),
+            ));
+        }
+        if attached == SEND_ORDER {
+            let mail = host.get_as_system(&id)?;
+            let approved = mailing_of_mail(host, &mail)?.is_some_and(|m| {
+                has(&m, APPROVED) && !has(&m, CLOSED) && state::state(&m, None) != State::Ending
+            });
+            let r = part(&mail, RECIPIENT).cloned().unwrap_or_default();
+            let valid = attr_str(&r, "error").is_none() && attr_str(&r, "skipped").is_none();
+            if !(system && approved && valid) {
+                return Err(error(
+                    "massmail.module_only",
+                    "the mails of a mailing are handed over by the module only, once it is approved",
+                    json!({ "id": id, "hint": "approve the mailing; the module hands its mails over" }),
+                ));
+            }
+        }
+        return Ok(json!({}));
+    }
+    if on(params) == "detach" || system {
+        return Ok(json!({}));
+    }
+    Err(error(
+        "massmail.module_only",
+        "massmail:Recipient is written by the module only",
+        json!({ "id": id, "hint": "discard the mailing to remove its mails" }),
+    ))
+}
+
+/// `checkApproval`: before `update` and `delete` only the carrier; in phase `transaction` every
+/// new approval is linked from the `Approved` of its mailing.
+pub fn check_approval(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    if str_param(params, "phase").as_deref() != Some("transaction") {
+        if host.is_system()? {
+            return Ok(json!({}));
+        }
+        return Err(error(
+            "massmail.module_only",
+            "an approval is changed or deleted by the module only",
+            json!({ "id": str_param(params, "id"), "hint": "an approval stays as a record" }),
+        ));
+    }
+    for c in changed(params) {
+        if c.deleted || !c.kinds.iter().any(|k| k == "create") {
+            continue;
+        }
+        let a = host.get_as_system(&c.id)?;
+        let fits = refs(&a, "mailing").into_iter().next().is_some_and(|m| {
+            host.get_as_system(&m).is_ok_and(|mv| {
+                has(&mv, APPROVED) && refs(&mv, "approval").contains(&c.id)
+            })
+        });
+        if !fits {
+            return Err(error(
+                "massmail.approval_mismatch",
+                "an approval stands only together with the approval of its mailing",
+                json!({ "id": c.id, "hint": "approve with the operation approve" }),
+            ));
+        }
+    }
+    Ok(json!({}))
+}
+
+/// `syncTask` (after `update`, `attach`, `detach`, `link`, `unlink` at a mailing).
+pub fn sync_task(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = str_param(params, "id").unwrap_or_default();
+    let attached = str_param(params, "typeName").unwrap_or_default();
+    if attached == task::TASK {
+        return Ok(json!({}));
+    }
+    let Some(view) = mailing_view(host, &id)? else {
+        return Ok(json!({}));
+    };
+    if on(params) == "detach"
+        && attached == PREPARING
+        && !host.is_system()?
+        && !has(&view, DISCARDING)
+        && mails_exist(host, &id)?
+    {
+        host.order_as_system(&json!([{ "op": "attach", "id": id, "type": DISCARDING, "values": {
+            "then": "draft", "since": stamp(host.now()), "phase": "cancel", "tx": "", "portion": 0 } }]))?;
+        return Ok(json!({ "discarding": true }));
+    }
+    let wrote = task::sync(host, &id)?;
+    Ok(json!({ "task": wrote }))
+}
+
+/// `onStopping` (after `create` and `delete` of `massmail:Stopping`, which attaching and
+/// detaching run).
+pub fn on_stopping(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = str_param(params, "id").unwrap_or_default();
+    let op = op_kind(params);
+    if op == "delete" {
+        return Ok(json!({}));
+    }
+    let Some(view) = mailing_view(host, &id)? else {
+        return Ok(json!({}));
+    };
+    if has(&view, CLOSED) {
+        return Ok(json!({}));
+    }
+    let mailbox = refs(&view, "mailbox").into_iter().next().unwrap_or_default();
+    let campaign = json!({ "mailbox": mailbox, "campaign": id });
+    match op.as_str() {
+        "attach" => {
+            host.call_as_system("mail:pauseCampaign", &campaign)?;
+            Ok(json!({ "paused": true }))
+        }
+        "detach" if !host.is_system()? => {
+            host.call_as_system("mail:resumeCampaign", &campaign)?;
+            Ok(json!({ "resumed": true }))
+        }
+        _ => Ok(json!({})),
+    }
+}
+
+/// `onDeleted` (after `delete` of a mailing): its lists and its progress object go with it.
+pub fn on_deleted(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    if op_kind(params) != "delete" {
+        return Ok(json!({}));
+    }
+    let id = str_param(params, "id").unwrap_or_default();
+    let mut ops = Vec::new();
+    for t in [LIST, PROGRESS] {
+        let w = format!("mailingId = '{id}'");
+        for v in all_as_system(host, t, &w, 100)?.unwrap_or_default() {
+            let frozen = v.get("frozen").and_then(Value::as_bool) == Some(true);
+            if !frozen && refs(&v, "mailings").is_empty() {
+                ops.push(json!({ "op": "delete", "id": id_of(&v) }));
+            }
+        }
+    }
+    if !ops.is_empty() {
+        host.order_as_system(&Value::Array(ops))?;
+    }
+    Ok(json!({}))
+}
+
+/// One entry of `changed` of a transaction hook.
+pub(crate) struct Changed {
+    pub id: String,
+    pub kinds: Vec<String>,
+    pub deleted: bool,
+}
+
+pub(crate) fn changed(params: &Value) -> Vec<Changed> {
+    params
+        .get("changed")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|c| Changed {
+                    id: c
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    kinds: c
+                        .get("kinds")
+                        .and_then(Value::as_array)
+                        .map(|k| {
+                            k.iter()
+                                .filter_map(Value::as_str)
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    deleted: c.get("deleted").and_then(Value::as_bool) == Some(true),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `checkTask` (transaction, mailings): every changed mailing carries the task its state wants.
+pub fn check_task(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    for c in changed(params) {
+        if c.deleted {
+            continue;
+        }
+        let Some(view) = mailing_view(host, &c.id)? else {
+            continue;
+        };
+        if view.get("frozen").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if !task::fits(&view) {
+            return Err(error(
+                "massmail.task_mismatch",
+                "the task of the mailing does not fit its state",
+                json!({ "id": c.id, "state": state::state(&view, None).key(), "hint": "the module keeps the task of a mailing; leave it to the module" }),
+            ));
+        }
+    }
+    Ok(json!({}))
+}
+
+/// `checkDeliveries` (transaction, `massmail:Recipient` created or attached): no line of a list
+/// has two mails.
+pub fn check_deliveries(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let mut mailings = BTreeSet::new();
+    for c in changed(params) {
+        if c.deleted || !c.kinds.iter().any(|k| k == "create" || k == "attach") {
+            continue;
+        }
+        if let Ok(v) = host.get_as_system(&c.id)
+            && let Some(m) = part(&v, RECIPIENT).and_then(|r| attr_str(r, "mailingId"))
+        {
+            mailings.insert(m);
+        }
+    }
+    for m in mailings {
+        let all = all_as_system(
+            host,
+            RECIPIENT,
+            &format!("mailingId = '{m}'"),
+            mailing::MAX_ROWS * 2,
+        )?
+        .unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        for v in &all {
+            let line = part(v, RECIPIENT).map_or(0, |r| attr_u64(r, "line"));
+            if !seen.insert(line) {
+                return Err(error(
+                    "massmail.duplicate_line",
+                    "a line of the list has two mails",
+                    json!({ "id": m, "line": line, "hint": "repeat the step; the module makes one mail per line" }),
+                ));
+            }
+        }
+    }
+    Ok(json!({}))
+}
