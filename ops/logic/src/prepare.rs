@@ -430,6 +430,13 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": m.id, "state": s.key(), "hint": "discard the prepared mails first (discard with then draft)" }),
         ));
     }
+    if s == State::PrepareFailed && mails_made(host, &m.id)? {
+        return Err(error(
+            "massmail.has_deliveries",
+            "mails of the failed preparation are still there",
+            json!({ "id": m.id, "hint": "discard them first (discard with then prepare, or then draft before another list)" }),
+        ));
+    }
     let filename = str_param(params, "filename");
     let media_type = str_param(params, "mediaType");
     let opts = options_of(params, &filename, &media_type)?;
@@ -510,6 +517,13 @@ pub fn prepare(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": m.id, "state": s.key(), "hint": "take a list in; a prepared mailing is prepared anew with discard and then prepare" }),
         ));
     }
+    if s == State::PrepareFailed && mails_made(host, &m.id)? {
+        return Err(error(
+            "massmail.has_deliveries",
+            "mails of the failed preparation are still there",
+            json!({ "id": m.id, "hint": "discard them first (discard with then prepare, or then draft before another list)" }),
+        ));
+    }
     let mut ops = Vec::new();
     if has(&m.view, PREPARING) {
         ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
@@ -517,4 +531,13 @@ pub fn prepare(host: &dyn Host, params: &Value) -> Result<Value, String> {
     ops.push(json!({ "op": "attach", "id": m.id, "type": PREPARING, "values": fresh(host) }));
     host.order_as_system(&Value::Array(ops))?;
     Ok(json!({ "mailing": m.id, "state": State::Preparing.key() }))
+}
+
+/// Whether mails of a mailing were made already.
+fn mails_made(host: &dyn Host, id: &str) -> Result<bool, String> {
+    let found = host.query_as_system(
+        RECIPIENT,
+        &json!({ "where": format!("mailingId = '{id}'"), "limit": 1 }),
+    )?;
+    Ok(!items(&found).0.is_empty())
 }

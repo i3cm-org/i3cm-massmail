@@ -2,7 +2,7 @@
 //! attribute `status`, rows as `massmail:Delivery`, the list as the mailing's content) into the
 //! form of this version. It runs as the lifecycle hook `upgrade`, as the module's carrier, in
 //! sections: every call works up to [`SECTION`] mailings and answers `more: true` while some are
-//! left; the kernel calls again, and the module answers `module.upgrade_pending` meanwhile.
+//! left; the kernel calls again, and the kernel answers `module.upgrade_pending` for the module meanwhile.
 //!
 //! 1. **Nothing may be on its way.** An approved mailing whose rows are not all handed over
 //!    (`handedSeq` below `rows`) refuses the upgrade (`massmail.upgrade_pending`) before anything

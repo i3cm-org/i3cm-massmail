@@ -485,7 +485,13 @@ pub fn check_deliveries(host: &dyn Host, params: &Value) -> Result<Value, String
             &format!("mailingId = '{m}'"),
             mailing::MAX_ROWS * 2,
         )?
-        .unwrap_or_default();
+        .ok_or_else(|| {
+            error(
+                "massmail.list_too_large",
+                "the mailing has more mails than the module checks",
+                json!({ "id": m, "hint": "split the mailing" }),
+            )
+        })?;
         let mut seen = BTreeSet::new();
         for v in &all {
             let line = part(v, RECIPIENT).map_or(0, |r| attr_u64(r, "line"));

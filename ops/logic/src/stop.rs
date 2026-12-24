@@ -84,7 +84,13 @@ pub fn counts(host: &dyn Host, id: &str) -> Result<Map<String, Value>, String> {
         &format!("mailingId = '{id}'"),
         mailing::MAX_ROWS * 2,
     )?
-    .unwrap_or_default();
+    .ok_or_else(|| {
+        error(
+            "massmail.too_large",
+            "the mailing has more mails than the module counts",
+            json!({ "id": id, "hint": "split the mailing" }),
+        )
+    })?;
     const KEYS: [&str; 8] = [
         "mails",
         "handed",

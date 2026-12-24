@@ -63,7 +63,7 @@ pub const HANDOVER: &str = "massmail:HandOver";
 pub const STOPPING: &str = "massmail:Stopping";
 pub const CLOSED: &str = "massmail:Closed";
 pub const RECIPIENT: &str = "massmail:Recipient";
-/// Rows of 0.2.0 and earlier: kept for frozen mailings only.
+/// Rows of 0.3.0 and earlier: kept for frozen mailings only.
 pub const DELIVERY: &str = "massmail:Delivery";
 
 /// The failure types the kernel attaches when work of a processing type failed for good.
@@ -218,6 +218,7 @@ pub fn status(id: &str) -> u16 {
         | "massmail.no_recipient"
         | "massmail.too_many_parts"
         | "massmail.bad_answer" => 422,
+        "rights.denied" => 403,
         _ => 400,
     }
 }

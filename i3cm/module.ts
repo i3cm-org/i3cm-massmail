@@ -27,7 +27,7 @@ export const profiles: Profile[] = [
    * their failures, the progress and the tasks of mailings below the module room.
    */
   { name: "reader", assign: "person", rights: [
-    { sign: "+", art: ["read"], types: ["massmail:Mailing", "massmail:RecipientList", "massmail:Letterhead", "massmail:Asset", "massmail:Approval", "massmail:Progress", "massmail:Delivery", "tasks:Task", "massmail:Preparing", "massmail:Prepared", "massmail:Discarding", "massmail:Approved", "massmail:HandOver", "massmail:Stopping", "massmail:Closed", "massmail:PreparingFailure", "massmail:DiscardingFailure", "massmail:HandOverFailure", "massmail:StoppingFailure"], room: "massmail" } ] },
+    { sign: "+", art: ["read"], types: ["massmail:Mailing", "massmail:RecipientList", "massmail:Letterhead", "massmail:Asset", "massmail:Approval", "massmail:Progress", "massmail:Delivery", "massmail:Recipient", "tasks:Task", "massmail:Preparing", "massmail:Prepared", "massmail:Discarding", "massmail:Approved", "massmail:HandOver", "massmail:Stopping", "massmail:Closed", "massmail:PreparingFailure", "massmail:DiscardingFailure", "massmail:HandOverFailure", "massmail:StoppingFailure"], room: "massmail" } ] },
   /**
    * Writes mailings, letterheads and their assets, takes lists in, prepares, previews and
    * discards. Stops and resumes mailings. Does not approve. The responsible role of the tasks
@@ -36,8 +36,8 @@ export const profiles: Profile[] = [
    */
   { name: "author", assign: "person", includes: ["massmail:reader"], rights: [
     { sign: "+", art: ["create", "write", "delete"], types: ["massmail:Mailing", "massmail:Letterhead", "massmail:Asset", "massmail:RecipientList"], room: "massmail" },
-    { sign: "+", art: ["delete"], types: ["massmail:Preparing"], room: "massmail" },
-    { sign: "+", art: ["create"], types: ["massmail:Discarding"], room: "massmail" },
+    { sign: "+", art: ["write", "delete"], types: ["massmail:Preparing"], room: "massmail" },
+    { sign: "+", art: ["create", "write"], types: ["massmail:Discarding"], room: "massmail" },
     { sign: "+", art: ["create", "write", "delete"], types: ["massmail:Stopping"], room: "massmail" },
     { sign: "+", art: ["write"], types: ["tasks:Task"], room: "massmail" } ] },
   /**
@@ -48,6 +48,7 @@ export const profiles: Profile[] = [
    */
   { name: "approver", assign: "person", includes: ["massmail:reader"], rights: [
     { sign: "+", art: ["create"], types: ["massmail:Approval"], room: "massmail" },
+    { sign: "+", art: ["write"], types: ["massmail:HandOver"], room: "massmail" },
     { sign: "+", art: ["create", "write", "delete"], types: ["massmail:Stopping"], room: "massmail" },
     { sign: "+", art: ["write"], types: ["tasks:Task"], room: "massmail" } ] },
   /**
