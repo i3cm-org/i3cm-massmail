@@ -98,6 +98,8 @@ pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if matches!(s, State::Discarding | State::DiscardFailed) {
         return Ok(json!({ "mailing": m.id, "state": s.key() }));
     }
+    // refused before anything is written when its mails name too many mailboxes
+    mailboxes(host, &m)?;
     let mut ops = Vec::new();
     if has(&m.view, PREPARING) {
         ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
@@ -262,10 +264,11 @@ fn campaign_open(id: &str, p: &Value) -> String {
 }
 
 /// The mailboxes of a mailing's campaign: the one linked and every one an unfrozen mail of the
-/// campaign names, at most [`MAILBOXES`].
+/// campaign names; more than [`MAILBOXES`] are refused (`massmail.too_many_mailboxes`), since
+/// mails of a mailbox not worked would be deleted without their campaign being cancelled.
 fn mailboxes(host: &dyn Host, m: &Loaded) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = refs(&m.view, "mailbox");
-    while out.len() < MAILBOXES {
+    loop {
         let mut w = format!(
             "campaign = '{}' and _frozen = false and queueMailbox.exists()",
             m.id
@@ -279,7 +282,14 @@ fn mailboxes(host: &dyn Host, m: &Loaded) -> Result<Vec<String>, String> {
             .and_then(|v| part(v, MAIL))
             .and_then(|a| attr_str(a, "queueMailbox"))
         {
-            Some(b) => out.push(b),
+            Some(b) if out.len() < MAILBOXES => out.push(b),
+            Some(_) => {
+                return Err(error(
+                    "massmail.too_many_mailboxes",
+                    "the mails of the campaign name more mailboxes than discarding works",
+                    json!({ "id": m.id, "max": MAILBOXES, "hint": "withdraw and delete the mails of the other mailboxes at mail first" }),
+                ));
+            }
             None => break,
         }
     }
@@ -304,28 +314,42 @@ fn attr_u64_v(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// The next objects to delete: the mails of the mailing's campaign that are not frozen, whatever
-/// mailbox they name (also a mail stored without its row; with `window`, only those not counted in the send
-/// window any more), then its rows without a mail, at most [`PORTION`].
+/// The next objects to delete: the mails of the mailing's campaign that are neither frozen nor
+/// sent, whatever mailbox they name (also a mail stored without its row; with `window`, only those
+/// not counted in the send window any more), then its rows without a mail, at most [`PORTION`].
 fn to_delete(host: &dyn Host, m: &Loaded, window: bool) -> Result<Vec<String>, String> {
     let mut w = format!("campaign = '{}' and _frozen = false", m.id);
     if window {
         w.push_str(" and (inWindow.empty() or inWindow = false)");
     }
-    let mails: Vec<String> =
-        items(&host.query_as_system(MAIL, &json!({ "where": w, "limit": PORTION }))?)
-            .0
-            .iter()
-            // a mail sent already is `mail`'s until it freezes: it keeps the campaign (the step reports
-            // `massmail.campaign_open` and is tried again)
-            .filter(|v| {
-                part(v, SEND_LOG)
-                    .and_then(|l| attr_str(l, "outcome"))
-                    .as_deref()
-                    != Some("sent")
-            })
-            .map(id_of)
-            .collect();
+    // a mail sent already is `mail`'s until it freezes: it keeps the campaign (the step reports
+    // `massmail.campaign_open` and is tried again); read past those, page by page
+    let (mut mails, mut read, mut after) = (Vec::new(), 0usize, None::<String>);
+    loop {
+        let mut f = json!({ "where": w, "limit": 200 });
+        if let Some(a) = &after {
+            f["after"] = json!(a);
+        }
+        let (list, next) = items(&host.query_as_system(MAIL, &f)?);
+        read += list.len();
+        mails.extend(
+            list.iter()
+                .filter(|v| {
+                    part(v, SEND_LOG)
+                        .and_then(|l| attr_str(l, "outcome"))
+                        .as_deref()
+                        != Some("sent")
+                })
+                .map(id_of),
+        );
+        match next {
+            Some(nx) if !list.is_empty() && mails.len() < PORTION && read < READ_MAX => {
+                after = Some(nx)
+            }
+            _ => break,
+        }
+    }
+    mails.truncate(PORTION);
     if !mails.is_empty() {
         return Ok(mails);
     }
@@ -336,6 +360,9 @@ fn to_delete(host: &dyn Host, m: &Loaded, window: bool) -> Result<Vec<String>, S
         .map(id_of)
         .collect())
 }
+
+/// Mails a step reads at most to find those to delete.
+const READ_MAX: usize = 2000;
 
 fn progress_done(host: &dyn Host, id: &str) -> Result<u64, String> {
     Ok(mailing::progress_of(host, id)?

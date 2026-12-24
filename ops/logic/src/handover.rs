@@ -103,6 +103,13 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // the fingerprint the caller saw (progress, preview): the approval is of exactly the prepared
     // mails shown, also when leaving rows out and in again kept the number
     let current = attr_str(&p, "fingerprint").unwrap_or_default();
+    if current.is_empty() {
+        return Err(refuse(
+            "massmail.not_approvable",
+            "the prepared mails have no fingerprint",
+            "prepare the mailing anew (discard with then prepare)",
+        ));
+    }
     match params.get("fingerprint").filter(|v| !v.is_null()) {
         None => {
             return Err(error(

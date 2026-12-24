@@ -117,7 +117,7 @@ export const filters: Record<string, FilterDef> = {
  * - `stop`, `resume`, `stepCancel`: pausing, resuming and ending at `mail`;
  * - `skip`, `unskip`: a row of a prepared mailing left out, or taken in again;
  * - `confirmClose`: the author confirms the closing task of a closed mailing;
- * - `watch`, `watchUpgrade`: the hourly schedules; `upgradeStock`: the lifecycle hook of an upgrade;
+ * - `watch`, `watchUpgrade`: the schedules; `upgradeStock`: the lifecycle hook of an upgrade;
  * - the operations of the hooks below (`hookOnly`).
  * `renderBatch`, `sendBatch`, `cancel` and `acknowledge` are gone and answer
  * `massmail.unknown_operation`.
@@ -161,12 +161,12 @@ export const operations: OperationDef[] = [
 ];
 
 /**
- * `watch` every hour, as the module's carrier `system`; `watchUpgrade` every hour for the mailings
- * of an older version the upgrade left waiting.
+ * `watch` every hour, as the module's carrier `system`; `watchUpgrade` every five minutes for the
+ * mailings of an older version the upgrade left waiting (one per run).
  */
 export const schedules: ScheduleDef[] = [
   { op: "watch", rrule: "FREQ=HOURLY" },
-  { op: "watchUpgrade", rrule: "FREQ=HOURLY" },
+  { op: "watchUpgrade", rrule: "FREQ=MINUTELY;INTERVAL=5" },
 ];
 
 /**

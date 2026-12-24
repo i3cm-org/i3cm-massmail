@@ -1,8 +1,9 @@
 //! `upgradeStock`: brings the mailings of an older version (0.3.0 and earlier: the state in the
 //! attribute `status`, rows as `massmail:Delivery`, the list as the mailing's content) into the
 //! form of this version. It runs as the lifecycle hook `upgrade`, as the module's carrier, in
-//! sections: every call works on one mailing and answers `more: true` while some are left; the
-//! kernel calls again, and answers `module.upgrade_pending` for the module meanwhile.
+//! sections of up to [`SECTION`] mailings, walked by a cursor in `state`; the kernel calls again
+//! while it answers `more: true`, and answers `module.upgrade_pending` for the module meanwhile.
+//! The hook makes no call of `mail`, so `mail` can never hold the upgrade up.
 //!
 //! 1. **Nothing may be on its way.** An approved mailing whose rows are not all handed over
 //!    (`handedSeq` below `rows`) refuses the upgrade (`massmail.upgrade_pending`) before anything
@@ -17,20 +18,20 @@
 //!
 //! `status` goes at every mailing, but only once nothing it holds back can go out at `mail`
 //! (`mail` asks a mailing with a `status` for its approval when it sends; emptied, its held mails
-//! would go out): a mailing that is not approved has its campaign cancelled
-//! (`mail:cancelCampaign` per mailbox, where a campaign is or a mail of it names the mailbox). A
-//! draft then has its mails that never went out deleted and, once no unfrozen mail of the campaign
-//! (whatever mailbox it names, or none) may still go out, its campaign deleted
-//! (`mail:deleteCampaign`), so that a preparation starts a new one; a finished mailing keeps its
-//! mails as records. One that is not settled keeps its `status`, gets the reason at
-//! `upgradeWaiting`, is tried again in a further round, and after [`ROUNDS`] is named in
-//! `state.waiting`; the hourly `watchUpgrade` goes on with it.
+//! would go out). The hook brings over what needs nothing of `mail`: an approved mailing none of
+//! whose mails can still go out, a cancelled one without an unfrozen mail, a draft without any
+//! mail. Every other keeps its `status`, gets the reason at `upgradeWaiting` and is left to
+//! `watchUpgrade` (every five minutes, one mailing per run, in turn), which makes the calls: a
+//! mailing that is not approved has its campaign cancelled (`mail:cancelCampaign` per mailbox,
+//! where a campaign is or a mail of it names the mailbox); a draft then has its mails that never
+//! went out deleted and, once no unfrozen mail of the campaign (whatever mailbox it names, or
+//! none) may still go out, its campaign deleted (`mail:deleteCampaign`), so that a preparation
+//! starts a new one; a finished mailing keeps its mails as records. A call that fails discards
+//! only that run.
 //!
-//! Every step goes by what the objects carry (an attribute `status` at an open mailing, the mark
-//! of a try at `upgradeWaiting`), so a section can run twice. A call of `mail` that fails cannot
-//! be caught: the kernel discards the section and calls it again later with the same state. So
-//! every try is marked in a section of its own first, and a mark found from a try a while ago
-//! leaves that mailing waiting (`error:call_failed`) for `watchUpgrade`; the others go on.
+//! Every step goes by what the objects carry (an attribute `status` at an open mailing, a reason
+//! at `upgradeWaiting`), so a section can run twice; a later upgrade leaves a waiting mailing
+//! waiting.
 
 use serde_json::{Map, Value, json};
 
@@ -165,11 +166,6 @@ fn draft(host: &dyn Host, view: &Value) -> Result<bool, String> {
 /// Calls of `mail:cancelCampaign` (and of `mail:deleteCampaign`) per mailbox and mailing in one
 /// call at most.
 const CANCEL_CALLS: usize = 20;
-/// Rounds over the mailings left waiting within one upgrade; `watchUpgrade` goes on after it.
-const ROUNDS: u64 = 3;
-/// Mailings left waiting `watchUpgrade` tries per run at most: one, since a call of `mail` that
-/// fails discards the whole run.
-pub const WATCH_MAILINGS: usize = 1;
 /// Unfrozen mails of one campaign read per try at most; with more the mailing waits (`counting`).
 pub const COUNT_MAX: usize = 2000;
 /// Mails of a campaign never sent (drafts, failed ones) deleted per try at most, 50 per order.
@@ -376,44 +372,39 @@ pub(crate) fn settled(
 }
 
 /// The reason while mails of a draft that never went out are being deleted: progress, tried
-/// again in the same round.
+/// again.
 const UNSENT: &str = "unsent";
 
 fn more(answer: &Value) -> bool {
     answer.get("more").and_then(Value::as_bool) == Some(true)
 }
 
-/// What one section did: mailings brought over, those left waiting (id, reason), and whether
-/// there were any to work.
-type Section = (u64, Vec<(String, String)>, bool);
-
-/// More mailings of an older version than the upgrade reads: an error, never an empty list.
+/// More mailings of an older version than `watchUpgrade` reads: an error, never an empty list.
 fn too_many(max: usize) -> String {
     error(
         "massmail.too_many_open",
-        "more mailings of an older version than the upgrade reads",
+        "more mailings of an older version than the module reads",
         json!({ "type": MAILING, "max": max, "hint": "delete old mailings with the older version first" }),
     )
 }
 
-/// The most mailings of an older version the upgrade reads.
+/// The most mailings of an older version `watchUpgrade` reads.
 const LEGACY_MAX: usize = 100_000;
 
-/// The mailings of an older version not brought over yet (a `status` at the mailing itself, not
-/// frozen), by id.
+/// The filter of the mailings of an older version not brought over yet.
+const LEGACY_WHERE: &str = "status.exists() and _frozen = false";
+
+/// Whether a listed mailing is one of an older version: a `status` at the mailing itself (a task
+/// beside it has a `status` of its own).
+fn is_legacy(v: &Value) -> bool {
+    part(v, MAILING).is_some_and(|a| a.get("status").is_some_and(|s| !s.is_null()))
+}
+
+/// The mailings of an older version not brought over yet, by id.
 fn legacy(host: &dyn Host) -> Result<Vec<Value>, String> {
-    let all = all_as_system(
-        host,
-        MAILING,
-        "status.exists() and _frozen = false",
-        LEGACY_MAX,
-    )?
-    .ok_or_else(|| too_many(LEGACY_MAX))?;
-    let mut list: Vec<Value> = all
-        .into_iter()
-        // the attribute of the mailing itself (a task beside it has a `status` of its own)
-        .filter(|v| part(v, MAILING).is_some_and(|a| a.get("status").is_some_and(|s| !s.is_null())))
-        .collect();
+    let all = all_as_system(host, MAILING, LEGACY_WHERE, LEGACY_MAX)?
+        .ok_or_else(|| too_many(LEGACY_MAX))?;
+    let mut list: Vec<Value> = all.into_iter().filter(is_legacy).collect();
     list.sort_by_key(id_of);
     Ok(list)
 }
@@ -421,16 +412,16 @@ fn legacy(host: &dyn Host) -> Result<Vec<Value>, String> {
 /// What became of one mailing of an older version.
 enum Outcome {
     Done,
-    /// Rows of the older version, or mails that never went out, left to delete: again in this
-    /// round.
-    Rows,
+    /// Rows of the older version, or mails that never went out, left to delete: tried again.
+    Rows(String),
     Waiting(String),
 }
 
-/// Brings one mailing of an older version over, once nothing it holds back can go out at `mail`.
-/// A reason to wait, also an error of this module's own, is written at `upgradeWaiting` and
-/// `upgradeWaitingAt`. (An `order` or `call` that fails cannot be caught: the kernel discards the
-/// whole job, and nothing of it is written.)
+/// Brings one mailing of an older version over, once nothing it holds back can go out at `mail`
+/// (with the calls of `mail` it needs: `watchUpgrade` and `discard` only). A reason to wait, also
+/// an error of this module's own, is written at `upgradeWaiting` and `upgradeWaitingAt`. (An
+/// `order` or `call` that fails cannot be caught: the kernel discards the whole job, and nothing
+/// of it is written.)
 fn one(host: &dyn Host, v: &Value) -> Result<Outcome, String> {
     let a = part(v, MAILING).cloned().unwrap_or_default();
     let status = attr_str(&a, "status").unwrap_or_default();
@@ -443,17 +434,27 @@ fn one(host: &dyn Host, v: &Value) -> Result<Outcome, String> {
             _ => draft(host, v).map(|d| if d { Ok(()) } else { Err("rows".into()) }),
         }
     });
-    let why = match tried {
+    let id = id_of(v);
+    let (why, rows) = match tried {
         Ok(Ok(())) => return Ok(Outcome::Done),
-        Ok(Err(r)) if r == "rows" || r == UNSENT => return Ok(Outcome::Rows),
-        Ok(Err(r)) => r,
-        Err(e) => format!(
-            "error:{}",
-            error_id_of(&e).unwrap_or_else(|| "unknown".into())
+        Ok(Err(r)) => {
+            let rows = r == "rows" || r == UNSENT;
+            (r, rows)
+        }
+        Err(e) => (
+            format!(
+                "error:{}",
+                error_id_of(&e).unwrap_or_else(|| "unknown".into())
+            ),
+            false,
         ),
     };
-    wait(host, &id_of(v), &why)?;
-    Ok(Outcome::Waiting(why))
+    wait(host, &id, &why)?;
+    Ok(if rows {
+        Outcome::Rows(why)
+    } else {
+        Outcome::Waiting(why)
+    })
 }
 
 /// Writes the reason a mailing waits, and the time.
@@ -463,72 +464,78 @@ fn wait(host: &dyn Host, id: &str, why: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The reason the upgrade writes at a mailing before it calls `mail` for it, in a section of its
-/// own: the mark of a try.
-const TRYING: &str = "trying";
-/// The reason of a mailing whose try left its mark: the section that called `mail` for it failed
-/// and was discarded.
-pub const CALL_FAILED: &str = "error:call_failed";
-/// Seconds after which the mark of a try counts as one that failed. The section after the one
-/// that marks runs at once; one discarded is tried again only at the next start of the server or
-/// by the operator.
-pub const TRY_STALE_SECS: i64 = 60;
+/// The reason of a mailing the upgrade left to `watchUpgrade` since it needs calls of `mail`.
+pub const PENDING: &str = "pending";
 
-/// When a try was marked at a mailing: `Some` while `upgradeWaiting` is [`TRYING`] (an
-/// unreadable time counts as long ago).
-fn marked(a: &Map<String, Value>) -> Option<chrono::DateTime<chrono::Utc>> {
-    if attr_str(a, "upgradeWaiting").as_deref() != Some(TRYING) {
-        return None;
+/// Whether a mail of the campaign `id` exists at `mail` (`unfrozen`: one not frozen), read as
+/// objects.
+fn any_mail(host: &dyn Host, id: &str, unfrozen: bool) -> Result<bool, String> {
+    let mut w = format!("campaign = '{id}'");
+    if unfrozen {
+        w.push_str(" and _frozen = false");
     }
-    Some(
-        attr_str(a, "upgradeWaitingAt")
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
-            .map(|t| t.with_timezone(&chrono::Utc))
-            .unwrap_or_default(),
-    )
+    let (list, _) = items(&host.query_as_system(MAIL, &json!({ "where": w, "limit": 1 }))?);
+    Ok(!list.is_empty())
 }
 
-/// Works one section: the first mailing of an older version not in `tried`. A call of `mail`
-/// that fails cannot be caught (the kernel discards the section and calls it again with the same
-/// state), so every try is marked first, in a section without a call of `mail`; the section after
-/// it makes the calls. A section that finds the mark of a try made a while ago (the section that
-/// made the calls was discarded) leaves the mailing waiting ([`CALL_FAILED`]) and goes on with the
-/// next: one mailing whose calls keep failing blocks neither the others nor the end.
-fn section(host: &dyn Host, tried: &[String]) -> Result<Section, String> {
-    let Some(v) = legacy(host)?
-        .into_iter()
-        .find(|v| !tried.contains(&id_of(v)))
-    else {
-        return Ok((0, Vec::new(), false));
+/// Brings one mailing of an older version over without any call of `mail`, where nothing at
+/// `mail` needs one: an approved mailing none of whose mails can still go out, a cancelled one
+/// without an unfrozen mail, a draft without any mail. Every other is left waiting for
+/// `watchUpgrade` (`pending`, or what the mails read show: `queued:<mail>`, `no_mailbox:<mail>`,
+/// `counting`). Reads and writes objects only.
+fn without_mail(host: &dyn Host, v: &Value) -> Result<Outcome, String> {
+    let a = part(v, MAILING).cloned().unwrap_or_default();
+    let status = attr_str(&a, "status").unwrap_or_default();
+    let id = id_of(v);
+    let why = match status.as_str() {
+        "approved" => match campaign_mails(host, &id)? {
+            None => "counting".to_string(),
+            Some(CampaignMails {
+                open: Some((mail, mb)),
+                ..
+            }) => match mb {
+                Some(_) => format!("queued:{mail}"),
+                None => format!("no_mailbox:{mail}"),
+            },
+            Some(_) => {
+                finish(host, v, &a)?;
+                return Ok(Outcome::Done);
+            }
+        },
+        "cancelled" if !any_mail(host, &id, true)? => {
+            finish(host, v, &a)?;
+            return Ok(Outcome::Done);
+        }
+        "cancelled" => PENDING.into(),
+        _ if !any_mail(host, &id, false)? => {
+            return Ok(if draft(host, v)? {
+                Outcome::Done
+            } else {
+                Outcome::Rows("rows".into())
+            });
+        }
+        _ => PENDING.into(),
     };
-    let id = id_of(&v);
-    let a = part(&v, MAILING).cloned().unwrap_or_default();
-    match marked(&a) {
-        None => {
-            wait(host, &id, TRYING)?;
-            return Ok((0, Vec::new(), true));
-        }
-        Some(at) if (host.now() - at).num_seconds() >= TRY_STALE_SECS => {
-            wait(host, &id, CALL_FAILED)?;
-            return Ok((0, vec![(id, CALL_FAILED.into())], true));
-        }
-        Some(_) => {}
-    }
-    Ok(match one(host, &v)? {
-        Outcome::Done => (1, Vec::new(), true),
-        Outcome::Rows => {
-            // marked afresh for the next section, which calls again
-            wait(host, &id, TRYING)?;
-            (0, vec![(id, "rows".into())], true)
-        }
-        Outcome::Waiting(why) => (0, vec![(id, why)], true),
-    })
+    wait(host, &id, &why)?;
+    Ok(Outcome::Waiting(why))
 }
 
-/// `watchUpgrade {}`: the hourly schedule for the mailings of an older version the upgrade left
-/// waiting (something could still go out at `mail`); only the module's carrier runs it. It tries
-/// up to [`WATCH_MAILINGS`] of them per run, in turn by the hour (so that one whose call of `mail`
-/// fails, which aborts the run, keeps none of the others waiting). Answers `{migrated, waiting}`.
+/// Mailings of an older version one section of the upgrade works at most.
+pub const SECTION: usize = 25;
+/// Mailings left waiting `watchUpgrade` tries per run at most: one, since a call of `mail` that
+/// fails discards the whole run.
+pub const WATCH_MAILINGS: usize = 1;
+/// The seconds of one turn of `watchUpgrade` (its schedule runs every five minutes).
+pub const WATCH_TURN_SECS: i64 = 300;
+/// Mailings named in `state.waiting` at most (`state.waitingCount` counts them all).
+pub const WAITING_LISTED: usize = 100;
+
+/// `watchUpgrade {}`: the schedule (every five minutes) for the mailings of an older version the
+/// upgrade left waiting (something could still go out at `mail`, or calls of `mail` are needed);
+/// only the module's carrier runs it. It tries up to [`WATCH_MAILINGS`] of them per run, in turn
+/// by the time (so that one whose call of `mail` fails, which discards the run, keeps none of the
+/// others waiting), with the calls of `mail` the upgrade leaves out, and writes the reason and the
+/// time at every try. Answers `{migrated, waiting}`.
 pub fn watch_upgrade(host: &dyn Host, _params: &Value) -> Result<Value, String> {
     if !host.is_system()? {
         return Err(module_only());
@@ -537,7 +544,7 @@ pub fn watch_upgrade(host: &dyn Host, _params: &Value) -> Result<Value, String> 
     if list.is_empty() {
         return Ok(json!({ "migrated": 0, "waiting": 0 }));
     }
-    let start = (host.now().timestamp() / 3600).rem_euclid(list.len() as i64) as usize;
+    let start = (host.now().timestamp() / WATCH_TURN_SECS).rem_euclid(list.len() as i64) as usize;
     let mut migrated = 0;
     for i in 0..WATCH_MAILINGS.min(list.len()) {
         if matches!(one(host, &list[(start + i) % list.len()])?, Outcome::Done) {
@@ -547,95 +554,134 @@ pub fn watch_upgrade(host: &dyn Host, _params: &Value) -> Result<Value, String> 
     Ok(json!({ "migrated": migrated, "waiting": list.len() as u64 - migrated }))
 }
 
+/// Tries `discard` makes at a mailing of an older version, at most.
+const DISCARD_TRIES: usize = 3;
+
 /// `discard` of a mailing of an older version the upgrade left waiting (not approved): tries it
-/// once more as the upgrade does and brings it over as the upgrade would: one with `status`
-/// `cancelled` is closed (`massmail:Closed`, reason `ended`) and frozen, any other becomes a draft
-/// (its campaign cancelled, its mails that never went out and the campaign deleted; prepared anew
-/// when it has a list). Answers `{mailing, state}`, with `upgradeWaiting` while it still waits.
+/// again as `watchUpgrade` does (at most [`DISCARD_TRIES`] times, for rows or mails still to
+/// delete) and brings it over as the upgrade would: one with `status` `cancelled` is closed
+/// (`massmail:Closed`, reason `ended`) and frozen, any other becomes a draft (its campaign
+/// cancelled, its mails that never went out and the campaign deleted; prepared anew when it has a
+/// list). Answers `{mailing, state}`, with `upgradeWaiting` while it still waits.
 pub(crate) fn discard_waiting(host: &dyn Host, v: &Value) -> Result<Value, String> {
     let id = id_of(v);
     let mut view = v.clone();
-    for _ in 0..50 {
+    let mut why = String::new();
+    for _ in 0..DISCARD_TRIES {
         match one(host, &view)? {
             Outcome::Done => {
                 let now = host.get_as_system(&id)?;
                 return Ok(json!({ "mailing": id, "state": state::state(&now, None).key() }));
             }
-            Outcome::Rows => view = host.get_as_system(&id)?,
-            Outcome::Waiting(why) => {
-                return Ok(json!({ "mailing": id, "state": "upgrade_pending",
-                    "upgradeWaiting": { "reason": why, "at": stamp(host.now()) } }));
+            Outcome::Rows(w) => {
+                why = w;
+                view = host.get_as_system(&id)?;
+            }
+            Outcome::Waiting(w) => {
+                why = w;
+                break;
             }
         }
     }
     Ok(json!({ "mailing": id, "state": "upgrade_pending",
-        "upgradeWaiting": { "reason": "rows", "at": stamp(host.now()) } }))
+        "upgradeWaiting": { "reason": why, "at": stamp(host.now()) } }))
 }
 
-/// `upgradeStock {on, module, from, to, section?, state?}` (lifecycle hook `upgrade`).
-/// Answers `{more, state: {done}}`.
+/// `upgradeStock {on, module, from, to, section?, state?}` (lifecycle hook `upgrade`). It makes
+/// no call of `mail`: a mailing that needs one is left waiting for `watchUpgrade`, so `mail` can
+/// never hold the upgrade up. The first call refuses while an approved mailing of an older
+/// version is not handed over; the sections then walk the mailings of an older version by the
+/// cursor in `state.after`, up to [`SECTION`] each. A mailing already left waiting (by an earlier
+/// upgrade, or a section run twice) is left as it is. Answers `{more, state: {after, done,
+/// waiting, waitingCount}}`.
 pub fn upgrade_stock(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !host.is_system()? {
         return Err(module_only());
     }
-    let open = all_as_system(
-        host,
-        MAILING,
-        "status = 'approved' and _frozen = false",
-        LEGACY_MAX,
-    )?
-    .ok_or_else(|| too_many(LEGACY_MAX))?;
-    for v in &open {
-        let a = part(v, MAILING).cloned().unwrap_or_default();
-        if attr_u64(&a, "handedSeq") < attr_u64(&a, "rows") {
-            return Err(pending(&id_of(v)));
+    let st = params.get("state").cloned().unwrap_or(Value::Null);
+    if st.is_null() {
+        let mut after: Option<String> = None;
+        loop {
+            let mut f = json!({ "where": "status = 'approved' and _frozen = false", "limit": 200 });
+            if let Some(a) = &after {
+                f["after"] = json!(a);
+            }
+            let (list, next) = items(&host.query_as_system(MAILING, &f)?);
+            for v in &list {
+                let a = part(v, MAILING).cloned().unwrap_or_default();
+                if attr_u64(&a, "handedSeq") < attr_u64(&a, "rows") {
+                    return Err(pending(&id_of(v)));
+                }
+            }
+            match next {
+                Some(nx) if !list.is_empty() => after = Some(nx),
+                _ => break,
+            }
         }
     }
-    let st = params.get("state").cloned().unwrap_or(Value::Null);
     let mut done = st.get("done").and_then(Value::as_u64).unwrap_or(0);
-    let mut round = st.get("round").and_then(Value::as_u64).unwrap_or(0);
-    let strs = |k: &str| -> Vec<String> {
-        st.get(k)
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let mut tried = strs("tried");
+    let mut count = st.get("waitingCount").and_then(Value::as_u64).unwrap_or(0);
     let mut waiting: Vec<Value> = st
         .get("waiting")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let (n, left, any) = section(host, &tried)?;
-    done += n;
-    for (id, why) in left {
-        // a mailing that still deletes its rows is not waiting for mail
-        if why != "rows" {
-            tried.push(id.clone());
-            waiting.retain(|w| w.get("id").and_then(Value::as_str) != Some(id.as_str()));
-            waiting.push(json!({ "id": id, "reason": why }));
+    let after = st.get("after").and_then(Value::as_str).map(String::from);
+    let mut f = json!({ "where": LEGACY_WHERE, "limit": SECTION });
+    if let Some(a) = &after {
+        f["after"] = json!(a);
+    }
+    let (list, next) = items(&host.query_as_system(MAILING, &f)?);
+    // the mailings of this page worked already, when a draft with rows left ended a section
+    let mut page: Vec<String> = st
+        .get("page")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut rows_left = false;
+    for v in list.iter().filter(|v| is_legacy(v)) {
+        let id = id_of(v);
+        if page.contains(&id) {
+            continue;
+        }
+        let a = part(v, MAILING).cloned().unwrap_or_default();
+        let why = match attr_str(&a, "upgradeWaiting") {
+            Some(w) => Some(w),
+            None => match without_mail(host, v)? {
+                Outcome::Done => None,
+                // rows left: the same page again in the next section
+                Outcome::Rows(_) => {
+                    rows_left = true;
+                    break;
+                }
+                Outcome::Waiting(w) => Some(w),
+            },
+        };
+        page.push(id.clone());
+        match why {
+            None => done += 1,
+            Some(why) => {
+                count += 1;
+                if waiting.len() < WAITING_LISTED {
+                    waiting.push(json!({ "id": id, "reason": why }));
+                }
+            }
         }
     }
-    let mut more = any;
-    let failed = |w: &Value| w.get("reason").and_then(Value::as_str) == Some(CALL_FAILED);
-    if !any && waiting.iter().any(|w| !failed(w)) && round + 1 < ROUNDS {
-        // another round over those left waiting; one whose calls of mail failed is left to
-        // `watchUpgrade` (each try of it would fail the upgrade until the next start again)
-        round += 1;
-        waiting.retain(failed);
-        tried.retain(|id| {
-            waiting
-                .iter()
-                .any(|w| w.get("id").and_then(Value::as_str) == Some(id.as_str()))
-        });
-        more = true;
-    }
-    // those still waiting keep their `status` (mail holds their mails back); `watch` goes on
-    Ok(
-        json!({ "more": more, "state": { "done": done, "round": round, "tried": tried, "waiting": waiting } }),
-    )
+    let (more, after) = if rows_left {
+        (true, after)
+    } else {
+        page.clear();
+        match next {
+            Some(nx) if !list.is_empty() => (true, Some(nx)),
+            _ => (false, None),
+        }
+    };
+    // those waiting keep their `status` (mail holds their mails back); `watchUpgrade` goes on
+    Ok(json!({ "more": more, "state": {
+        "after": after, "page": page, "done": done, "waiting": waiting, "waitingCount": count } }))
 }
