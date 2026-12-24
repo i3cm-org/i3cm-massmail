@@ -1,6 +1,6 @@
 [package]
 name = "massmail-logic"
-description = "Operations of the massmail module (mailings, recipients, checking the mails of a mailing, approval), free of host bindings"
+description = "Operations and hooks of the massmail module (mailings, recipient lists, preparing finished mails at the module mail, approval, hand-over, stopping), free of host bindings"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

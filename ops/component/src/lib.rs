@@ -1,7 +1,7 @@
 //! The massmail module's code as a WebAssembly component (world `i3cm:module`): dispatches
-//! operations by name to `massmail-logic`, with the kernel's connection as host. The carrier is
-//! `massmail:system`. An unknown operation name gives `massmail.unknown_operation`; parameters
-//! that are not JSON count as none.
+//! operations and hooks by name to `massmail-logic` (`massmail_logic::operation`), with the
+//! kernel's connection as host. The carrier is `massmail:system`. An unknown operation name gives
+//! `massmail.unknown_operation`; parameters that are not JSON count as none.
 
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 
@@ -15,6 +15,12 @@ const CARRIER: &str = "massmail:system";
 
 fn parse(text: String) -> Result<Value, String> {
     serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+impl Kernel<'_> {
+    fn system(&self) -> Result<Connection, String> {
+        self.0.impersonate(CARRIER)
+    }
 }
 
 impl massmail_logic::Host for Kernel<'_> {
@@ -31,23 +37,27 @@ impl massmail_logic::Host for Kernel<'_> {
     }
 
     fn order_as_system(&self, ops: &Value) -> Result<Value, String> {
-        parse(self.0.impersonate(CARRIER)?.order(&ops.to_string())?)
+        parse(self.system()?.order(&ops.to_string())?)
     }
 
     fn get_as_system(&self, id: &str) -> Result<Value, String> {
-        parse(self.0.impersonate(CARRIER)?.get(id)?)
+        parse(self.system()?.get(id)?)
     }
 
     fn query_as_system(&self, type_: &str, filter: &Value) -> Result<Value, String> {
-        parse(
-            self.0
-                .impersonate(CARRIER)?
-                .query(type_, &filter.to_string())?,
-        )
+        parse(self.system()?.query(type_, &filter.to_string())?)
     }
 
-    fn upload(&self, handle: &str) -> Result<Vec<u8>, String> {
-        self.0.upload(handle)
+    fn upload(&self, ticket: &str) -> Result<Vec<u8>, String> {
+        self.0.upload(ticket)
+    }
+
+    fn put_upload_as_system(&self, bytes: &[u8]) -> Result<String, String> {
+        self.system()?.put_upload(bytes)
+    }
+
+    fn content_ticket_as_system(&self, id: &str) -> Result<String, String> {
+        self.system()?.content_ticket(id)
     }
 
     fn content(&self, id: &str) -> Result<Vec<u8>, String> {
@@ -55,19 +65,19 @@ impl massmail_logic::Host for Kernel<'_> {
     }
 
     fn content_as_system(&self, id: &str) -> Result<Vec<u8>, String> {
-        self.0.impersonate(CARRIER)?.content(id)
+        self.system()?.content(id)
     }
 
     fn may(&self, id: &str, art: &str) -> Result<bool, String> {
-        self.0.may(id, art)
-    }
-
-    fn may_as_system(&self, id: &str, art: &str) -> Result<bool, String> {
-        self.0.impersonate(CARRIER)?.may(id, art)
+        self.0.may(id, art, None)
     }
 
     fn call(&self, op: &str, params: &Value) -> Result<Value, String> {
         parse(self.0.call(op, &params.to_string())?)
+    }
+
+    fn call_as_system(&self, op: &str, params: &Value) -> Result<Value, String> {
+        parse(self.system()?.call(op, &params.to_string())?)
     }
 
     fn generator(&self, request: &Value) -> Result<Value, String> {
@@ -79,7 +89,7 @@ impl massmail_logic::Host for Kernel<'_> {
     }
 
     fn is_system(&self) -> Result<bool, String> {
-        Ok(self.0.me() == self.0.impersonate(CARRIER)?.me())
+        Ok(self.0.me() == self.system()?.me())
     }
 
     fn rooms(&self) -> Result<Value, String> {
@@ -89,36 +99,14 @@ impl massmail_logic::Host for Kernel<'_> {
 
 impl Guest for Massmail {
     fn run(conn: &Connection, op: String, params: String) -> Result<String, String> {
-        use massmail_logic as m;
         let params: Value = serde_json::from_str(&params).unwrap_or(Value::Null);
         let host = Kernel(conn);
-        let f = match op.as_str() {
-            "createMailing" => m::create_mailing,
-            "loadRecipients" => m::load_recipients,
-            "preview" => m::preview,
-            // gone since 0.3.0: answers massmail.unknown_operation with the way instead
-            "renderBatch" => m::render_batch,
-            "progress" => m::progress,
-            "approve" => m::approve,
-            "sendBatch" => m::send_batch,
-            "cancel" => m::cancel,
-            "acknowledge" => m::acknowledge,
-            "prepare" => m::prepare,
-            "stepPrepare" => m::step_prepare,
-            "failPrepare" => m::fail_prepare,
-            "checkPreparing" => m::check_preparing,
-            "watch" => m::watch,
-            "checkMailing" => m::check_mailing,
-            "noteChange" => m::note_change,
-            "checkRow" => m::check_row,
-            "checkApproval" => m::check_approval,
-            other => {
-                return Err(m::error(
-                    "massmail.unknown_operation",
-                    "no such operation",
-                    json!({ "op": other, "hint": "the operations are createMailing, loadRecipients, preview, prepare, stepPrepare, failPrepare, progress, approve, sendBatch, cancel and acknowledge" }),
-                ));
-            }
+        let Some(f) = massmail_logic::operation(&op) else {
+            return Err(massmail_logic::error(
+                "massmail.unknown_operation",
+                "no such operation",
+                json!({ "op": op, "hint": "see the operations in i3cm/module.ts" }),
+            ));
         };
         f(&host, &params).map(|v| v.to_string())
     }
