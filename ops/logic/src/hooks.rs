@@ -10,7 +10,8 @@
 //!   `then: "delete"`), an approved one never.
 //! - `checkModuleOnly`: the subtypes of the state are attached, changed and detached by the module
 //!   only, with these exceptions: a writer of the mailing may detach `Preparing` (the preparation
-//!   stops; prepared mails are discarded) and attach `Discarding` (with `then` and nothing else);
+//!   stops; prepared mails are discarded) and attach `Discarding` (with `then` and nothing else;
+//!   `then: "delete"` only who may delete the mailing);
 //!   `Stopping` is
 //!   attached, detached and set `final` by whoever may (profiles `author` and `approver`), but an
 //!   ending is not undone. Deleting the whole mailing passes (see `checkMailing`).
@@ -223,6 +224,7 @@ pub fn check_module_only(host: &dyn Host, params: &Value) -> Result<Value, Strin
                 && ["draft", "prepare", "delete"].contains(&then.as_str())
                 && !state::state(v, None).approved()
                 && may_write()?
+                && (then != "delete" || host.may(&id, &format!("delete@{MAILING}"))?)
             {
                 return Ok(json!({}));
             }

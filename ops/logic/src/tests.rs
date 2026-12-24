@@ -1733,3 +1733,32 @@ fn watch_visits_only_mailings_with_work() {
     let r = h.run_as_system("watch", &json!({})).unwrap();
     assert_eq!(r["visited"], 0);
 }
+
+#[test]
+fn discarding_attached_to_delete_needs_the_right_to_delete() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    h.deny("acct-author", &format!("delete@{MAILING}"));
+    let e = h
+        .client_order(json!([{ "op": "attach", "id": id, "type": DISCARDING, "values": { "then": "delete" } }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+    h.client_order(
+        json!([{ "op": "attach", "id": id, "type": DISCARDING, "values": { "then": "draft" } }]),
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_short_way_passes_on_errors_that_are_not_the_modules() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    h.answer(
+        "mail:compose",
+        Err(json!({ "error_id": "mail.campaign_busy", "description": "busy", "params": {}, "status": 409 })
+            .to_string()),
+    );
+    let e = accept(&h, &id, &list_of(3)).unwrap_err();
+    assert_eq!(err_id(&e), "mail.campaign_busy");
+    assert!(h.of_type(LIST).is_empty());
+}
