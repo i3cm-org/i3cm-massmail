@@ -161,10 +161,14 @@ Against earlier states of this unreleased version:
   campaign, so that it is prepared with a new one; a finished (`cancelled`) mailing keeps its mails
   as records. A mail sent but not frozen yet keeps a draft waiting until `mail` freezes it. Every
   try writes the reason and the time; a call that fails discards only that run. `discard` tries a
-  waiting mailing again (three tries at most) and brings it over. An error of the module's own is
+  waiting mailing again and brings it over. An error of the module's own is
   kept as the reason (`error:<id>`). The carrier cancels and deletes the campaigns of old
-  mailings by the marker `create@mail:CampaignWrite`, not as their dispatcher. More than 100000
-  mailings of an older version are `massmail.too_many_open`. The module never writes `status`.
+  mailings by the marker `create@mail:CampaignWrite`, not as their dispatcher. More than 20000
+  waiting mailings of an older version are `massmail.too_many_open`. A section of the hook works
+  for 6 seconds at most and reads at most 200 mails of an approved mailing (`counting` with
+  more); `watchUpgrade` reads only the mailings that wait, `discard` of one stops after 6 seconds.
+  A finished mailing loses its old `dispatcher` (the approving person), so `mail` lets nobody
+  queue under its campaign again. The module never writes `status`.
 - **`approve` requires `fingerprint`**: without it `massmail.fingerprint_required` (400), another
   one than `Prepared.fingerprint` is `massmail.fingerprint_mismatch` (409); prepared mails without
   a fingerprint are `massmail.not_approvable`. `preview` answers the

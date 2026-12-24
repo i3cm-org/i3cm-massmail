@@ -98,9 +98,11 @@ fn finish(host: &dyn Host, view: &Value, a: &Map<String, Value>) -> Result<(), S
     } }),
     );
     // `status` goes, the other old attributes stay as records: `mail` asks a mailing that keeps
-    // a `status` for its approval when it sends, and the module never writes one any more
+    // a `status` for its approval when it sends, and the module never writes one any more.
+    // `dispatcher` goes too: the older version named the approving person there, whom `mail`
+    // would let queue mails under the campaign again
     ops.push(json!({ "op": "update", "id": id, "types": { MAILING: {
-        "status": null, "upgradeWaiting": null, "upgradeWaitingAt": null } } }));
+        "status": null, "dispatcher": null, "upgradeWaiting": null, "upgradeWaitingAt": null } } }));
     ops.push(json!({ "op": "freeze", "id": id }));
     host.order_as_system(&Value::Array(ops))?;
     Ok(())
@@ -215,11 +217,20 @@ struct CampaignMails {
 
 /// Reads the unfrozen mails of a mailing's campaign, at most [`COUNT_MAX`]: `None` with more.
 fn campaign_mails(host: &dyn Host, id: &str) -> Result<Option<CampaignMails>, String> {
+    campaign_mails_max(host, id, COUNT_MAX)
+}
+
+/// As [`campaign_mails`], reading at most `max`.
+fn campaign_mails_max(
+    host: &dyn Host,
+    id: &str,
+    max: usize,
+) -> Result<Option<CampaignMails>, String> {
     let Some(all) = all_as_system(
         host,
         MAIL,
         &format!("campaign = '{id}' and _frozen = false"),
-        COUNT_MAX,
+        max,
     )?
     else {
         return Ok(None);
@@ -388,8 +399,14 @@ fn too_many(max: usize) -> String {
     )
 }
 
-/// The most mailings of an older version `watchUpgrade` reads.
-const LEGACY_MAX: usize = 100_000;
+/// The most waiting mailings of an older version `watchUpgrade` reads.
+const LEGACY_MAX: usize = 20_000;
+/// Unfrozen mails of an approved old mailing the upgrade reads at most; with more it leaves the
+/// mailing to `watchUpgrade` (`counting` until then).
+pub const HOOK_READ: usize = 200;
+/// The time one section of the upgrade, a run of `watchUpgrade` or `discard` works, in
+/// milliseconds, well within the time limit of a call.
+pub const BUDGET_MS: i64 = crate::watch::BUDGET_MS;
 
 /// The filter of the mailings of an older version not brought over yet.
 const LEGACY_WHERE: &str = "status.exists() and _frozen = false";
@@ -400,10 +417,10 @@ fn is_legacy(v: &Value) -> bool {
     part(v, MAILING).is_some_and(|a| a.get("status").is_some_and(|s| !s.is_null()))
 }
 
-/// The mailings of an older version not brought over yet, by id.
+/// The mailings of an older version the upgrade left waiting, by id.
 fn legacy(host: &dyn Host) -> Result<Vec<Value>, String> {
-    let all = all_as_system(host, MAILING, LEGACY_WHERE, LEGACY_MAX)?
-        .ok_or_else(|| too_many(LEGACY_MAX))?;
+    let w = format!("upgradeWaiting.exists() and {LEGACY_WHERE}");
+    let all = all_as_system(host, MAILING, &w, LEGACY_MAX)?.ok_or_else(|| too_many(LEGACY_MAX))?;
     let mut list: Vec<Value> = all.into_iter().filter(is_legacy).collect();
     list.sort_by_key(id_of);
     Ok(list)
@@ -488,7 +505,7 @@ fn without_mail(host: &dyn Host, v: &Value) -> Result<Outcome, String> {
     let status = attr_str(&a, "status").unwrap_or_default();
     let id = id_of(v);
     let why = match status.as_str() {
-        "approved" => match campaign_mails(host, &id)? {
+        "approved" => match campaign_mails_max(host, &id, HOOK_READ)? {
             None => "counting".to_string(),
             Some(CampaignMails {
                 open: Some((mail, mb)),
@@ -554,12 +571,9 @@ pub fn watch_upgrade(host: &dyn Host, _params: &Value) -> Result<Value, String> 
     Ok(json!({ "migrated": migrated, "waiting": list.len() as u64 - migrated }))
 }
 
-/// Tries `discard` makes at a mailing of an older version, at most.
-const DISCARD_TRIES: usize = 3;
-
 /// `discard` of a mailing of an older version the upgrade left waiting (not approved): tries it
-/// again as `watchUpgrade` does (at most [`DISCARD_TRIES`] times, for rows or mails still to
-/// delete) and brings it over as the upgrade would: one with `status` `cancelled` is closed
+/// again as `watchUpgrade` does (again while rows or mails are still to delete and
+/// [`BUDGET_MS`] have not passed) and brings it over as the upgrade would: one with `status` `cancelled` is closed
 /// (`massmail:Closed`, reason `ended`) and frozen, any other becomes a draft (its campaign
 /// cancelled, its mails that never went out and the campaign deleted; prepared anew when it has a
 /// list). Answers `{mailing, state}`, with `upgradeWaiting` while it still waits.
@@ -567,7 +581,8 @@ pub(crate) fn discard_waiting(host: &dyn Host, v: &Value) -> Result<Value, Strin
     let id = id_of(v);
     let mut view = v.clone();
     let mut why = String::new();
-    for _ in 0..DISCARD_TRIES {
+    let start = host.now();
+    while why.is_empty() || (host.now() - start).num_milliseconds() < BUDGET_MS {
         match one(host, &view)? {
             Outcome::Done => {
                 let now = host.get_as_system(&id)?;
@@ -591,7 +606,8 @@ pub(crate) fn discard_waiting(host: &dyn Host, v: &Value) -> Result<Value, Strin
 /// no call of `mail`: a mailing that needs one is left waiting for `watchUpgrade`, so `mail` can
 /// never hold the upgrade up. The first call refuses while an approved mailing of an older
 /// version is not handed over; the sections then walk the mailings of an older version by the
-/// cursor in `state.after`, up to [`SECTION`] each. A mailing already left waiting (by an earlier
+/// cursor in `state.after`, up to [`SECTION`] each and for [`BUDGET_MS`] at most (the rest
+/// of a page follows in the next section, `state.page` naming those of it worked already). A mailing already left waiting (by an earlier
 /// upgrade, or a section run twice) is left as it is. Answers `{more, state: {after, done,
 /// waiting, waitingCount}}`.
 pub fn upgrade_stock(host: &dyn Host, params: &Value) -> Result<Value, String> {
@@ -642,8 +658,14 @@ pub fn upgrade_stock(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let mut rows_left = false;
+    let start = host.now();
+    let (mut rows_left, mut worked) = (false, 0usize);
     for v in list.iter().filter(|v| is_legacy(v)) {
+        // the time of the section is up: the same page again in the next one
+        if worked > 0 && (host.now() - start).num_milliseconds() >= BUDGET_MS {
+            rows_left = true;
+            break;
+        }
         let id = id_of(v);
         if page.contains(&id) {
             continue;
@@ -662,6 +684,7 @@ pub fn upgrade_stock(host: &dyn Host, params: &Value) -> Result<Value, String> {
             },
         };
         page.push(id.clone());
+        worked += 1;
         match why {
             None => done += 1,
             Some(why) => {

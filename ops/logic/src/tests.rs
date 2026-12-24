@@ -1852,6 +1852,7 @@ fn the_upgrade_brings_older_mailings_into_the_new_form() {
     assert_eq!(h.attrs("old2", MAILING)["dispatcher"], json!(CARRIER));
     assert!(!h.hook_runs.borrow().iter().any(|(op, p)| {
         op == "checkMailing"
+            && p["id"] == json!("old2")
             && p.pointer(&format!("/op/types/{MAILING}"))
                 .and_then(|v| v.get("dispatcher"))
                 == Some(&Value::Null)
@@ -3558,16 +3559,116 @@ fn discarding_refuses_mails_in_more_mailboxes_than_it_works() {
 }
 
 #[test]
-fn discard_of_an_old_mailing_makes_a_few_tries_and_answers_the_state() {
+fn discard_of_an_old_mailing_works_within_its_time_and_answers_the_state() {
     let h = Fake::new();
     legacy_with_queued(&h, "od", "draft", 0);
-    campaign_mails_with(&h, "od", 1000, "draft");
+    campaign_mails_with(&h, "od", 2000, "draft");
     upgrade_only(&h);
+    // every reading of the clock takes a second: the call stops once its time is up
+    *h.tick.borrow_mut() = 1000;
     let r = h
         .run("discard", &json!({ "id": "od", "then": "draft" }))
         .unwrap();
     assert_eq!(r["state"], json!("upgrade_pending"));
     assert_eq!(r["upgradeWaiting"]["reason"], json!("unsent"));
-    // three tries of 200
-    assert_eq!(h.mails_of("od").len(), 1000 - 3 * 200);
+    let left = h.mails_of("od").len();
+    assert!(left < 2000 && left > 0, "{left}");
+    // without the clock running on, it goes on to the end
+    *h.tick.borrow_mut() = 0;
+    let r = h
+        .run("discard", &json!({ "id": "od", "then": "draft" }))
+        .unwrap();
+    assert_eq!(r["state"], json!("draft"));
+    assert!(h.mails_of("od").is_empty());
+}
+
+#[test]
+fn a_section_of_the_upgrade_stops_when_its_time_is_up_and_the_next_goes_on() {
+    let h = Fake::new();
+    let n = 40;
+    for i in 0..n {
+        legacy_with_queued(&h, &format!("o{i:02}"), "approved", 0);
+    }
+    *h.tick.borrow_mut() = 500;
+    let p = json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0" });
+    let r = h.run_as_system("upgradeStock", &p).unwrap();
+    assert_eq!(r["more"], json!(true));
+    let first = r["state"]["done"].as_u64().unwrap() as usize;
+    assert!(first > 0 && first < upgrade::SECTION, "{first}");
+    assert_eq!(r["state"]["page"].as_array().unwrap().len(), first);
+    let mut r = r;
+    while r["more"] == json!(true) {
+        let mut q = p.clone();
+        q["state"] = r["state"].clone();
+        r = h.run_as_system("upgradeStock", &q).unwrap();
+    }
+    let state = r["state"].clone();
+    assert_eq!(state["done"], json!(n));
+    assert_eq!(state["waitingCount"], json!(0));
+    assert!(
+        h.of_type(MAILING)
+            .iter()
+            .all(|m| h.attrs(m, MAILING).get("status").is_none())
+    );
+}
+
+#[test]
+fn a_draft_with_many_rows_continues_the_page_without_counting_twice() {
+    let h = Fake::new();
+    // waiting, and so still listed when the page is read again
+    legacy_with_queued(&h, "oa", "approved", 1);
+    h.put(
+        "ob",
+        MODULE_ROOM,
+        MAILING,
+        json!({ "name": "ob", "subject": "s", "body": "b", "status": "draft", "rows": 450 }),
+    );
+    for i in 0..450 {
+        h.put(
+            &format!("d{i:03}"),
+            MODULE_ROOM,
+            DELIVERY,
+            json!({ "mailingId": "ob", "line": i + 2 }),
+        );
+    }
+    let mut state = Value::Null;
+    let mut sections = 0;
+    loop {
+        let r = h
+            .run_as_system("upgradeStock", &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0", "state": state }))
+            .unwrap();
+        sections += 1;
+        state = r["state"].clone();
+        if r["more"] != json!(true) {
+            break;
+        }
+        assert_eq!(state["page"], json!(["oa"]));
+    }
+    // 200, 200 and 50 rows, then the draft comes over
+    assert_eq!(sections, 4);
+    assert!(h.of_type(DELIVERY).is_empty());
+    assert_eq!(state["done"], json!(1));
+    assert_eq!(state["waitingCount"], json!(1));
+    assert_eq!(state["waiting"].as_array().unwrap().len(), 1);
+    assert!(h.attrs("ob", MAILING).get("status").is_none());
+}
+
+#[test]
+fn a_finished_old_mailing_keeps_no_dispatcher() {
+    for status in ["approved", "cancelled"] {
+        let h = Fake::new();
+        legacy_with_queued(&h, "oc", status, 0);
+        h.edit("oc", |o| {
+            o.parts
+                .get_mut(MAILING)
+                .unwrap()
+                .insert("dispatcher".into(), json!("acct-approver"));
+        });
+        upgrade_only(&h);
+        assert!(h.carries("oc", CLOSED), "{status}");
+        assert!(
+            h.attrs("oc", MAILING).get("dispatcher").is_none(),
+            "{status}"
+        );
+    }
 }
