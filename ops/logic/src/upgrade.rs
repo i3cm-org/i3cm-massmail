@@ -573,8 +573,8 @@ pub fn watch_upgrade(host: &dyn Host, _params: &Value) -> Result<Value, String> 
 
 /// `discard` of a mailing of an older version the upgrade left waiting (not approved): tries it
 /// again as `watchUpgrade` does (again while rows or mails are still to delete and
-/// [`BUDGET_MS`] have not passed) and brings it over as the upgrade would: one with `status` `cancelled` is closed
-/// (`massmail:Closed`, reason `ended`) and frozen, any other becomes a draft (its campaign
+/// [`BUDGET_MS`] have not passed) and brings it over as the upgrade would: one with `status`
+/// `cancelled` is closed (`massmail:Closed`, reason `ended`) and frozen, any other becomes a draft (its campaign
 /// cancelled, its mails that never went out and the campaign deleted; prepared anew when it has a
 /// list). Answers `{mailing, state}`, with `upgradeWaiting` while it still waits.
 pub(crate) fn discard_waiting(host: &dyn Host, v: &Value) -> Result<Value, String> {
@@ -607,13 +607,16 @@ pub(crate) fn discard_waiting(host: &dyn Host, v: &Value) -> Result<Value, Strin
 /// never hold the upgrade up. The first call refuses while an approved mailing of an older
 /// version is not handed over; the sections then walk the mailings of an older version by the
 /// cursor in `state.after`, up to [`SECTION`] each and for [`BUDGET_MS`] at most (the rest
-/// of a page follows in the next section, `state.page` naming those of it worked already). A mailing already left waiting (by an earlier
-/// upgrade, or a section run twice) is left as it is. Answers `{more, state: {after, done,
+/// of a page follows in the next section, `state.page` naming those of it worked already). A
+/// mailing already left waiting (by an earlier upgrade, or a section run twice) is left as it is;
+/// one with `status` but without a reason (restored from elsewhere, say) is worked as new. Answers `{more, state: {after, done,
 /// waiting, waitingCount}}`.
 pub fn upgrade_stock(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !host.is_system()? {
         return Err(module_only());
     }
+    // the time of the section counts from its start, the first scan included
+    let start = host.now();
     let st = params.get("state").cloned().unwrap_or(Value::Null);
     if st.is_null() {
         let mut after: Option<String> = None;
@@ -658,7 +661,8 @@ pub fn upgrade_stock(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let start = host.now();
+    // only those still listed on it: the others are brought over and gone from the page
+    page.retain(|id| list.iter().any(|v| id_of(v) == *id));
     let (mut rows_left, mut worked) = (false, 0usize);
     for v in list.iter().filter(|v| is_legacy(v)) {
         // the time of the section is up: the same page again in the next one

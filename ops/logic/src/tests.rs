@@ -3672,3 +3672,29 @@ fn a_finished_old_mailing_keeps_no_dispatcher() {
         );
     }
 }
+
+#[test]
+fn an_approved_old_mailing_with_more_mails_than_the_hook_reads_waits() {
+    let h = Fake::new();
+    legacy_with_queued(&h, "oa", "approved", 0);
+    campaign_mails_with(&h, "oa", upgrade::HOOK_READ + 1, "sent");
+    let state = upgrade_only(&h);
+    assert_eq!(state["waiting"][0]["reason"], json!("counting"));
+    assert_eq!(h.attrs("oa", MAILING)["status"], json!("approved"));
+    // watchUpgrade reads more of them and brings it over
+    h.run_as_system("watchUpgrade", &json!({})).unwrap();
+    assert!(h.attrs("oa", MAILING).get("status").is_none());
+}
+
+#[test]
+fn watch_upgrade_leaves_a_mailing_without_a_reason_to_the_hook() {
+    let h = Fake::new();
+    // put back after the upgrade ran: a status, no reason
+    legacy_with_queued(&h, "oc", "cancelled", 0);
+    let r = h.run_as_system("watchUpgrade", &json!({})).unwrap();
+    assert_eq!(r["waiting"], 0);
+    assert_eq!(h.attrs("oc", MAILING)["status"], json!("cancelled"));
+    // the hook of a later version works it as new
+    upgrade_only(&h);
+    assert!(h.attrs("oc", MAILING).get("status").is_none());
+}

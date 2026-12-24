@@ -664,7 +664,8 @@ whole order, so a step in which `mail` refuses wrote nothing.
 
 The lifecycle hook `upgradeStock` runs once per tenant when the module is updated, as the carrier,
 in sections of up to 25 mailings and 6 seconds each (the rest of a page follows in the next
-section), walked by a cursor in its `state`; the kernel calls again while it answers `more: true`, and the module's operations answer `module.upgrade_pending` meanwhile.
+section), walked by a cursor in its `state`; the kernel calls again while it answers
+`more: true`, and the module's operations answer `module.upgrade_pending` meanwhile.
 **The hook makes no call of `mail`**, so `mail` can never hold the upgrade up: it reads and writes
 objects only, and every section can run twice. Its answer names the mailings it left waiting in
 `state.waiting` (`{id, reason}`, the first 100) and counts them in `state.waitingCount`.
@@ -732,10 +733,10 @@ most, then it answers the state; see the table above), and every other operation
 
 **A mail that never goes out.** An approved mailing of an older version waits as long as one of
 its mails may still go out (`queued:<mail>`, or `no_mailbox:<mail>` for a mail that names no
-mailbox). If such a mail is stuck for good, the operator ends it at `mail`: withdraw it (for a mail
-with the order to send, `mail:cancelCampaign` of its mailbox and campaign, or detaching
-`mail:SendOrder`), or let `mail` mark it failed or freeze it. The next run of `watchUpgrade` then
-brings the mailing over.
+mailbox). If such a mail is stuck for good, the operator withdraws it at `mail`: for a mail with
+the order to send, `mail:cancelCampaign` of its mailbox and campaign (or detaching
+`mail:SendOrder`); a mail queued in the way of an older version, or one without a mailbox, is
+deleted at `mail`. The next run of `watchUpgrade` then brings the mailing over.
 
 ## Known limits of this version
 
@@ -776,6 +777,10 @@ brings the mailing over.
   (`counting`) until `mail` freezes them. More than 20000 waiting mailings of an older version are an
   error of `watchUpgrade` (`massmail.too_many_open`). It reads only the mailings that wait, at
   most 20000.
+- **A mailing with `status` but without `upgradeWaiting`** (one put back from elsewhere, a
+  restore, after the upgrade ran) is not picked up by `watchUpgrade`. The upgrade hook of the
+  next version of the module works it as new; until then `discard` brings one that is not
+  approved over.
 - **A draft of an older version without mails** is brought over without asking `mail`: an empty
   campaign of it that `mail` still holds is not deleted. If that campaign was cancelled, the
   preparation fails with `mail.campaign_cancelled`; `discard` the mailing (it deletes the
