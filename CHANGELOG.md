@@ -136,11 +136,16 @@ Against earlier states of this unreleased version:
   that carries the row is done); `massmail.key_taken` only for a mail of the key that is sent,
   frozen or carries another row. Discarding deletes every unsent mail of the campaign from the
   mailbox, also one without its row.
-- **The upgrade empties `status` at every mailing**, closed ones too, but only once nothing of it
-  is queued at `mail` any more: a mailing not approved has its campaign cancelled first, every one
-  is probed. One still sending keeps `status` (named in `state.waiting`, operations answer
-  `massmail.upgrade_pending`); the hourly `watch` brings it over later (`migrated`). The module
-  never writes `status`.
+- **The upgrade empties `status` at every mailing**, closed ones too, but only once no unfrozen
+  mail of its campaign (whatever mailbox it names, or none) can go out at `mail` any more: a
+  mailing not approved has its campaign cancelled (only where there is one or a mail to withdraw)
+  and then deleted, so that a draft is prepared with a new one. One that has to wait keeps
+  `status`, gets the reason at `upgradeWaiting` and `upgradeWaitingAt` (shown by `progress` as
+  state `upgrade_pending`, and in the params of `massmail.upgrade_pending`), and is named in
+  `state.waiting`; the hourly `watch` tries two of them per run, those tried longest ago first
+  (`migrated`). The module never writes `status`.
+- **A mail of a row's key with another message** (but for `Date` and `Message-ID`) is deleted and
+  the row stored again, when it is the mailing's, unsent and not frozen.
 - **`approve` takes `fingerprint`** (optional; clients should send it): another one than
   `Prepared.fingerprint` is `massmail.fingerprint_mismatch` (409). `preview` answers the
   fingerprint as well.
@@ -163,6 +168,7 @@ Against earlier states of this unreleased version:
 - The numbers of a mailing are counted by reading its mails page by page.
 - The kernel does not check the version of `mail`: the module needs one with `compose` of a
   finished message, `mail:SendOrder` and the campaign operations.
+- `fingerprint` at `approve` is optional for older clients; it becomes required before 1.0.
 
 ## 0.3.0
 

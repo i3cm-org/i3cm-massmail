@@ -120,7 +120,8 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let start = host.now();
     // mailings of an older version the upgrade left waiting (something still queued at mail);
     // a failure here keeps them waiting and does not stop the rest
-    let migrated = crate::upgrade::go_on(host).unwrap_or(0);
+    let migrated =
+        crate::upgrade::go_on(host, start + chrono::Duration::milliseconds(BUDGET_MS)).unwrap_or(0);
     let mut found = Vec::new();
     for t in [APPROVED, CLOSED, PREPARED, PREPARING] {
         listed(host, t, &mut found)?;

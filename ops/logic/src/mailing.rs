@@ -113,6 +113,15 @@ pub(crate) fn load(host: &dyn Host, id: &str, system: bool) -> Result<Loaded, St
     from_view(host, view, system)
 }
 
+/// Why the upgrade left a mailing of an older version waiting, and when it last tried:
+/// `{reason, at}`, or null.
+pub(crate) fn upgrade_waiting(a: &Map<String, Value>) -> Value {
+    match attr_str(a, "upgradeWaiting") {
+        Some(r) => json!({ "reason": r, "at": a.get("upgradeWaitingAt") }),
+        None => Value::Null,
+    }
+}
+
 /// A mailing from its view; reads the letterhead.
 pub(crate) fn from_view(host: &dyn Host, view: Value, system: bool) -> Result<Loaded, String> {
     let id = id_of(&view);
@@ -127,7 +136,7 @@ pub(crate) fn from_view(host: &dyn Host, view: Value, system: bool) -> Result<Lo
         return Err(error(
             "massmail.upgrade_pending",
             "the mailing is of an older version and not brought over yet",
-            json!({ "id": id, "hint": "wait until mail sent or withdrew its mails; the hourly check brings it over" }),
+            json!({ "id": id, "waiting": upgrade_waiting(&attrs), "hint": "wait until mail sent or withdrew its mails; the hourly check brings it over" }),
         ));
     }
     let mailbox = match refs(&view, "mailbox").into_iter().next() {
@@ -848,6 +857,14 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Err(not_a_mailing(&id));
     }
     let id = id_of(&view);
+    // a mailing of an older version not brought over yet: why it waits
+    if let Some(a) = part(&view, MAILING)
+        && a.get("status").is_some_and(|s| !s.is_null())
+        && view.get("frozen").and_then(Value::as_bool) != Some(true)
+    {
+        return Ok(json!({ "mailing": id, "state": "upgrade_pending",
+            "upgradeWaiting": upgrade_waiting(a) }));
+    }
     // a mailbox or letterhead the caller cannot read is refused; one that is gone makes a
     // prepared mailing "changed", as for its task
     if let Err(e) = from_view(host, view.clone(), false)

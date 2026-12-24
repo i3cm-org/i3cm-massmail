@@ -57,6 +57,10 @@ export class Asset {
  * module whenever a preparation starts; `mail` stores the mails of a campaign only for the account
  * the mailing names there. Written by the module only.
  *
+ * `upgradeWaiting`, `upgradeWaitingAt`: why the upgrade left a mailing of an older version
+ * waiting (something of it could still go out at `mail`) and when it last tried; written by the
+ * module only, emptied when the mailing is brought over.
+ *
  * Deprecated, kept for mailings of version 0.3.0 and earlier only (the upgrade empties them at
  * open mailings; frozen mailings keep them as records, all but `status`, which the upgrade empties
  * at every mailing; written by the module only): `status`,
@@ -107,6 +111,8 @@ export class Mailing {
   approvedBy?: string;
   approvedAt?: DateTime;
   dispatcher?: string;
+  upgradeWaiting?: string;
+  upgradeWaitingAt?: DateTime;
   sender?: string;
   loaded?: Int;
   listOptions?: string;

@@ -97,6 +97,7 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if let Some(v) = values {
         if let Some(k) = LEGACY_ATTRS
             .iter()
+            .chain(crate::upgrade::UPGRADE_ATTRS)
             .find(|k| v.get(**k).is_some_and(|x| !x.is_null()))
         {
             return Err(error(

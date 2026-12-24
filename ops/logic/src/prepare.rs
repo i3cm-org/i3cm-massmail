@@ -289,9 +289,10 @@ pub(crate) fn compose_row(
 /// whether it carries the row already and whether this call stored it.
 ///
 /// A key `mail` holds already (`existing`) is a mail of this mailing and line that an earlier call
-/// stored but whose row was never written: it is taken over (adopted) and gets the row now. A
-/// mail of the key that carries this row already is done; one that carries anything else is
-/// `massmail.key_taken`.
+/// stored but whose row was never written: with the same message (but for `Date` and
+/// `Message-ID`) it is taken over (adopted) and gets the row now; with another one it is deleted
+/// and the row stored again. A mail of the key that carries this row already is done; one that
+/// was sent, is frozen or carries anything else is `massmail.key_taken`.
 fn store(
     host: &dyn Host,
     m: &Loaded,
@@ -306,32 +307,97 @@ fn store(
         "to": e.to, "cc": e.cc, "bcc": e.bcc,
         "campaign": m.id, "key": line.to_string(), "archive": false, "sentCopy": false,
     });
-    let made = host.call_as_system("mail:compose", &params)?;
-    let mail = made
-        .get("mail")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            error(
-                "massmail.bad_answer",
-                "mail:compose named no mail",
-                json!({ "hint": "update the module mail" }),
-            )
-        })?
-        .to_string();
-    if made.get("existing").and_then(Value::as_bool) != Some(true) {
-        return Ok((mail, false, true));
+    // a mail of the key whose message is another is deleted and the row stored again, once
+    for _ in 0..2 {
+        let made = host.call_as_system("mail:compose", &params)?;
+        let mail = made
+            .get("mail")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                error(
+                    "massmail.bad_answer",
+                    "mail:compose named no mail",
+                    json!({ "hint": "update the module mail" }),
+                )
+            })?
+            .to_string();
+        if made.get("existing").and_then(Value::as_bool) != Some(true) {
+            return Ok((mail, false, true));
+        }
+        match existing(host, m, line, &mail, original)? {
+            Existing::Adopt => return Ok((mail, false, false)),
+            Existing::Done => return Ok((mail, true, false)),
+            Existing::Other => {
+                host.order_as_system(&json!([{ "op": "delete", "id": mail }]))?;
+            }
+        }
     }
-    let taken = || {
-        error(
-            "massmail.key_taken",
-            "a mail of this row is stored at mail already for something else",
-            json!({ "id": m.id, "line": line, "mail": mail, "hint": "discard the mailing (discard with then prepare) and prepare it again" }),
-        )
-    };
-    let view = host.get_as_system(&mail).map_err(|_| taken())?;
+    Err(key_taken(m, line, ""))
+}
+
+fn key_taken(m: &Loaded, line: usize, mail: &str) -> String {
+    error(
+        "massmail.key_taken",
+        "a mail of this row is stored at mail already for something else",
+        json!({ "id": m.id, "line": line, "mail": mail, "hint": "discard the mailing (discard with then prepare) and prepare it again" }),
+    )
+}
+
+/// What a mail `mail` answers for a key stored before is to the row.
+enum Existing {
+    /// Stored by an earlier call of this row whose order failed: taken over.
+    Adopt,
+    /// It carries this row already.
+    Done,
+    /// Stored for this row but with another message (another build of it): deleted, stored again.
+    Other,
+}
+
+/// The message of a mail without the headers that differ between two builds of one row (`Date`,
+/// `Message-ID`), to compare a mail stored before with the row's message now.
+fn message_body(raw: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut out = String::new();
+    let mut skip = false;
+    for l in head.split("\r\n") {
+        if l.starts_with([' ', '\t']) {
+            if !skip {
+                out.push_str(l);
+                out.push_str("\r\n");
+            }
+            continue;
+        }
+        let name = l
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        skip = name == "date" || name == "message-id";
+        if !skip {
+            out.push_str(l);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("\r\n");
+    out.push_str(body);
+    out.into_bytes()
+}
+
+/// Looks at the mail `mail` answers as stored before for the key of a row (see [`store`]).
+fn existing(
+    host: &dyn Host,
+    m: &Loaded,
+    line: usize,
+    mail: &str,
+    original: &[u8],
+) -> Result<Existing, String> {
+    let taken = || key_taken(m, line, mail);
+    let view = host.get_as_system(mail).map_err(|_| taken())?;
     let a = part(&view, MAIL).cloned().unwrap_or_default();
-    // the mail must be one of this mailing's campaign, not sent and not frozen
+    // the mail must be one of this mailing's campaign, never given the order to send, not frozen
     let sent = part(&view, SEND_LOG).is_some() || has(&view, SEND_ORDER);
     if attr_str(&a, "campaign").as_deref() != Some(m.id.as_str())
         || sent
@@ -340,12 +406,20 @@ fn store(
         return Err(taken());
     }
     match part(&view, RECIPIENT) {
-        None => Ok((mail, false, false)),
+        None => {
+            // the same message but for the headers every build sets anew
+            let stored = host.content_as_system(mail).map_err(|_| taken())?;
+            if message_body(&stored) == message_body(original) {
+                Ok(Existing::Adopt)
+            } else {
+                Ok(Existing::Other)
+            }
+        }
         Some(r)
             if attr_str(r, "mailingId").as_deref() == Some(m.id.as_str())
                 && attr_u64(r, "line") == line as u64 =>
         {
-            Ok((mail, true, false))
+            Ok(Existing::Done)
         }
         Some(_) => Err(taken()),
     }

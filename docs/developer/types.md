@@ -60,6 +60,10 @@ it is prepared or discarded, and never once it is approved (hook `checkMailing`)
 | `letterhead` | reference to `massmail:Letterhead`? | The frame of every mail |
 | `list` | reference to `massmail:RecipientList`? | The recipient list, set by `acceptList` |
 
+`upgradeWaiting`, `upgradeWaitingAt`: why the upgrade left a mailing of an older version waiting
+(something of it could still go out at `mail`) and when it last tried; written by the module
+only, emptied when the mailing is brought over.
+
 **Deprecated**, kept for mailings of version 0.3.0 and earlier only: `status`, `createdBy`,
 `columns`, `rows`, `skipped`, `listSha256`, `renderedHash`, `checkedSeq`, `approvedBy`,
 `approvedAt`, `sender`, `loaded`, `listOptions`, `handedSeq`, `handedAt`,

@@ -2628,6 +2628,116 @@ fn the_upgrade_withdraws_what_a_mailing_not_approved_still_has_queued() {
         .map(|c| c["campaign"].as_str().unwrap().to_string())
         .collect();
     assert!(cancels.contains(&"oc".to_string()) && cancels.contains(&"od".to_string()));
+    // the cancelled campaigns are gone: a new preparation starts its own
+    assert!(h.of_type(CAMPAIGN).is_empty());
+}
+
+#[test]
+fn a_draft_of_an_older_version_is_prepared_approved_and_sent_after_the_upgrade() {
+    for queued in [0, 2] {
+        let h = Fake::new();
+        legacy_with_queued(&h, "od", "draft", queued);
+        if queued == 0 {
+            // no campaign at mail: nothing to cancel, and none created
+            h.k.borrow_mut().objects.remove("od-c");
+        }
+        h.edit("od", |o| {
+            o.content = Some((
+                b"to\na@example.org\nb@example.org\n".to_vec(),
+                "text/csv".into(),
+                "list.csv".into(),
+            ));
+            let a = o.parts.get_mut(MAILING).unwrap();
+            a.insert("toColumns".into(), json!(["to"]));
+            a.insert("listOptions".into(), json!("{\"format\":\"csv\"}"));
+        });
+        upgrade_all(&h);
+        assert_eq!(h.calls_of("mail:cancelCampaign").is_empty(), queued == 0);
+        assert!(h.attrs("od", MAILING).get("status").is_none());
+        prepare_all(&h, "od");
+        assert_eq!(state_of(&h, "od"), "checked", "{queued}");
+        approve(&h, "od", 2).unwrap();
+        hand_over_all(&h, "od");
+        // the two new mails go out, none of the old ones
+        assert_eq!(h.send_all(&[]), 2);
+    }
+}
+
+#[test]
+fn a_mail_of_an_older_version_without_a_mailbox_keeps_the_status() {
+    let h = Fake::new();
+    legacy_with_queued(&h, "oc", "cancelled", 1);
+    // one more mail of the campaign that names no mailbox
+    h.put(
+        "oc-x",
+        MAIL_ROOM,
+        MAIL,
+        json!({ "campaign": "oc", "sendStatus": "queued" }),
+    );
+    let state = upgrade_all(&h);
+    assert_eq!(state["waiting"][0]["id"], json!("oc"));
+    assert_eq!(state["waiting"][0]["reason"], json!("no_mailbox:oc-x"));
+    assert_eq!(h.attrs("oc", MAILING)["status"], json!("cancelled"));
+    assert_eq!(
+        h.attrs("oc", MAILING)["upgradeWaiting"],
+        json!("no_mailbox:oc-x")
+    );
+    // once mail withdrew it, the hourly check brings the mailing over
+    h.edit("oc-x", |o| {
+        o.parts.insert(
+            SEND_LOG.into(),
+            json!({ "outcome": "withdrawn" })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+    });
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["migrated"], 1);
+    assert!(h.attrs("oc", MAILING).get("status").is_none());
+    assert!(h.attrs("oc", MAILING).get("upgradeWaiting").is_none());
+}
+
+#[test]
+fn the_hourly_check_tries_the_waiting_mailings_in_turn() {
+    let h = Fake::new();
+    for id in ["oa", "ob", "oc"] {
+        legacy_with_queued(&h, id, "approved", 1);
+    }
+    upgrade_all(&h);
+    let at = |h: &Fake, id: &str| h.attrs(id, MAILING)["upgradeWaitingAt"].clone();
+    let before: Vec<Value> = ["oa", "ob", "oc"].iter().map(|id| at(&h, id)).collect();
+    // two per run, those tried longest ago first
+    h.advance(3600);
+    h.run_as_system("watch", &json!({})).unwrap();
+    let first: Vec<bool> = ["oa", "ob", "oc"]
+        .iter()
+        .zip(&before)
+        .map(|(id, b)| at(&h, id) != *b)
+        .collect();
+    assert_eq!(
+        first.iter().filter(|x| **x).count(),
+        upgrade::WATCH_MAILINGS
+    );
+    h.advance(3600);
+    h.run_as_system("watch", &json!({})).unwrap();
+    // the one left out before is tried now
+    let left = ["oa", "ob", "oc"]
+        .iter()
+        .zip(&first)
+        .find(|(_, t)| !**t)
+        .map(|(id, _)| *id)
+        .unwrap();
+    let i = ["oa", "ob", "oc"].iter().position(|x| *x == left).unwrap();
+    assert_ne!(at(&h, left), before[i]);
+    assert_eq!(h.send_all(&[]), 3);
+    let mut migrated = 0;
+    for _ in 0..2 {
+        migrated += h.run_as_system("watch", &json!({})).unwrap()["migrated"]
+            .as_u64()
+            .unwrap();
+    }
+    assert_eq!(migrated, 3);
 }
 
 #[test]
@@ -2659,9 +2769,19 @@ fn an_approved_mailing_still_sending_keeps_its_status_until_its_mails_are_out() 
     assert_eq!(state["waiting"][0]["id"], json!("oa"));
     assert_eq!(h.attrs("oa", MAILING)["status"], json!("approved"));
     assert!(h.calls_of("mail:cancelCampaign").is_empty());
-    // nothing works on it meanwhile
-    let e = h.run("progress", &json!({ "id": "oa" })).unwrap_err();
+    // nothing works on it meanwhile, and it tells why
+    let p = h.run("progress", &json!({ "id": "oa" })).unwrap();
+    assert_eq!(p["state"], json!("upgrade_pending"));
+    assert!(
+        p["upgradeWaiting"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("queued:")
+    );
+    assert!(p["upgradeWaiting"]["at"].is_string());
+    let e = h.run("preview", &json!({ "id": "oa" })).unwrap_err();
     assert_eq!(err_id(&e), "massmail.upgrade_pending");
+    assert_eq!(err_params(&e)["waiting"], p["upgradeWaiting"]);
     // its mails go out as approved; the hourly check brings it over then
     assert_eq!(h.send_all(&[]), 3);
     let r = h.run_as_system("watch", &json!({})).unwrap();
@@ -2694,4 +2814,117 @@ fn the_probe_of_mail_reads_at_most_a_hundred_open_mails() {
     assert_eq!(r["more"], json!(true));
     assert_eq!(r["until"], Value::Null);
     assert_eq!(r["deletable"], json!(false));
+}
+
+#[test]
+fn a_mail_left_with_another_message_is_stored_again() {
+    let h = Fake::new();
+    let id = prepared(&h, &skip_params(), SKIP_LIST);
+    // a mail of the key of line 4 without its row, with another message
+    h.put(
+        "orph",
+        MAIL_ROOM,
+        MAIL,
+        json!({ "campaign": id, "campaignKey": "4", "campaignSlot": format!("{id}|4"), "queueMailbox": "mb1", "sendStatus": "draft" }),
+    );
+    h.edit("orph", |o| {
+        o.content = Some((
+            b"From: x@example.org\r\nSubject: old\r\n\r\nold\r\n".to_vec(),
+            "message/rfc822".into(),
+            "mail.eml".into(),
+        ));
+    });
+    h.run("unskip", &json!({ "id": id, "line": 4 })).unwrap();
+    assert!(!h.exists("orph"));
+    let mine = recipients_of(&h, &id)
+        .into_iter()
+        .find(|m| h.attrs(m, RECIPIENT)["line"] == 4)
+        .unwrap();
+    assert_ne!(mine, "orph");
+    // one given the order to send already is never touched
+    h.run("skip", &json!({ "id": id, "line": 4 })).unwrap();
+    h.put(
+        "sent",
+        MAIL_ROOM,
+        MAIL,
+        json!({ "campaign": id, "campaignKey": "4", "campaignSlot": format!("{id}|4"), "queueMailbox": "mb1", "sendStatus": "queued" }),
+    );
+    h.edit("sent", |o| {
+        o.parts.insert(SEND_ORDER.into(), Map::new());
+    });
+    let e = h
+        .run("unskip", &json!({ "id": id, "line": 4 }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.key_taken");
+    assert!(h.exists("sent"));
+}
+
+#[test]
+fn the_deleting_after_a_failed_order_leaves_a_mail_taken_over_alone() {
+    let h = Fake::new();
+    let id = prepared(&h, &skip_params(), SKIP_LIST);
+    *h.calls_commit.borrow_mut() = true;
+    *h.order_fails.borrow_mut() = 2;
+    h.run("unskip", &json!({ "id": id, "line": 4 }))
+        .unwrap_err();
+    let orphan: Vec<String> = campaign_mails(&h, &id)
+        .into_iter()
+        .filter(|m| !h.carries(m, RECIPIENT))
+        .collect();
+    assert_eq!(orphan.len(), 1);
+    // taken over, and the order fails again: it is not the call's to delete
+    *h.order_fails.borrow_mut() = 1;
+    h.run("unskip", &json!({ "id": id, "line": 4 }))
+        .unwrap_err();
+    assert!(h.exists(&orphan[0]));
+    assert_eq!(
+        h.calls_of("mail:compose").last().unwrap()["key"],
+        json!("4")
+    );
+}
+
+#[test]
+fn skip_and_unskip_bring_the_task_in_step_in_their_own_order() {
+    let h = Fake::new();
+    let id = prepared(&h, &skip_params(), SKIP_LIST);
+    // line 3 has no address: a faulty row, the author's task
+    assert_eq!(task_of(&h, &id).unwrap().0, "fix_rows");
+    // the order of skip writes the task too: the transaction hook that checks the task fits
+    // the state runs on that order and passes
+    h.run("skip", &json!({ "id": id, "line": 3 })).unwrap();
+    assert_eq!(task_of(&h, &id).unwrap().0, "approve");
+    assert_eq!(state_of(&h, &id), "checked");
+    h.run("unskip", &json!({ "id": id, "line": 3 })).unwrap();
+    assert_eq!(task_of(&h, &id).unwrap().0, "fix_rows");
+}
+
+#[test]
+fn a_row_taken_in_twice_at_one_moment_gets_two_message_ids() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    let ids = |h: &Fake| -> Vec<String> {
+        h.calls_of("mail:compose")
+            .iter()
+            .filter(|c| c["key"] == json!("2"))
+            .map(|c| {
+                let t = c["original"]["ticket"].as_str().unwrap().to_string();
+                let m = String::from_utf8(h.k.borrow().uploads[&t].clone()).unwrap();
+                m.split("\r\n")
+                    .find(|l| l.to_ascii_lowercase().starts_with("message-id:"))
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+    *h.tick.borrow_mut() = 0;
+    for _ in 0..2 {
+        h.run("skip", &json!({ "id": id, "line": 2 })).unwrap();
+        h.run("unskip", &json!({ "id": id, "line": 2 })).unwrap();
+    }
+    let all = ids(&h);
+    assert_eq!(all.len(), 3);
+    let mut unique = all.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), 3);
 }

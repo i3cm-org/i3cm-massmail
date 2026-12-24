@@ -588,6 +588,12 @@ impl Fake {
     }
 
     /// Run an operation as the module's carrier (a schedule or lifecycle hook).
+    /// Moves the clock on by `secs` seconds.
+    pub fn advance(&self, secs: i64) {
+        let mut c = self.clock.borrow_mut();
+        *c += chrono::Duration::seconds(secs);
+    }
+
     pub fn run_as_system(&self, op: &str, params: &Value) -> Result<Value, String> {
         let f = crate::operation(op).unwrap_or_else(|| panic!("no operation {op}"));
         self.job(|| self.with_ident(CARRIER, || f(self, params)))
@@ -1682,7 +1688,13 @@ impl Fake {
     fn cancel_campaign(&self, p: &Value) -> Result<Value, String> {
         let mailbox = p["mailbox"].as_str().unwrap_or_default();
         let campaign = p["campaign"].as_str().unwrap_or_default();
+        // as mail: without a campaign a cancelled one is created
         let Some(c) = self.campaign_of(mailbox, campaign) else {
+            self.mail_write(
+                json!([{ "op": "create", "ref": "c", "room": MAIL_ROOM, "types": { CAMPAIGN: {
+                "mailing": campaign, "queueMailbox": mailbox, "cancelled": true,
+                "slot": format!("{mailbox}|{campaign}") } } }]),
+            )?;
             return Ok(json!({ "cancelled": 0, "more": false }));
         };
         self.mail_write(
