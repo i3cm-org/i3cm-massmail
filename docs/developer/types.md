@@ -65,7 +65,9 @@ it is prepared or discarded, and never once it is approved (hook `checkMailing`)
 `approvedAt`, `sender`, `loaded`, `listOptions`, `handedSeq`, `handedAt`,
 `generator`, `checkFailed`, `failedRows`, `failedAckAt`, `handRestingSince`, `taskDue`, and the
 list kept as the mailing's content. The upgrade empties them at open mailings; frozen mailings
-keep them as records. Only the module writes them (`massmail.module_only`). The author of a
+keep them as records, all but `status`, which the upgrade empties at every mailing (`mail` asks a
+mailing that has a `status` for its approval when it sends). Only the module writes them
+(`massmail.module_only`), and it never writes `status`. The author of a
 mailing is the account the kernel records as its creator.
 
 `dispatcher` (string) is the module's again: every preparation writes the account of the module's

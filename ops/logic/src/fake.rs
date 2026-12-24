@@ -111,6 +111,9 @@ const COMPOSE_BUILD: [&str; 7] = [
 /// The marker right of a mailing module's carrier to write an unsent mail of a campaign.
 pub(crate) const CAMPAIGN_WRITE: &str = "create@mail:CampaignWrite";
 
+/// Open mails `deleteCampaign` reads (and counts) at most.
+pub const OPEN_READ: usize = 100;
+
 /// Cancelled mails `deleteCampaign` releases per call.
 pub const RELEASE_SECTION: usize = 50;
 
@@ -194,6 +197,13 @@ pub(crate) struct Fake {
     pub cancel_section: RefCell<usize>,
     /// Every hook run: op and params.
     pub hook_runs: RefCell<Vec<(String, Value)>>,
+    /// When set, what `mail` stored in a job (mails, campaigns) stays when the job fails: a call
+    /// committed on its own while the operation that made it fails afterwards.
+    pub calls_commit: RefCell<bool>,
+    /// The next orders of the carrier after a `mail:compose` fail (`version.changed`), as many as
+    /// given (the second one is the deleting of the mails stored, when the first fails).
+    pub order_fails: RefCell<u32>,
+    composed: RefCell<bool>,
 }
 
 pub(crate) fn kerr(id: &str, status: u16, description: &str, params: Value) -> String {
@@ -376,6 +386,9 @@ impl Fake {
             read_only: RefCell::new(0),
             cancel_section: RefCell::new(2),
             hook_runs: RefCell::new(vec![]),
+            calls_commit: RefCell::new(false),
+            order_fails: RefCell::new(0),
+            composed: RefCell::new(false),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -604,7 +617,33 @@ impl Fake {
             r = self.transaction_hooks().and(r);
         }
         if r.is_err() {
+            let kept: Vec<(String, Obj)> = if *self.calls_commit.borrow() {
+                self.k
+                    .borrow()
+                    .objects
+                    .iter()
+                    .filter(|(id, o)| {
+                        !before.objects.contains_key(*id)
+                            && (o.parts.contains_key(MAIL) || o.parts.contains_key(CAMPAIGN))
+                    })
+                    .map(|(id, o)| {
+                        let mut o = o.clone();
+                        o.parts.remove(RECIPIENT);
+                        (id.clone(), o)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let next = self.k.borrow().next;
             *self.k.borrow_mut() = before;
+            let mut k = self.k.borrow_mut();
+            if !kept.is_empty() {
+                k.next = next;
+            }
+            for (id, o) in kept {
+                k.objects.insert(id, o);
+            }
         }
         *self.failure.borrow_mut() = None;
         self.changes.borrow_mut().clear();
@@ -1464,6 +1503,18 @@ impl Fake {
         let (Some(ticket), Some(sha)) = (ticket, sha) else {
             return Err(bad("original", "original must be {ticket, sha256}"));
         };
+        // as mail: a cancelled campaign takes nothing, also no key stored before
+        if !campaign.is_empty()
+            && let Some(c) = self.campaign_of(&mailbox, &campaign)
+            && self.attrs(&c, CAMPAIGN).get("cancelled") == Some(&json!(true))
+        {
+            return Err(kerr(
+                "mail.campaign_cancelled",
+                409,
+                "the campaign is cancelled",
+                json!({ "campaign": campaign }),
+            ));
+        }
         let slot = format!("{campaign}|{key}");
         let existing = self
             .k
@@ -1474,12 +1525,18 @@ impl Fake {
                 !key.is_empty()
                     && o.parts.get(MAIL).is_some_and(|a| {
                         a.get("campaignSlot").and_then(Value::as_str) == Some(slot.as_str())
+                            && a.get("queueMailbox").and_then(Value::as_str)
+                                == Some(mailbox.as_str())
                     })
             })
-            .map(|(id, _)| id.clone());
-        if let Some(id) = existing {
+            .map(|(id, o)| {
+                let a = o.parts.get(MAIL).cloned().unwrap_or_default();
+                (id.clone(), a)
+            });
+        if let Some((id, a)) = existing {
             return Ok(
-                json!({ "mail": id, "messageId": "", "existing": true, "sendStatus": "draft" }),
+                json!({ "mail": id, "messageId": a.get("messageId"), "contentHash": null,
+                "existing": true, "sendStatus": a.get("sendStatus") }),
             );
         }
         let bytes = self
@@ -1514,6 +1571,34 @@ impl Fake {
                 json!({ "header": header, "expected": expected, "got": got }),
             )
         };
+        // as mail: a Bcc header first, then From, then To and Cc
+        let head_names: Vec<String> = text
+            .split("\r\n\r\n")
+            .next()
+            .unwrap_or_default()
+            .split("\r\n")
+            .filter(|l| !l.starts_with([' ', '\t']))
+            .filter_map(|l| {
+                l.split_once(':')
+                    .map(|(n, _)| n.trim().to_ascii_lowercase())
+            })
+            .collect();
+        // as mail: a header that occurs once only, given twice
+        for n in ["from", "sender", "to", "cc", "bcc", "date", "message-id"] {
+            let count = head_names.iter().filter(|x| *x == n).count();
+            if count > 1 {
+                return Err(kerr(
+                    "mail.header_mismatch",
+                    409,
+                    "a header of the original occurs more than once",
+                    json!({ "header": n, "count": count }),
+                ));
+            }
+        }
+        // a Bcc header is refused even when it is empty
+        if head_names.iter().any(|n| n == "bcc") {
+            return Err(mismatch("Bcc", vec![], header_addresses(&text, "Bcc")));
+        }
         let from = header_addresses(&text, "From");
         if from != [sender.clone()] {
             return Err(mismatch("From", vec![sender], from));
@@ -1528,10 +1613,6 @@ impl Fake {
             if have != want {
                 return Err(mismatch(name, want, have));
             }
-        }
-        let blind = header_addresses(&text, "Bcc");
-        if !blind.is_empty() {
-            return Err(mismatch("Bcc", vec![], blind));
         }
         let c = if campaign.is_empty() {
             None
@@ -1684,11 +1765,14 @@ impl Fake {
                 .count()
         };
         if probe {
+            // as mail: the open mails are read up to OPEN_READ; `sent` and `failed` count among
+            // those, `more` tells there are more; no waiting period is named yet (`until`)
             let o = open(&mails);
+            let read = &o[..o.len().min(OPEN_READ)];
             return Ok(
                 json!({ "probe": true, "campaign": c, "mailing": campaign, "mailbox": mailbox,
-                "releasable": held.len().min(100), "open": o.len().min(100), "sent": count(&o, "sent"),
-                "failed": count(&o, "failed"), "more": o.len() > 100, "until": null,
+                "releasable": held.len().min(OPEN_READ), "open": read.len(), "sent": count(read, "sent"),
+                "failed": count(read, "failed"), "more": o.len() > OPEN_READ, "until": null,
                 "deletable": held.is_empty() && o.is_empty() }),
             );
         }
@@ -1705,13 +1789,14 @@ impl Fake {
             }
         }
         let o = open(&mails);
+        let read = &o[..o.len().min(OPEN_READ)];
         if !o.is_empty() {
             return Err(kerr(
                 "mail.campaign_in_use",
                 409,
                 "the campaign still has open mails",
                 json!({
-                "open": o.len().min(100), "sent": count(&o, "sent"), "failed": count(&o, "failed"), "more": o.len() > 100, "until": null }),
+                "open": read.len(), "sent": count(read, "sent"), "failed": count(read, "failed"), "more": o.len() > OPEN_READ, "until": null }),
             ));
         }
         self.mail_write(json!([{ "op": "delete", "id": c }]))?;
@@ -1719,7 +1804,7 @@ impl Fake {
     }
 
     /// The sending drone of `mail`: every mail with the order to send whose campaign is not paused
-    /// is sent (or fails, when its campaign key is in `failing`). Not in a job of the module.
+    /// (and whose mailing keeps no `status` other than `approved`) is sent (or fails, when its campaign key is in `failing`). Not in a job of the module.
     pub fn send_all(&self, failing: &[&str]) -> usize {
         let open: Vec<String> = self.of_type(SEND_ORDER);
         let mut n = 0;
@@ -1735,7 +1820,15 @@ impl Fake {
                 ca.get("mailing").and_then(Value::as_str) == Some(campaign.as_str())
                     && ca.get("paused") == Some(&json!(true))
             });
-            if paused {
+            // as mail's window: a mailing that keeps a `status` other than `approved` holds its
+            // mails back; one without leaves the approval to its module
+            let held = self
+                .get_obj(&campaign)
+                .ok()
+                .and_then(|o| o.parts.get(MAILING).cloned())
+                .and_then(|ma| ma.get("status").cloned())
+                .is_some_and(|s| !s.is_null() && s != json!("approved"));
+            if paused || held {
                 continue;
             }
             let key = a
@@ -1772,7 +1865,10 @@ impl Fake {
             return a.map_err(|e| self.fail(e));
         }
         let r = match op {
-            "mail:compose" => self.compose(params),
+            "mail:compose" => {
+                *self.composed.borrow_mut() = true;
+                self.compose(params)
+            }
             "mail:pauseCampaign" => self.set_campaign(params, "paused", true),
             "mail:resumeCampaign" => self.set_campaign(params, "paused", false),
             "mail:cancelCampaign" => self.cancel_campaign(params),
@@ -1825,6 +1921,15 @@ impl Host for Fake {
     }
 
     fn order_as_system(&self, ops: &Value) -> Result<Value, String> {
+        if *self.order_fails.borrow() > 0 && *self.composed.borrow() {
+            *self.order_fails.borrow_mut() -= 1;
+            return Err(self.fail(kerr(
+                "version.changed",
+                409,
+                "the object changed meanwhile",
+                json!({}),
+            )));
+        }
         self.with_ident(CARRIER, || self.apply(ops))
             .map_err(|e| self.fail(e))
     }

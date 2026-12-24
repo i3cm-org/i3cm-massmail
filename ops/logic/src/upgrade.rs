@@ -84,6 +84,9 @@ fn finish(host: &dyn Host, view: &Value, a: &Map<String, Value>) -> Result<(), S
         "migrated": true,
     } }),
     );
+    // `status` goes, the other old attributes stay as records: `mail` asks a mailing that keeps
+    // a `status` for its approval when it sends, and the module never writes one any more
+    ops.push(json!({ "op": "update", "id": id, "types": { MAILING: { "status": null } } }));
     ops.push(json!({ "op": "freeze", "id": id }));
     host.order_as_system(&Value::Array(ops))?;
     Ok(())
@@ -130,13 +133,15 @@ fn draft(host: &dyn Host, view: &Value) -> Result<bool, String> {
         );
         ops.push(json!({ "op": "link", "reference": LINK_LIST, "from": id, "to": "list" }));
     }
+    let prepare = has_list || !refs(view, "list").is_empty();
+    // `dispatcher` is written by the preparation that starts here, not emptied first
     let cleared: Map<String, Value> = LEGACY_ATTRS
         .iter()
-        .filter(|k| a.contains_key(**k))
+        .filter(|k| a.contains_key(**k) && !(prepare && **k == "dispatcher"))
         .map(|k| ((*k).to_string(), Value::Null))
         .collect();
     ops.push(json!({ "op": "update", "id": id, "types": { MAILING: cleared } }));
-    if has_list || !refs(view, "list").is_empty() {
+    if prepare {
         ops.extend(start_ops(host, &id)?);
     }
     host.order_as_system(&Value::Array(ops))?;

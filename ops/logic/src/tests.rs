@@ -1794,7 +1794,7 @@ fn the_upgrade_brings_older_mailings_into_the_new_form() {
         "old2",
         MODULE_ROOM,
         MAILING,
-        json!({ "name": "draft", "subject": "s", "body": "b", "status": "draft", "rows": 2, "toColumns": ["to"], "listOptions": "{\"format\":\"csv\"}" }),
+        json!({ "name": "draft", "subject": "s", "body": "b", "status": "draft", "rows": 2, "toColumns": ["to"], "listOptions": "{\"format\":\"csv\"}", "dispatcher": "acct-approver" }),
     );
     h.edit("old2", |o| {
         o.content = Some((
@@ -1822,12 +1822,25 @@ fn the_upgrade_brings_older_mailings_into_the_new_form() {
         state = r["state"].clone();
     }
     assert_eq!(h.attrs("old1", CLOSED)["reason"], json!("sent"));
+    // no mailing keeps `status`: mail would ask it for an approval when it sends
+    for m in h.of_type(MAILING) {
+        assert!(h.attrs(&m, MAILING).get("status").is_none(), "{m}");
+    }
+    assert_eq!(h.attrs("old1", MAILING)["rows"], 2);
     assert!(h.view("old1").unwrap()["frozen"] == json!(true));
     assert!(!h.carries("old1", task::TASK));
     assert_eq!(h.generator_requests.borrow().len(), 1);
     assert!(h.of_type(DELIVERY).is_empty());
     assert!(h.attrs("old2", MAILING).get("status").is_none());
     assert!(h.carries("old2", PREPARING));
+    // the preparation names the carrier; no order both empties and sets it
+    assert_eq!(h.attrs("old2", MAILING)["dispatcher"], json!(CARRIER));
+    assert!(!h.hook_runs.borrow().iter().any(|(op, p)| {
+        op == "checkMailing"
+            && p.pointer(&format!("/op/types/{MAILING}"))
+                .and_then(|v| v.get("dispatcher"))
+                == Some(&Value::Null)
+    }));
     let list = h.view("old2").unwrap()["references"]["list"][0]
         .as_str()
         .unwrap()
@@ -2116,13 +2129,20 @@ fn the_task_goes_also_with_ends_the_carrier_cannot_read() {
 fn the_campaign_is_deleted_only_when_no_mail_of_it_is_open() {
     let h = Fake::new();
     let id = prepared(&h, &mailing_params(), &list_of(2));
-    // a mail of the campaign that is not one of the prepared mails, still open at mail
+    // a mail of the campaign that is not one of the prepared mails, sent and not frozen yet: it
+    // is mail's until it freezes
     h.put(
         "mx",
         "r-mail",
         MAIL,
         json!({ "campaign": id, "queueMailbox": "mb1" }),
     );
+    h.edit("mx", |o| {
+        o.parts.insert(
+            SEND_LOG.into(),
+            json!({ "outcome": "sent" }).as_object().cloned().unwrap(),
+        );
+    });
     h.run("discard", &json!({ "id": id, "then": "draft" }))
         .unwrap();
     h.as_("acct-drone");
@@ -2286,4 +2306,314 @@ fn a_closed_mailing_counts_its_rows_and_freezes_them_with_it() {
     for r in rows_of(&h, &id) {
         assert!(h.view(&r).unwrap()["frozen"] == json!(true));
     }
+}
+
+// ---------- calls of mail that stand while the operation fails ----------
+
+/// The mails at `mail` of a mailing's campaign, with or without a row.
+fn campaign_mails(h: &Fake, id: &str) -> Vec<String> {
+    h.of_type(MAIL)
+        .into_iter()
+        .filter(|m| h.attrs(m, MAIL).get("campaign") == Some(&json!(id)))
+        .collect()
+}
+
+#[test]
+fn an_unskip_whose_order_fails_deletes_its_mail_or_leaves_it_to_the_next_call() {
+    let h = Fake::new();
+    let id = prepared(&h, &skip_params(), SKIP_LIST);
+    *h.calls_commit.borrow_mut() = true;
+    let orphans = |h: &Fake| -> Vec<String> {
+        campaign_mails(h, &id)
+            .into_iter()
+            .filter(|m| !h.carries(m, RECIPIENT))
+            .collect()
+    };
+    // the order fails: the mail stored is deleted again
+    *h.order_fails.borrow_mut() = 1;
+    let e = h
+        .run("unskip", &json!({ "id": id, "line": 4 }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "version.changed");
+    assert!(orphans(&h).is_empty());
+    assert_eq!(
+        h.attrs(&rows_of(&h, &id)[1], ROW)["skipped"],
+        json!("column")
+    );
+    // the deleting fails as well: the mail stays at mail without its row
+    *h.order_fails.borrow_mut() = 2;
+    h.run("unskip", &json!({ "id": id, "line": 4 }))
+        .unwrap_err();
+    let left = orphans(&h);
+    assert_eq!(left.len(), 1);
+    assert_eq!(
+        h.attrs(&rows_of(&h, &id)[1], ROW)["skipped"],
+        json!("column")
+    );
+    // the same call again takes it over: no second mail
+    let r = h.run("unskip", &json!({ "id": id, "line": 4 })).unwrap();
+    assert_eq!(r["changed"], json!(true));
+    assert_eq!(campaign_mails(&h, &id).len(), 2);
+    assert_eq!(h.attrs(&left[0], RECIPIENT)["line"], 4);
+    assert_eq!(h.attrs(&id, PREPARED)["skippedRows"], 0);
+}
+
+#[test]
+fn a_portion_whose_order_fails_is_repeated_without_a_second_mail() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(30)).unwrap();
+    *h.calls_commit.borrow_mut() = true;
+    h.as_("acct-drone");
+    // the order fails: the mails of the portion are deleted again
+    *h.order_fails.borrow_mut() = 1;
+    let e = h.run("stepPrepare", &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "version.changed");
+    assert!(campaign_mails(&h, &id).is_empty());
+    // the deleting fails as well: they stay, and the next call takes them over
+    *h.order_fails.borrow_mut() = 2;
+    h.run("stepPrepare", &json!({ "id": id })).unwrap_err();
+    assert_eq!(campaign_mails(&h, &id).len(), 25);
+    assert!(recipients_of(&h, &id).is_empty());
+    prepare_all(&h, &id);
+    assert_eq!(campaign_mails(&h, &id).len(), 30);
+    assert_eq!(recipients_of(&h, &id).len(), 30);
+    assert_eq!(state_of(&h, &id), "checked");
+    approve(&h, &id, 30).unwrap();
+}
+
+#[test]
+fn discarding_deletes_a_mail_stored_without_its_row() {
+    let h = Fake::new();
+    let id = prepared(&h, &skip_params(), SKIP_LIST);
+    *h.calls_commit.borrow_mut() = true;
+    *h.order_fails.borrow_mut() = 2;
+    h.run("unskip", &json!({ "id": id, "line": 4 }))
+        .unwrap_err();
+    assert_eq!(campaign_mails(&h, &id).len(), 2);
+    *h.calls_commit.borrow_mut() = false;
+    h.run("discard", &json!({ "id": id, "then": "prepare" }))
+        .unwrap();
+    h.as_("acct-drone");
+    while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    assert!(campaign_mails(&h, &id).is_empty());
+    assert!(h.of_type(CAMPAIGN).is_empty());
+    // prepared anew, and approved
+    prepare_all(&h, &id);
+    assert_eq!(campaign_mails(&h, &id).len(), 1);
+    h.as_("acct-author");
+    h.run("skip", &json!({ "id": id, "line": 3 })).unwrap();
+    approve(&h, &id, 1).unwrap();
+}
+
+#[test]
+fn a_key_mail_holds_for_another_row_is_refused() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    let other = recipients_of(&h, &id)
+        .into_iter()
+        .find(|m| h.attrs(m, RECIPIENT)["line"] == 3)
+        .unwrap();
+    h.run("skip", &json!({ "id": id, "line": 2 })).unwrap();
+    // mail answers a mail that carries the row of line 3 for the key of line 2
+    h.answer(
+        "mail:compose",
+        Ok(json!({ "mail": other, "existing": true, "sendStatus": "draft" })),
+    );
+    let e = h
+        .run("unskip", &json!({ "id": id, "line": 2 }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.key_taken");
+    // a mail that carries this very row already is done
+    let r = h.run("unskip", &json!({ "id": id, "line": 2 })).unwrap();
+    assert_eq!(r["changed"], json!(true));
+    let mine = recipients_of(&h, &id)
+        .into_iter()
+        .find(|m| h.attrs(m, RECIPIENT)["line"] == 2)
+        .unwrap();
+    h.run("skip", &json!({ "id": id, "line": 2 })).unwrap();
+    h.put("mz", MAIL_ROOM, MAIL, json!({ "campaign": id }));
+    h.edit("mz", |o| {
+        o.parts.insert(
+            RECIPIENT.into(),
+            json!({ "mailingId": id, "line": 2 })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+    });
+    assert!(!h.exists(&mine));
+    h.answer(
+        "mail:compose",
+        Ok(json!({ "mail": "mz", "existing": true, "sendStatus": "draft" })),
+    );
+    let r = h.run("unskip", &json!({ "id": id, "line": 2 })).unwrap();
+    assert_eq!(r["changed"], json!(true));
+    assert_eq!(h.attrs("mz", RECIPIENT)["line"], 2);
+}
+
+// ---------- approving what was seen ----------
+
+#[test]
+fn the_approval_names_the_fingerprint_it_saw() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    let seen = h.run("progress", &json!({ "id": id })).unwrap()["prepared"]["fingerprint"].clone();
+    assert!(seen.is_string());
+    assert_eq!(
+        h.run("preview", &json!({ "id": id })).unwrap()["fingerprint"],
+        seen
+    );
+    // left out and taken in again: the same number, other mails
+    h.run("skip", &json!({ "id": id, "line": 2 })).unwrap();
+    let between = h.attrs(&id, PREPARED)["fingerprint"].clone();
+    assert_ne!(between, seen);
+    h.run("unskip", &json!({ "id": id, "line": 2 })).unwrap();
+    let now = h.attrs(&id, PREPARED)["fingerprint"].clone();
+    assert_ne!(now, seen);
+    assert_ne!(now, between);
+    h.as_("acct-approver");
+    let e = h
+        .run(
+            "approve",
+            &json!({ "id": id, "count": 3, "fingerprint": seen }),
+        )
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.fingerprint_mismatch");
+    h.run(
+        "approve",
+        &json!({ "id": id, "count": 3, "fingerprint": now }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_old_count_after_a_skip_is_refused() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    h.run("skip", &json!({ "id": id, "line": 2 })).unwrap();
+    let e = approve(&h, &id, 3).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.count_mismatch");
+    assert_eq!(err_params(&e)["expected"], json!(2));
+    approve(&h, &id, 2).unwrap();
+}
+
+#[test]
+fn skip_and_unskip_again_change_nothing() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    // a line with a mail is taken in already
+    let r = h.run("unskip", &json!({ "id": id, "line": 2 })).unwrap();
+    assert_eq!(r["changed"], json!(false));
+    h.run("skip", &json!({ "id": id, "line": 2 })).unwrap();
+    let fp = h.attrs(&id, PREPARED)["fingerprint"].clone();
+    let r = h.run("skip", &json!({ "id": id, "line": 2 })).unwrap();
+    assert_eq!(r["changed"], json!(false));
+    assert_eq!(h.attrs(&id, PREPARED)["fingerprint"], fp);
+    h.run("unskip", &json!({ "id": id, "line": 2 })).unwrap();
+    let fp = h.attrs(&id, PREPARED)["fingerprint"].clone();
+    let r = h.run("unskip", &json!({ "id": id, "line": 2 })).unwrap();
+    assert_eq!(r["changed"], json!(false));
+    assert_eq!(h.attrs(&id, PREPARED)["fingerprint"], fp);
+    assert_eq!(recipients_of(&h, &id).len(), 3);
+    // two builds of a row get two message ids, also within the same moment
+    let ids: Vec<String> = h
+        .calls_of("mail:compose")
+        .iter()
+        .map(|c| c["original"]["ticket"].as_str().unwrap().to_string())
+        .map(|t| {
+            let m = String::from_utf8(h.k.borrow().uploads[&t].clone()).unwrap();
+            m.split("\r\n")
+                .find(|l| l.to_ascii_lowercase().starts_with("message-id:"))
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let mut unique = ids.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), ids.len());
+}
+
+#[test]
+fn skip_and_unskip_are_refused_while_preparing_discarding_or_changed() {
+    let h = Fake::new();
+    // preparing
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(30)).unwrap();
+    for op in ["skip", "unskip"] {
+        let e = h.run(op, &json!({ "id": id, "line": 2 })).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.not_checked", "{op}");
+    }
+    prepare_all(&h, &id);
+    // changed
+    h.client_order(
+        json!([{ "op": "update", "id": id, "types": { MAILING: { "subject": "Other" } } }]),
+    )
+    .unwrap();
+    for op in ["skip", "unskip"] {
+        let e = h.run(op, &json!({ "id": id, "line": 2 })).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.changed", "{op}");
+    }
+    // discarding
+    h.run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap();
+    for op in ["skip", "unskip"] {
+        let e = h.run(op, &json!({ "id": id, "line": 2 })).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.not_checked", "{op}");
+    }
+}
+
+#[test]
+fn no_mailing_keeps_a_status_that_would_hold_its_mails_at_mail() {
+    let send = |upgrade: bool| {
+        let h = Fake::new();
+        let id = new_mailing(&h, &mailing_params());
+        // a draft as an older version kept it
+        h.edit(&id, |o| {
+            o.parts
+                .get_mut(MAILING)
+                .unwrap()
+                .insert("status".into(), json!("draft"));
+        });
+        if upgrade {
+            let mut state = Value::Null;
+            loop {
+                let r = h
+                    .run_as_system("upgradeStock", &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0", "state": state }))
+                    .unwrap();
+                state = r["state"].clone();
+                if r["more"] != json!(true) {
+                    break;
+                }
+            }
+            assert!(h.attrs(&id, MAILING).get("status").is_none());
+        }
+        accept(&h, &id, &list_of(3)).unwrap();
+        prepare_all(&h, &id);
+        approve(&h, &id, 3).unwrap();
+        hand_over_all(&h, &id);
+        // the module itself never writes `status`
+        assert!(h.attrs(&id, MAILING).get("status").is_none() || !upgrade);
+        h.send_all(&[])
+    };
+    // mail holds the mails of a mailing whose `status` is not `approved`
+    assert_eq!(send(false), 0);
+    assert_eq!(send(true), 3);
+}
+
+#[test]
+fn the_probe_of_mail_reads_at_most_a_hundred_open_mails() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(120));
+    let r = h
+        .call_as_system(
+            "mail:deleteCampaign",
+            &json!({ "mailbox": "mb1", "campaign": id, "probe": true }),
+        )
+        .unwrap();
+    assert_eq!(r["open"], json!(OPEN_READ));
+    assert_eq!(r["more"], json!(true));
+    assert_eq!(r["until"], Value::Null);
+    assert_eq!(r["deletable"], json!(false));
 }

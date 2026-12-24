@@ -246,11 +246,14 @@ To stop a running preparation, the author calls `discard` (step 9).
 
 ## 6. `approve`
 
-A person checks the previews and the number of mails and approves with that number. The call
-uses the person's token:
+A person checks the previews and the number of mails and approves with that number and the
+fingerprint of the prepared mails as `progress` (`prepared.fingerprint`) and `preview` showed it.
+A client should always send the fingerprint: it binds the approval to exactly the mails shown,
+also when rows were left out and taken in again at the same number. The call uses the person's
+token:
 
 ```sh
-pop approve "{\"id\": \"$MAILING\", \"count\": 2}"
+pop approve "{\"id\": \"$MAILING\", \"count\": 2, \"fingerprint\": \"<sha256>\"}"
 ```
 
 ```json
@@ -258,7 +261,8 @@ pop approve "{\"id\": \"$MAILING\", \"count\": 2}"
 ```
 
 An agent or drone gets the kernel's `operation.human_only` (the operation is for persons only; the
-module's own check answers `massmail.human_required`); a wrong number `massmail.count_mismatch`; a
+module's own check answers `massmail.human_required`); a wrong number `massmail.count_mismatch`;
+another fingerprint `massmail.fingerprint_mismatch`; a
 change since the preparation `massmail.changed`; faulty rows `massmail.render_failed_rows`; with
 `fourEyes` the author `massmail.four_eyes`. The approval sends nothing. It records who approved,
 the number and the fingerprint of the prepared mails, and from now on the mailing and its list do

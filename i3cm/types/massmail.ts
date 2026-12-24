@@ -58,7 +58,8 @@ export class Asset {
  * the mailing names there. Written by the module only.
  *
  * Deprecated, kept for mailings of version 0.3.0 and earlier only (the upgrade empties them at
- * open mailings; frozen mailings keep them as records; written by the module only): `status`,
+ * open mailings; frozen mailings keep them as records, all but `status`, which the upgrade empties
+ * at every mailing; written by the module only): `status`,
  * `createdBy`, `columns`, `rows`, `skipped`, `listSha256`, `renderedHash`, `checkedSeq`,
  * `approvedBy`, `approvedAt`, `sender`, `loaded`, `listOptions`, `handedSeq`,
  * `handedAt`, `generator`, `checkFailed`, `failedRows`, `failedAckAt`, `handRestingSince`,

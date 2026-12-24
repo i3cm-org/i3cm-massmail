@@ -181,6 +181,23 @@ pub(crate) struct RowDone {
     pub failure: Option<String>,
     pub skipped: bool,
     pub bytes: usize,
+    /// The mail this call stored at `mail` (not one taken over): deleted again when the order
+    /// that should carry its row fails.
+    pub made: Option<String>,
+}
+
+/// Deletes the mails a call stored at `mail` whose order then failed, as the carrier and as far as
+/// it goes: a call of `mail` stands on its own, the order that should have written the rows did
+/// not. What is left is taken over by the next call of the same row, or deleted by `discard`.
+pub(crate) fn compensate(host: &dyn Host, made: &[String]) {
+    if made.is_empty() {
+        return;
+    }
+    let ops: Vec<Value> = made
+        .iter()
+        .map(|id| json!({ "op": "delete", "id": id }))
+        .collect();
+    let _ = host.order_as_system(&Value::Array(ops));
 }
 
 /// The operations that create the `massmail:Row` of a row that became no mail, in the room of
@@ -225,6 +242,7 @@ pub(crate) fn compose_row(
         failure: err.clone(),
         skipped: skipped.is_some(),
         bytes: 0,
+        made: None,
     };
     if skip_column && r.skipped {
         return Ok(left_out(Some("column"), None));
@@ -243,38 +261,50 @@ pub(crate) fn compose_row(
         Ok(x) => x,
         Err(err) => return Ok(left_out(None, Some(row_error(&err)))),
     };
-    let mail = store(host, c.m, &key, &e, &original)?;
+    let (mail, done, made) = store(host, c.m, r.line, &e, &original)?;
     let mut rec =
         json!({ "mailingId": c.m.id, "line": r.line, "values": values, "partsHash": e.parts_hash });
     if !e.warnings.is_empty() {
         rec["warnings"] = json!(json!(e.warnings).to_string());
     }
     Ok(RowDone {
-        ops: vec![json!({ "op": "attach", "id": mail, "type": RECIPIENT, "values": rec })],
+        // a mail that carries the row already needs nothing more
+        ops: if done {
+            Vec::new()
+        } else {
+            vec![json!({ "op": "attach", "id": mail, "type": RECIPIENT, "values": rec })]
+        },
         hash: e.parts_hash,
         error: false,
         failure: None,
         skipped: false,
         bytes: original.len(),
+        made: made.then_some(mail),
     })
 }
 
 /// Stores the finished message of a row at `mail` (`mail:compose` as the carrier with the
 /// message as `original`, `campaign` the mailing and `key` the line, the recipients as `to`, `cc`
-/// and `bcc`: blind copies are never written into the message) and answers the id of the mail.
+/// and `bcc`: blind copies are never written into the message). Answers the id of the mail,
+/// whether it carries the row already and whether this call stored it.
+///
+/// A key `mail` holds already (`existing`) is a mail of this mailing and line that an earlier call
+/// stored but whose row was never written: it is taken over (adopted) and gets the row now. A
+/// mail of the key that carries this row already is done; one that carries anything else is
+/// `massmail.key_taken`.
 fn store(
     host: &dyn Host,
     m: &Loaded,
-    key: &str,
+    line: usize,
     e: &entry::Entry,
     original: &[u8],
-) -> Result<String, String> {
+) -> Result<(String, bool, bool), String> {
     let ticket = host.put_upload_as_system(original)?;
     let params = json!({
         "mailbox": m.mailbox,
         "original": { "ticket": ticket, "sha256": sha256_hex(original) },
         "to": e.to, "cc": e.cc, "bcc": e.bcc,
-        "campaign": m.id, "key": key, "archive": false, "sentCopy": false,
+        "campaign": m.id, "key": line.to_string(), "archive": false, "sentCopy": false,
     });
     let made = host.call_as_system("mail:compose", &params)?;
     let mail = made
@@ -287,17 +317,38 @@ fn store(
                 "mail:compose named no mail",
                 json!({ "hint": "update the module mail" }),
             )
-        })?;
-    if made.get("existing").and_then(Value::as_bool) == Some(true) {
-        // a mail of this line is stored already: it was made by an earlier preparation that was
-        // not discarded
-        return Err(error(
-            "massmail.key_taken",
-            "a mail of this row is stored at mail already",
-            json!({ "id": m.id, "line": key, "mail": mail, "hint": "discard the mailing (discard with then prepare) and prepare it again" }),
-        ));
+        })?
+        .to_string();
+    if made.get("existing").and_then(Value::as_bool) != Some(true) {
+        return Ok((mail, false, true));
     }
-    Ok(mail.to_string())
+    let taken = || {
+        error(
+            "massmail.key_taken",
+            "a mail of this row is stored at mail already for something else",
+            json!({ "id": m.id, "line": line, "mail": mail, "hint": "discard the mailing (discard with then prepare) and prepare it again" }),
+        )
+    };
+    let view = host.get_as_system(&mail).map_err(|_| taken())?;
+    let a = part(&view, MAIL).cloned().unwrap_or_default();
+    // the mail must be one of this mailing's campaign, not sent and not frozen
+    let sent = part(&view, SEND_LOG).is_some() || has(&view, SEND_ORDER);
+    if attr_str(&a, "campaign").as_deref() != Some(m.id.as_str())
+        || sent
+        || view.get("frozen").and_then(Value::as_bool) == Some(true)
+    {
+        return Err(taken());
+    }
+    match part(&view, RECIPIENT) {
+        None => Ok((mail, false, false)),
+        Some(r)
+            if attr_str(r, "mailingId").as_deref() == Some(m.id.as_str())
+                && attr_u64(r, "line") == line as u64 =>
+        {
+            Ok((mail, true, false))
+        }
+        Some(_) => Err(taken()),
+    }
 }
 
 /// The error of a row as kept at `Row.error`: `<error_id>: <description>`.
@@ -364,8 +415,16 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
     let mut digest = attr_str(&p, "digest").unwrap_or_default();
     let mut bytes = 0usize;
     let mut at = done;
+    let mut made = Vec::new();
     while at < total && at < done + PORTION_ROWS && (at == done || bytes < PORTION_BYTES) {
-        let r = compose_row(host, &c, &rows[at], true)?;
+        let r = match compose_row(host, &c, &rows[at], true) {
+            Ok(r) => r,
+            Err(e) => {
+                compensate(host, &made);
+                return Err(e);
+            }
+        };
+        made.extend(r.made);
         ops.extend(r.ops);
         errors += u64::from(r.error);
         skipped += u64::from(r.skipped);
@@ -388,8 +447,14 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
             "at": stamp(host.now()), "total": total, "skippedRows": skipped, "errorRows": errors, "input": input, "fingerprint": fingerprint } }));
         ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
     }
-    ops.extend(progress_ops(host, &m, "prepare", at as u64, total as u64)?);
-    order_expecting(host, &m.id, &version, ops)?;
+    let written = progress_ops(host, &m, "prepare", at as u64, total as u64).and_then(|p| {
+        ops.extend(p);
+        order_expecting(host, &m.id, &version, ops)
+    });
+    if let Err(e) = written {
+        compensate(host, &made);
+        return Err(e);
+    }
     Ok(Portion {
         done: at as u64,
         total: total as u64,

@@ -218,6 +218,7 @@ pub fn status(id: &str) -> u16 {
         | "massmail.not_closed"
         | "massmail.campaign_open"
         | "massmail.key_taken"
+        | "massmail.fingerprint_mismatch"
         | "massmail.not_checked"
         | "massmail.not_stoppable"
         | "massmail.approval_mismatch"

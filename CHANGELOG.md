@@ -131,6 +131,18 @@ Against earlier states of this unreleased version:
   own query); cancelled mails in the send window are released only while the call cannot run
   into other open mails, else the other mails are deleted first. `massmail.campaign_open` names
   `open`, `sent` and `failed`.
+- **A mail stored without its row is taken over.** When `mail:compose` answers `existing` for the
+  mailing and line, a mail stored by an earlier call whose order failed gets its row now (a mail
+  that carries the row is done); `massmail.key_taken` only for a mail of the key that is sent,
+  frozen or carries another row. Discarding deletes every unsent mail of the campaign from the
+  mailbox, also one without its row.
+- **The upgrade empties `status` at every mailing**, closed ones too: `mail` asks a mailing that
+  keeps a `status` for its approval when it sends. The module never writes it.
+- **`approve` takes `fingerprint`** (optional; clients should send it): another one than
+  `Prepared.fingerprint` is `massmail.fingerprint_mismatch` (409). `preview` answers the
+  fingerprint as well.
+- **`skip` and `unskip`** write the task in the same order; the `Message-ID` of a row taken in
+  again carries the time in microseconds and the fingerprint before the call.
 - **The carrier profile `keeper`** holds the marker `create@mail:CampaignWrite` in the room
   `root`, so that `mail` lets it write the unsent mails of its campaigns. A prepared mail lies in
   no folder at `mail` until it is sent.

@@ -703,7 +703,8 @@ pub(crate) fn read_list(
 }
 
 /// `preview {id, line?, row?}`: the mail of one row as it would be built, without storing
-/// anything: `{subject, html, text, images, to, cc, bcc, attachments, size, warnings}`. `line`
+/// anything: `{subject, html, text, images, to, cc, bcc, attachments, size, warnings,
+/// fingerprint}` (`fingerprint` that of the prepared mails, to name in `approve`). `line`
 /// picks a row of the list by its line (default: the first row), `row` gives values of its own.
 pub fn preview(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
@@ -757,6 +758,7 @@ pub fn preview(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "to": e.to, "cc": e.cc, "bcc": e.bcc,
         "attachments": e.attachments.iter().map(|f| f.filename.clone()).collect::<Vec<_>>(),
         "file": e.file, "size": e.size, "warnings": e.warnings,
+        "fingerprint": part(&m.view, PREPARED).and_then(|p| p.get("fingerprint")).cloned(),
     }))
 }
 

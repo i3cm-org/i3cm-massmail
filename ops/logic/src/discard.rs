@@ -12,8 +12,8 @@
 //!    them, 50 per call. A call that releases the last of them goes on to delete the campaign,
 //!    which `mail` refuses while other mails are open, so the module makes it only when more than
 //!    50 are left or no other mail is open; else it deletes the other mails first;
-//! 3. `mails`: the mails of the mailing (those carrying `massmail:Recipient`, while some are
-//!    counted in the window only the others) and then its rows without a mail (`massmail:Row`)
+//! 3. `mails`: the mails of the mailing's campaign from its mailbox that are not frozen (also one
+//!    stored without its row; while some are counted in the window only the others) and then its rows without a mail (`massmail:Row`)
 //!    are deleted, a portion of [`PORTION`] per call; mails left in the window are released then;
 //! 4. `campaign`: once the probe says the campaign can be deleted (`deletable`; else
 //!    `massmail.campaign_open`, and the drone tries again later), `mail:deleteCampaign` until it
@@ -33,7 +33,7 @@
 
 use serde_json::{Value, json};
 
-use crate::mailing::{self, order_expecting, progress_ops, version_of};
+use crate::mailing::{self, Loaded, order_expecting, progress_ops, version_of};
 use crate::prepare::{may_work, start_ops};
 use crate::state::{self, State};
 use crate::*;
@@ -146,7 +146,7 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
         phase = "mails".into();
     }
     if phase == "mails" {
-        let list = to_delete(host, &m.id, releasable > 0)?;
+        let list = to_delete(host, &m, releasable > 0)?;
         if !list.is_empty() {
             let mut ops: Vec<Value> = list
                 .iter()
@@ -215,29 +215,35 @@ fn attr_u64_v(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// The next objects to delete: mails of the mailing (with `window`, only those not counted in the
-/// send window of their mailbox any more), then its rows without a mail, at most [`PORTION`].
-fn to_delete(host: &dyn Host, id: &str, window: bool) -> Result<Vec<String>, String> {
-    let w = format!("mailingId = '{id}'");
-    let f = json!({ "where": w, "limit": PORTION });
-    let mails: Vec<String> = if window {
-        all_as_system(host, RECIPIENT, &w, crate::mailing::MAX_ROWS * 2)?
-            .unwrap_or_default()
-            .iter()
-            .filter(|v| part(v, MAIL).and_then(|a| a.get("inWindow")) != Some(&json!(true)))
-            .take(PORTION)
-            .map(id_of)
-            .collect()
-    } else {
-        items(&host.query_as_system(RECIPIENT, &f)?)
+/// The next objects to delete: the mails of the mailing's campaign from its mailbox that are not
+/// frozen (also a mail stored without its row; with `window`, only those not counted in the send
+/// window any more), then its rows without a mail, at most [`PORTION`].
+fn to_delete(host: &dyn Host, m: &Loaded, window: bool) -> Result<Vec<String>, String> {
+    let mut w = format!(
+        "campaign = '{}' and queueMailbox = '{}' and _frozen = false",
+        m.id, m.mailbox
+    );
+    if window {
+        w.push_str(" and (inWindow.empty() or inWindow = false)");
+    }
+    let mails: Vec<String> =
+        items(&host.query_as_system(MAIL, &json!({ "where": w, "limit": PORTION }))?)
             .0
             .iter()
+            // a mail sent already is `mail`'s until it freezes: it keeps the campaign (the step reports
+            // `massmail.campaign_open` and is tried again)
+            .filter(|v| {
+                part(v, SEND_LOG)
+                    .and_then(|l| attr_str(l, "outcome"))
+                    .as_deref()
+                    != Some("sent")
+            })
             .map(id_of)
-            .collect()
-    };
+            .collect();
     if !mails.is_empty() {
         return Ok(mails);
     }
+    let f = json!({ "where": format!("mailingId = '{}'", m.id), "limit": PORTION });
     Ok(items(&host.query_as_system(ROW, &f)?)
         .0
         .iter()

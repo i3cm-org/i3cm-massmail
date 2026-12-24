@@ -14,14 +14,15 @@
 //!   cannot be built, the row keeps only its `error`.
 //!
 //! Both write `Prepared` anew in the same order (`skippedRows`, `errorRows` and a new
-//! `fingerprint`), so an approval seen before does not fit any more, and the task follows the
-//! state. A row already as asked answers `changed: false` and writes nothing.
+//! `fingerprint`), so an approval seen before does not fit any more, and the task the new state
+//! wants in that order as well. A row already as asked answers `changed: false` and writes nothing.
 
 use serde_json::{Map, Value, json};
 
 use crate::mailing::{self, Loaded, order_expecting, version_of};
 use crate::prepare::{RowCtx, compose_row, row_ops};
 use crate::state::{self, State};
+use crate::task;
 use crate::*;
 
 /// The prepared mailing a call works on, read as the carrier, after the checks: the caller may
@@ -97,13 +98,34 @@ fn of_line(host: &dyn Host, t: &str, id: &str, line: u64) -> Result<Option<Value
     Ok(items(&found).0.into_iter().next())
 }
 
-/// The update of `Prepared` after a row changed: the numbers and a fingerprint that follows from
-/// the one before and the change.
-fn prepared_op(t: &Target, skipped: u64, errors: u64, change: Value) -> Value {
+/// The operations after a row changed: `Prepared` with the numbers and a fingerprint that follows
+/// from the one before and the change, and the task the mailing then wants, in the same order (so
+/// nothing is left to write once the order stands).
+fn prepared_ops(t: &Target, skipped: u64, errors: u64, change: Value) -> Vec<Value> {
     let before = attr_str(&t.prepared, "fingerprint").unwrap_or_default();
     let fingerprint = sha256_hex(json!([before, change]).to_string().as_bytes());
-    json!({ "op": "update", "id": t.m.id, "types": { PREPARED: {
-        "skippedRows": skipped, "errorRows": errors, "fingerprint": fingerprint } } })
+    let values = json!({ "skippedRows": skipped, "errorRows": errors, "fingerprint": fingerprint });
+    let mut ops = vec![json!({ "op": "update", "id": t.m.id, "types": { PREPARED: values } })];
+    // the mailing as it will be: checked, with errors or without
+    let mut view = t.m.view.clone();
+    if let Some(parts) = view.get_mut("parts").and_then(Value::as_array_mut) {
+        for p in parts {
+            if p.get("type").and_then(Value::as_str) == Some(PREPARED)
+                && let Some(a) = p.get_mut("attributes").and_then(Value::as_object_mut)
+            {
+                for (k, v) in values.as_object().into_iter().flatten() {
+                    a.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    let s = if errors > 0 {
+        State::CheckedWithErrors
+    } else {
+        State::Checked
+    };
+    ops.extend(task::plan(&t.m.id, &view, task::wanted(&view, s).as_ref()));
+    ops
 }
 
 fn answer(host: &dyn Host, t: &Target, skipped: bool, changed: bool) -> Result<Value, String> {
@@ -159,14 +181,13 @@ pub fn skip(host: &dyn Host, params: &Value) -> Result<Value, String> {
     } else {
         return Err(no_line(&t.m.id, t.line));
     }
-    ops.push(prepared_op(
+    ops.extend(prepared_ops(
         &t,
         skipped,
         errors,
         json!(["skip", t.line, reason]),
     ));
     order_expecting(host, &t.m.id, &t.version, ops)?;
-    crate::task::sync(host, &t.m.id)?;
     answer(host, &t, true, true)
 }
 
@@ -201,11 +222,15 @@ pub fn unskip(host: &dyn Host, params: &Value) -> Result<Value, String> {
         .ok_or_else(|| no_line(&t.m.id, t.line))?;
     let tpl = mailing::template(&t.m)?;
     let inp = crate::entry::inputs(host, &t.m, true)?;
-    // the mark of this build in the message id: the time of the call
-    let run: String = stamp(host.now())
-        .chars()
-        .filter(char::is_ascii_digit)
-        .collect();
+    // the mark of this build in the message id: the time of the call in microseconds and the
+    // fingerprint of the prepared mails before it (which every skip and unskip changes), so two
+    // builds of a row never share an id
+    let fp = attr_str(&t.prepared, "fingerprint").unwrap_or_default();
+    let run = format!(
+        "{}x{}",
+        host.now().timestamp_micros(),
+        fp.get(..12).unwrap_or(fp.as_str())
+    );
     let c = RowCtx::new(host, &t.m, &tpl, &inp, run)?;
     let done = compose_row(host, &c, lr, false)?;
     let skipped = attr_u64(&t.prepared, "skippedRows").saturating_sub(1);
@@ -218,14 +243,16 @@ pub fn unskip(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ops.extend(done.ops);
         ops.push(json!({ "op": "delete", "id": id_of(&row) }));
     }
-    ops.push(prepared_op(
+    ops.extend(prepared_ops(
         &t,
         skipped,
         errors,
         json!(["unskip", t.line, done.hash]),
     ));
-    order_expecting(host, &t.m.id, &t.version, ops)?;
-    crate::task::sync(host, &t.m.id)?;
+    if let Err(e) = order_expecting(host, &t.m.id, &t.version, ops) {
+        crate::prepare::compensate(host, done.made.as_slice());
+        return Err(e);
+    }
     let mut out = answer(host, &t, false, true)?;
     if let Some(e) = done.failure {
         out["error"] = json!(e);
