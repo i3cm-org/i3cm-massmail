@@ -249,10 +249,7 @@ pub fn unskip(host: &dyn Host, params: &Value) -> Result<Value, String> {
         errors,
         json!(["unskip", t.line, done.hash]),
     ));
-    if let Err(e) = order_expecting(host, &t.m.id, &t.version, ops) {
-        crate::prepare::compensate(host, done.made.as_slice());
-        return Err(e);
-    }
+    order_expecting(host, &t.m.id, &t.version, ops)?;
     let mut out = answer(host, &t, false, true)?;
     if let Some(e) = done.failure {
         out["error"] = json!(e);

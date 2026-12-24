@@ -29,14 +29,14 @@ fn human_required(id: &str) -> String {
     )
 }
 
-/// `approve {id, count}`: by a person who may create a `massmail:Approval` beside the mailing
+/// `approve {id, count, fingerprint}`: by a person who may create a `massmail:Approval` beside the mailing
 /// (profile `approver`; agents and drones: `massmail.human_required`). Only a checked mailing
 /// (`massmail.render_failed_rows` with faulty rows, `massmail.changed` after a change since the
 /// preparation, `massmail.loading` while it is prepared, `massmail.not_approvable` otherwise),
-/// `count` the number of mails that will go out (`massmail.count_mismatch`), `fingerprint` (optional,
-/// as `progress` and `preview` show `Prepared.fingerprint`; clients should send it) the prepared
-/// mails seen (`massmail.fingerprint_mismatch`), and with `fourEyes` not by its author
-/// (`massmail.four_eyes`). Answers `{mailing, approval, state}`.
+/// `count` the number of mails that will go out (`massmail.count_mismatch`), `fingerprint` (as
+/// `progress` and `preview` show `Prepared.fingerprint`) the prepared mails seen
+/// (`massmail.fingerprint_required` without it, `massmail.fingerprint_mismatch`), and with
+/// `fourEyes` not by its author (`massmail.four_eyes`). Answers `{mailing, approval, state}`.
 pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let Some(me) = mailing::person(host)? else {
@@ -100,17 +100,25 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": m.id, "expected": expected, "hint": "look at the mailing again (progress) and give the number you saw" }),
         ));
     }
-    // the fingerprint the caller saw (progress, preview): a client that names it approves exactly
-    // the prepared mails it showed, also when leaving rows out and in again kept the number
-    if let Some(seen) = params.get("fingerprint").filter(|v| !v.is_null()) {
-        let now = attr_str(&p, "fingerprint").unwrap_or_default();
-        if seen.as_str() != Some(now.as_str()) {
+    // the fingerprint the caller saw (progress, preview): the approval is of exactly the prepared
+    // mails shown, also when leaving rows out and in again kept the number
+    let current = attr_str(&p, "fingerprint").unwrap_or_default();
+    match params.get("fingerprint").filter(|v| !v.is_null()) {
+        None => {
+            return Err(error(
+                "massmail.fingerprint_required",
+                "fingerprint names the prepared mails approved",
+                json!({ "id": m.id, "param": "fingerprint", "hint": "give Prepared.fingerprint as progress or preview showed it" }),
+            ));
+        }
+        Some(seen) if seen.as_str() != Some(current.as_str()) => {
             return Err(error(
                 "massmail.fingerprint_mismatch",
                 "the prepared mails changed since they were shown",
-                json!({ "id": m.id, "expected": now, "hint": "look at the mailing again (progress) and approve what you saw" }),
+                json!({ "id": m.id, "expected": current, "hint": "look at the mailing again (progress) and approve what you saw" }),
             ));
         }
+        Some(_) => {}
     }
     let four = sys
         .attrs

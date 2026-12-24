@@ -131,11 +131,18 @@ Against earlier states of this unreleased version:
   own query); cancelled mails in the send window are released only while the call cannot run
   into other open mails, else the other mails are deleted first. `massmail.campaign_open` names
   `open`, `sent` and `failed`.
-- **A mail stored without its row is taken over.** When `mail:compose` answers `existing` for the
-  mailing and line, a mail stored by an earlier call whose order failed gets its row now (a mail
-  that carries the row is done); `massmail.key_taken` only for a mail of the key that is sent,
-  frozen or carries another row. Discarding deletes every unsent mail of the campaign from the
-  mailbox, also one without its row.
+- **A mail left without its row is stored again.** When `mail:compose` answers `existing` for the
+  mailing and line with a mail that does not carry the row (left from before, by an older
+  version of the module), the module deletes it and stores the row again (a mail that carries
+  the row is done); `massmail.key_taken` only for a mail of the key that is sent, frozen or
+  carries another row. The calls of `mail` and the order that writes the rows are one
+  transaction: a portion whose order fails leaves no mail behind, so the module deletes nothing
+  afterwards and takes no mail over.
+- **Discarding works every mailbox of the campaign**: the one linked and every one a mail of the
+  campaign names (kept at `Discarding.mailboxes`, new), so a mailing whose mailbox changed or was
+  unlinked is discarded completely (`massmail.no_sender` no more) and a new preparation makes one
+  mail per row. Mails left in the send window are released only while no other mail of the
+  mailbox is open; otherwise `massmail.campaign_open`.
 - **The upgrade empties `status` at every mailing**, closed ones too, but only once no unfrozen
   mail of its campaign (whatever mailbox it names, or none) can go out at `mail` any more: a
   mailing not approved has its campaign cancelled (only where there is one or a mail to withdraw)
@@ -147,11 +154,18 @@ Against earlier states of this unreleased version:
   order to send) are deleted before the campaign; a mail sent but not frozen yet keeps a draft
   waiting until `mail` freezes it. `discard` tries a waiting mailing once more and brings it over.
   An error of the module's own is kept as the reason (`error:<id>`) and the next mailing goes on.
-  The module never writes `status`.
-- **A mail of a row's key with another message** (but for `Date` and `Message-ID`) is deleted and
-  the row stored again, when it is the mailing's, unsent and not frozen.
-- **`approve` takes `fingerprint`** (optional; clients should send it): another one than
-  `Prepared.fingerprint` is `massmail.fingerprint_mismatch` (409). `preview` answers the
+  A call of `mail` that keeps failing for one mailing (it discards the whole section) blocks
+  neither the others nor the end: every try is marked first in a section of its own, and a mark
+  found from a try more than a minute ago leaves the mailing waiting with `error:call_failed`
+  for `watchUpgrade`. Of a draft the mails that never went out are deleted before they are
+  counted (200 per try, tried again at once), so a large campaign no longer waits for good with
+  `counting`; a finished (`cancelled`) mailing keeps them as records, and a cancelled campaign is
+  created where its mails name a mailbox without one. More than 100000 mailings of an older
+  version are `massmail.too_many_open`, never an upgrade reported done. The carrier cancels and
+  deletes the campaigns of old mailings by the marker `create@mail:CampaignWrite`, not as their
+  dispatcher. The module never writes `status`.
+- **`approve` requires `fingerprint`**: without it `massmail.fingerprint_required` (400), another
+  one than `Prepared.fingerprint` is `massmail.fingerprint_mismatch` (409). `preview` answers the
   fingerprint as well.
 - **`skip` and `unskip`** write the task in the same order; the `Message-ID` of a row taken in
   again carries the time in microseconds and the fingerprint before the call.
@@ -172,7 +186,9 @@ Against earlier states of this unreleased version:
 - The numbers of a mailing are counted by reading its mails page by page.
 - The kernel does not check the version of `mail`: the module needs one with `compose` of a
   finished message, `mail:SendOrder` and the campaign operations.
-- `fingerprint` at `approve` is optional for older clients; it becomes required before 1.0.
+- Old mailings the upgrade left waiting come over at the pace of `watchUpgrade`: one per hour,
+  in turn. A campaign with more than 2000 unfrozen mails that are not deleted (withdrawn ones)
+  keeps its mailing waiting until `mail` freezes them.
 
 ## 0.3.0
 

@@ -203,8 +203,9 @@ export class Prepared {
 
 /**
  * Prepared mails being removed (`stepDiscard`): `then` what follows (`draft`, `prepare` anew,
- * `delete` the mailing), `phase` the step reached (`cancel`, `release`, `mails`, `campaign`). A
- * writer of the mailing may attach it with `then` alone; the module writes the rest.
+ * `delete` the mailing), `phase` the step reached (`cancel`, `release`, `mails`, `campaign`),
+ * `mailboxes` those worked (the one linked and every one a mail of the campaign names). A writer
+ * of the mailing may attach it with `then` alone; the module writes the rest.
  */
 @ns("massmail")
 @requires(Mailing)
@@ -218,6 +219,7 @@ export class Discarding {
   portion?: Int;
   runBase?: Int;
   tx?: string;
+  mailboxes?: string[];
 }
 
 /** An approved mailing: since `at`, with the approval of a person (`approval`). */

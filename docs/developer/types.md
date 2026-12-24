@@ -160,6 +160,7 @@ mailing may attach it directly at a mailing that is not approved, with `then` an
 | `since` | datetime? | Since when; written by the module |
 | `phase` | `cancel` \| `release` \| `mails` \| `campaign` | The step reached: cancelling the campaign at `mail`, releasing mails still counted in the send window, deleting the mails, deleting the campaign |
 | `portion`, `runBase`, `tx` | | As at `Preparing` |
+| `mailboxes` | string[]? | The mailboxes worked, kept from the first step on: the one linked (if any) and every one an unfrozen mail of the campaign names |
 
 ## `massmail:Approval`
 

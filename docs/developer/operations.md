@@ -28,7 +28,7 @@ subtypes attached to it, see [the state](#the-state-of-a-mailing).
 | `unskip` | `id`, `line` | `{mailing, line, skipped: false, changed, state}`, with `error` when the row cannot be built: [takes a row in again](#leaving-rows-out) and stores its mail *(system)* |
 | `discard` | `id`; optional `then` (`draft`, default; `prepare`; `delete`) | `{mailing, state}`: starts [removing the prepared mails](#discarding) *(system)*. At a mailing of an older version the upgrade left waiting (not approved) it tries that mailing once more as the upgrade does and brings it over (`then` does not apply); while it still waits it answers `{mailing, state: "upgrade_pending", upgradeWaiting}` |
 | `stepDiscard` | `id`; optional `tx`, `portion` | `{more, tx, portion, phase}`: the next step of discarding *(system)*; the last answer carries `phase: "done"` and `then` |
-| `approve` | `id`, `count` (the number of mails that will go out); optional `fingerprint` (`Prepared.fingerprint` as shown; clients should send it) | `{mailing, approval, state}`: the [approval](#approving) of a person (the operation is declared `humanOnly`); creates the `massmail:Approval` in the caller's identity and attaches `massmail:Approved` and `massmail:HandOver` *(system)* |
+| `approve` | `id`, `count` (the number of mails that will go out), `fingerprint` (`Prepared.fingerprint` as shown) | `{mailing, approval, state}`: the [approval](#approving) of a person (the operation is declared `humanOnly`); creates the `massmail:Approval` in the caller's identity and attaches `massmail:Approved` and `massmail:HandOver` *(system)* |
 | `stepHandOver` | `id`; optional `tx`, `portion` | `{more, tx, portion, progress}`: the next portion of the [hand-over](#handing-over) *(system)* |
 | `stop` | `id`; optional `final` (`true` or `false`, default `false`) | `{mailing, state}`: attaches `massmail:Stopping` in the caller's identity, or sets `final` at one that hangs; see [stopping](#stopping-resuming-and-ending) |
 | `resume` | `id` | `{mailing, state}`: detaches `massmail:Stopping` in the caller's identity |
@@ -185,15 +185,14 @@ Each row becomes one mail of the module `mail`:
   `cc`, no `Bcc` header (`mail.header_mismatch`, 409, `{header, expected, got}`). A prepared mail
   lies in no folder at `mail`; only sending puts it into the sent folder. `mail` stores the mails
   of a campaign only for the account the mailing names as its `dispatcher`: every preparation
-  writes the module's carrier there *(system)*. A key `mail` answers as stored before
-  (`existing`) names a mail that an earlier call stored and whose row was never written (the call
-  stood while the module's order failed): with the same message (but for `Date` and
-  `Message-ID`) the module takes that mail over and attaches the row now; with another message it
-  deletes that mail and stores the row again; a mail that carries this row already counts as done. Only a mail of the key that is sent,
-  frozen, of another campaign or carries another row fails the portion (`massmail.key_taken`,
-  409): discard the mailing and prepare it again. When the order that should carry the rows of a
-  portion (or of `unskip`) fails, the module deletes the mails the call stored, as far as it
-  goes; a mail left over is taken over by the next call, or deleted by `discard`.
+  writes the module's carrier there *(system)*. The calls of `mail` and the
+  order that writes the rows are one transaction of the kernel: when the order of a portion (or
+  of `unskip`) fails, the mails stored in it are gone as well. A key `mail` answers as stored
+  before (`existing`) without the row names a mail left from before (stored by an older version
+  of the module, for example): the module deletes it and stores the row again; a mail that
+  carries this row already counts as done. Only a mail of the key that is sent, frozen, of another campaign or
+  carries another row fails the portion (`massmail.key_taken`, 409): discard the mailing and
+  prepare it again.
 - It attaches [`massmail:Recipient`](types.md#massmailrecipient) to the mail: `mailingId`, `line`,
   `values` (only the columns the mail uses), `partsHash`, `warnings`.
 
@@ -289,10 +288,13 @@ The module then detaches `Preparing` at once and writes `since`, `phase`, `porti
 `tx` itself (hook `syncTask`).
 
 The drone calls `stepDiscard` until `more` is false. The steps go by `Discarding.phase`, each one
-repeatable:
+repeatable. They work every mailbox of the campaign: the one linked (a mailing whose mailbox was
+unlinked has none) and every one an unfrozen mail of the campaign names (the mailbox may have
+changed since the mails were stored). The first step keeps them at `Discarding.mailboxes`, since
+the mails that name one are deleted on the way.
 
-1. `cancel`: `mail:cancelCampaign` until it answers `more: false`. Nothing of an unapproved
-   mailing is queued, so this is one call as a rule.
+1. `cancel`: `mail:cancelCampaign` per mailbox until it answers `more: false`. Nothing of an
+   unapproved mailing is queued, so this is one call per mailbox as a rule.
 2. `release`: the module asks `mail` first (`mail:deleteCampaign` with `probe: true`, which
    writes nothing and never refuses for the state of the campaign), because a call that `mail`
    refuses fails the whole step. While `mail` counts cancelled mails of the campaign in the send
@@ -300,12 +302,14 @@ repeatable:
    `mail:deleteCampaign` releases them, 50 per call. A call that releases the last of them goes on
    to delete the campaign, which `mail` refuses while other mails are open; so the module calls it
    only while more than 50 are left or no other mail is open, and deletes the other mails first.
-3. `mails`: the mails of the mailing's campaign from its mailbox that are not frozen and not sent
-   (also a mail stored without its row; while some are counted in the send window, only the
-   others) and then its rows without a mail (`massmail:Row`) are
-   deleted, 25 per call. Mails left in the window are released then, as in step 2.
-4. `campaign`: the probe must say `deletable`; while it does not (a mail of the campaign from the
-   mailbox is still open: neither frozen nor withdrawn), the step answers
+3. `mails`: the mails of the mailing's campaign that are not frozen and not sent, whatever
+   mailbox they name (also a mail stored without its row; while some are counted in the send
+   window, only the others), and then its rows without a mail (`massmail:Row`) are deleted, 25
+   per call. Mails left in the window are released then, as in step 2, once no other mail of
+   that mailbox is open; while one is (sent and not frozen yet), the step answers
+   `massmail.campaign_open`, as in step 4.
+4. `campaign`: per mailbox with a campaign, the probe must say `deletable`; while it does not (a
+   mail of the campaign is still open: neither frozen nor withdrawn), the step answers
    `massmail.campaign_open` with `open`, `sent` and `failed`, and the drone tries again later.
    Then `mail:deleteCampaign` until it answers `more: false`. Without a campaign there is nothing
    to do.
@@ -328,11 +332,10 @@ A mailing with prepared mails is not deleted directly (`massmail.has_deliveries`
 
 ## Approving
 
-`approve {id, count, fingerprint?}` is the confirmation of a person. `fingerprint` is
-`Prepared.fingerprint` as `progress` and `preview` showed it; it is optional for older clients,
-but every client should send it: only then is the approval bound to exactly the mails shown (the
-count alone stays the same when a row is left out and another taken in). In this order it
-refuses:
+`approve {id, count, fingerprint}` is the confirmation of a person. `fingerprint` is
+`Prepared.fingerprint` as `progress` and `preview` showed it, and it is required: it binds the
+approval to exactly the mails shown (the count alone stays the same when a row is left out and
+another taken in). In this order it refuses:
 
 | Refusal | When |
 |---|---|
@@ -345,7 +348,8 @@ refuses:
 | `massmail.loading` | It is being prepared |
 | `massmail.not_approvable` | Any other state but `checked` |
 | `massmail.count_mismatch` | `count` is not the number of mails that go out (`total` less `skippedRows`); `params.expected` names it |
-| `massmail.fingerprint_mismatch` | `fingerprint` is given and is not `Prepared.fingerprint` (the prepared mails changed since they were shown, for example by `skip` and `unskip`); `params.expected` names it |
+| `massmail.fingerprint_required` | `fingerprint` is missing or null |
+| `massmail.fingerprint_mismatch` | `fingerprint` is not `Prepared.fingerprint` (the prepared mails changed since they were shown, for example by `skip` and `unskip`); `params.expected` names it |
 | `massmail.four_eyes` | The mailing has `fourEyes` and the caller is its author (the account that created it) |
 
 Then it creates the [`massmail:Approval`](types.md#massmailapproval) in the caller's identity, so
@@ -636,9 +640,9 @@ and `status`.
 
 | HTTP | Codes |
 |---|---|
-| 400 | `massmail.bad_params` (a parameter is missing or wrong; `params.param` names it), `massmail.unknown_operation` (no operation of that name; also `renderBatch`, `sendBatch`, `cancel` and `acknowledge`, which are gone) |
+| 400 | `massmail.bad_params` (a parameter is missing or wrong; `params.param` names it), `massmail.fingerprint_required` (`approve` without the fingerprint of the prepared mails), `massmail.unknown_operation` (no operation of that name; also `renderBatch`, `sendBatch`, `cancel` and `acknowledge`, which are gone) |
 | 404 | `massmail.not_a_mailing` (also: a step by a caller without the right at the work type), `massmail.not_readable` (the mailbox or the letterhead cannot be read by the caller), `massmail.no_line`, `rights.denied` (the module's own, see below) |
-| 409 | `massmail.not_draft`, `massmail.loading`, `massmail.mailing_fixed`, `massmail.module_only`, `massmail.not_preparing`, `massmail.approved` (`discard` at an approved mailing), `massmail.has_deliveries` (deleting a mailing with prepared mails), `massmail.changed`, `massmail.render_failed_rows`, `massmail.not_approvable`, `massmail.count_mismatch`, `massmail.four_eyes`, `massmail.human_required`, `massmail.approval_mismatch`, `massmail.not_stoppable`, `massmail.task_mismatch`, `massmail.duplicate_line`, `massmail.mails_mismatch` (a prepared mailing has another number of mails and rows without a mail than its list has rows), `massmail.key_taken` (`mail` holds a mail of the row's key that is not this row's to take over), `massmail.fingerprint_mismatch` (`approve` with another fingerprint than the prepared mails have), `massmail.not_checked` (`skip` or `unskip` at a mailing that is not checked), `massmail.too_many_open` (`watch`: more than 20000 open mailings of one kind), `massmail.not_closed` (`confirmClose` at a mailing that is not closed), `massmail.campaign_open` (`stepDiscard`: a mail of the campaign is still open at `mail`; tried again later), `massmail.upgrade_pending` |
+| 409 | `massmail.not_draft`, `massmail.loading`, `massmail.mailing_fixed`, `massmail.module_only`, `massmail.not_preparing`, `massmail.approved` (`discard` at an approved mailing), `massmail.has_deliveries` (deleting a mailing with prepared mails), `massmail.changed`, `massmail.render_failed_rows`, `massmail.not_approvable`, `massmail.count_mismatch`, `massmail.four_eyes`, `massmail.human_required`, `massmail.approval_mismatch`, `massmail.not_stoppable`, `massmail.task_mismatch`, `massmail.duplicate_line`, `massmail.mails_mismatch` (a prepared mailing has another number of mails and rows without a mail than its list has rows), `massmail.key_taken` (`mail` holds a mail of the row's key that is not this row's to take over), `massmail.fingerprint_mismatch` (`approve` with another fingerprint than the prepared mails have), `massmail.not_checked` (`skip` or `unskip` at a mailing that is not checked), `massmail.too_many_open` (`watch`: more than 20000 open mailings of one kind; the upgrade: more than 100000 mailings of an older version), `massmail.not_closed` (`confirmClose` at a mailing that is not closed), `massmail.campaign_open` (`stepDiscard`: a mail of the campaign is still open at `mail`; tried again later), `massmail.upgrade_pending` |
 | 422 | `massmail.bad_template`, `massmail.no_sender`, `massmail.too_many_parts` (more than 500 assets, or more than 8 MiB of assets), `massmail.bad_answer` (`mail:compose` named no mail); as an error of `preview` and otherwise recorded at the row (`Recipient.error`): `massmail.render_failed`, `massmail.bad_address`, `massmail.no_recipient`, `massmail.too_large`; as an error of `preview` and otherwise recorded at the preparation (`Preparing.listError`): `massmail.bad_list`, `massmail.missing_columns`, `massmail.no_rows`, `massmail.list_too_large` |
 
 The kernel passes on only these four statuses from module code; every error of the module has
@@ -657,10 +661,9 @@ whole order, so a step in which `mail` refuses wrote nothing.
 ## The upgrade from 0.3.0
 
 The lifecycle hook `upgradeStock` runs once per tenant when the module is updated, as the carrier,
-in sections of one mailing each (a call of `mail` that fails aborts the whole section, so it
-holds one mailing only); the kernel calls again while it answers `more: true`, and the
-module's operations answer `module.upgrade_pending` meanwhile. Every step goes by what the objects
-carry, so a call that fails is simply repeated.
+in sections of one mailing each; the kernel calls again while it answers `more: true`, and the
+module's operations answer `module.upgrade_pending` meanwhile. Every step goes by what the
+objects carry, so a section can run twice.
 
 1. **Nothing may be on its way.** An approved mailing of the older version whose rows are not all
    handed over refuses the upgrade before anything is written (`massmail.upgrade_pending`, with
@@ -681,30 +684,47 @@ and 3:
 
 - a mailing whose `status` is not `approved` has its campaign cancelled at `mail`
   (`mail:cancelCampaign`, until `more: false`, per mailbox it linked or its mails name) where a
-  campaign exists or a mail is to be withdrawn (`mail` creates a cancelled campaign otherwise);
+  campaign exists or an unfrozen mail of it names the mailbox (`mail` creates a cancelled
+  campaign then, which stops any later sending of those mails);
+- of a draft, the mails of the campaign that never went out and that nothing holds (a draft or a
+  failed one without the order to send) are deleted, at most 200 per try (the mailing is tried
+  again at once while more are left); those of a finished mailing stay as records at `mail`;
 - the unfrozen mails of its campaign are read, all of them and whatever mailbox they name, or
   none (at most 2000 per try; with more the mailing waits, reason `counting`): while one may still
   go out (it has the order to send, or it is queued in the way of an older version and neither
   cancelled, withdrawn, sent nor failed), the mailing waits (`queued:<mail>`, or
   `no_mailbox:<mail>` for one that names no mailbox);
-- then, of a mailing that is not approved, the mails of the campaign that never went out and that
-  nothing holds (a draft or a failed one without the order to send) are deleted, at most 200 per
-  try, and the campaign is deleted (`mail:deleteCampaign` once the probe says `deletable`), so
-  that a draft is prepared with a new one. A mail sent but not frozen yet keeps the campaign until
-  `mail` freezes it: a draft waits for that (`campaign:<mailbox>`).
+- then the campaign of a mailing that is not approved is deleted where the probe says
+  `deletable` (`mail:deleteCampaign`). A draft needs it gone, so that it is prepared with a new
+  one: a mail sent but not frozen yet keeps it until `mail` freezes it, and the draft waits for
+  that (`campaign:<mailbox>`). The cancelled campaign of a finished mailing may stay.
+
+The carrier makes these calls without being the campaign's `dispatcher` (the older version named
+the approving person there): `mail` lets an account holding `create@mail:CampaignWrite` in the
+mailbox's space (the profile `keeper`) cancel and delete a campaign and probe it.
 
 An approved mailing still sending waits until its mails are out. A mailing that waits keeps its
 `status`, gets the reason and the time at `upgradeWaiting` and `upgradeWaitingAt`, and is tried
 again in a further round (three at most); the answer names it in `state.waiting` (`{id,
 reason}`). An error of the module's own while trying one (an answer of `mail` it cannot use) is
-kept as the reason `error:<error id>`, and the next mailing goes on. A call of `mail` that fails
-aborts the whole run, as every failed call in the kernel does: nothing of it is written. The
-schedule `watchUpgrade` goes on every hour with one of the waiting mailings, in turn by the hour,
-so that one whose call fails keeps none of the others waiting. Until then `progress` answers the
-state `upgrade_pending` with the reason, `discard` tries the mailing once more (see the table
-above), and every other operation answers `massmail.upgrade_pending` with the reason in
-`params.waiting`. The
-module never writes `status` (a client neither: `massmail.module_only`).
+kept as the reason `error:<error id>`, and the next mailing goes on.
+
+**A call of `mail` that keeps failing.** A failed call cannot be caught in the kernel: it
+discards the whole section, which the kernel calls again with the same state (at the next start
+of the server, or by the operator). So the upgrade marks every try first, in a section without a
+call of `mail` (`upgradeWaiting` `trying`), and makes the calls in the next one. A section that
+finds the mark of a try made more than a minute ago knows that the section with the calls was
+discarded: it leaves that mailing waiting with the reason `error:call_failed` and goes on with the
+next. Such a mailing costs one failed section and is not tried again in a further round; the
+upgrade ends without it and `watchUpgrade` goes on with it. (A section discarded and called again
+within the minute makes the calls once more.)
+
+The schedule `watchUpgrade` goes on every hour with one of the waiting mailings, in turn by the
+hour, so that one whose call fails keeps none of the others waiting: a call that fails discards
+only that hour's run. Until a mailing is brought over, `progress` answers the state
+`upgrade_pending` with the reason, `discard` tries the mailing once more (see the table above),
+and every other operation answers `massmail.upgrade_pending` with the reason in
+`params.waiting`. The module never writes `status` (a client neither: `massmail.module_only`).
 
 ## Known limits of this version
 
@@ -733,13 +753,16 @@ module never writes `status` (a client neither: `massmail.module_only`).
 - **Reading the rows that failed.** `progress` lists the first 100 rows without a mail with
   their reason or error; the others are `massmail:Row` objects of the mailing (profile `reader`).
   `preview` with the line of a row answers the error of that row.
-- **A mail taken over keeps its message.** A mail an earlier call stored without its row is
-  taken over as it is: its message (`Date`, `Message-ID`) is that of the earlier call, built from
-  the same row and inputs.
 - **Four eyes and `skip`.** Leaving rows out changes the prepared mails, but `fourEyes` still
   compares the approver with the creator of the mailing only.
 - **A mailing is closed by the hourly check**, up to an hour after its last mail went out. One
   run writes at most 200 mailings and works for 6 seconds; with more work it takes several runs.
+- **Old mailings left waiting come over slowly.** `watchUpgrade` tries one waiting mailing of
+  an older version per hour, in turn: with n waiting, each is tried every n hours. A try reads at
+  most 2000 unfrozen mails of the campaign and deletes at most 200 that never went out per try
+  of the upgrade (of a draft); 200 rows of an older version go per try as well. A campaign with
+  more than 2000 unfrozen mails that are not deleted (withdrawn ones, say) keeps its mailing
+  waiting (`counting`) until `mail` freezes them.
 
 ## Breaking changes against 0.3.0
 

@@ -2,19 +2,23 @@
 //!
 //! `discard {id, then}` (or the author attaching `massmail:Discarding` with `then` directly)
 //! starts it; the operations drone calls `stepDiscard` until `more` is false. The steps, each
-//! repeatable, go by `Discarding.phase`:
+//! repeatable, go by `Discarding.phase` and work every mailbox of the campaign: the one linked (if
+//! any) and every one an unfrozen mail of the campaign names, kept at `Discarding.mailboxes` from
+//! the first step on (the mailbox may have changed or been unlinked since the mails were stored):
 //!
-//! 1. `cancel`: `mail:cancelCampaign` until it answers `more: false` (nothing of an unapproved
-//!    mailing is queued, so this is one call as a rule);
+//! 1. `cancel`: `mail:cancelCampaign` per mailbox until it answers `more: false` (nothing of an
+//!    unapproved mailing is queued, so this is one call as a rule);
 //! 2. `release`: `mail` is asked first (`mail:deleteCampaign` with `probe: true`, which writes
 //!    nothing): while it counts cancelled mails of the campaign in the send window of the mailbox
 //!    (`releasable`, only mails queued by older versions of `mail`), `mail:deleteCampaign` releases
 //!    them, 50 per call. A call that releases the last of them goes on to delete the campaign,
 //!    which `mail` refuses while other mails are open, so the module makes it only when more than
 //!    50 are left or no other mail is open; else it deletes the other mails first;
-//! 3. `mails`: the mails of the mailing's campaign from its mailbox that are not frozen (also one
-//!    stored without its row; while some are counted in the window only the others) and then its rows without a mail (`massmail:Row`)
-//!    are deleted, a portion of [`PORTION`] per call; mails left in the window are released then;
+//! 3. `mails`: the mails of the mailing's campaign that are not frozen, whatever mailbox they
+//!    name (also one stored without its row; while some are counted in the window only the
+//!    others), and then its rows without a mail (`massmail:Row`) are deleted, a portion of
+//!    [`PORTION`] per call; mails left in the window are released then, once no other mail of
+//!    the mailbox is open (else `massmail.campaign_open`);
 //! 4. `campaign`: once the probe says the campaign can be deleted (`deletable`; else
 //!    `massmail.campaign_open`, and the drone tries again later), `mail:deleteCampaign` until it
 //!    answers `more: false`; the campaign is gone then (without a campaign there is nothing to do);
@@ -76,7 +80,8 @@ pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
         }
         return crate::upgrade::discard_waiting(host, &v);
     }
-    let m = mailing::load(host, &id, false)?;
+    // a mailing whose mailbox was unlinked is discarded too (by the mailboxes its mails name)
+    let m = mailing::load_any_mailbox(host, &id)?;
     if !host.may(&m.id, &format!("write@{MAILING}"))?
         || (then == "delete" && !host.may(&m.id, &format!("delete@{MAILING}"))?)
     {
@@ -133,34 +138,58 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
         )?;
         return Ok(json!({ "more": false, "tx": "", "portion": 1, "phase": "approved" }));
     }
-    let m = mailing::from_view(host, view, true)?;
-    let campaign = json!({ "mailbox": m.mailbox, "campaign": m.id });
+    let m = mailing::from_view_any_mailbox(host, view, true)?;
+    // the mailboxes worked: the one linked and every one a mail of the campaign names (the
+    // mailbox may have changed since the mails were stored, or been unlinked), kept from the first
+    // step on, since the mails that name one are deleted on the way
+    let boxes = match d.get("mailboxes").and_then(Value::as_array) {
+        Some(l) => l
+            .iter()
+            .filter_map(|b| b.as_str().map(String::from))
+            .collect(),
+        None => mailboxes(host, &m)?,
+    };
     let mut phase = attr_str(&d, "phase").unwrap_or_else(|| "cancel".into());
     let portion = attr_u64(&d, "portion") + 1;
     let base = crate::prepare::run_base(params, &d);
     let n = portion - base;
-    let set_phase = |phase: &str| json!({ "op": "update", "id": m.id, "types": { DISCARDING: { "phase": phase, "portion": portion, "runBase": base, "tx": "" } } });
-    let delete_campaign = || host.call_as_system("mail:deleteCampaign", &campaign);
+    let set_phase = |phase: &str| json!({ "op": "update", "id": m.id, "types": { DISCARDING: { "phase": phase, "portion": portion, "runBase": base, "tx": "", "mailboxes": boxes } } });
+    let campaign = |mb: &str| json!({ "mailbox": mb, "campaign": m.id });
+    let delete_campaign = |mb: &str| host.call_as_system("mail:deleteCampaign", &campaign(mb));
     let more = |r: &Value| r.get("more").and_then(Value::as_bool) == Some(true);
+    let step = |phase: &str| json!({ "more": true, "tx": "", "portion": n, "phase": phase });
     if phase == "cancel" {
-        if more(&host.call_as_system("mail:cancelCampaign", &campaign)?) {
+        let mut again = false;
+        for mb in &boxes {
+            again |= more(&host.call_as_system("mail:cancelCampaign", &campaign(mb))?);
+        }
+        if again {
             order_expecting(host, &m.id, &version, vec![set_phase("cancel")])?;
-            return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "cancel" }));
+            return Ok(step("cancel"));
         }
         phase = "release".into();
     }
     // `mail` is asked first (deleteCampaign with probe, which writes nothing and is never refused
     // for the campaign's state): a refused call would fail the whole step
-    let p = probe(host, &campaign)?;
-    let releasable = attr_u64_v(&p, "releasable");
+    let mut probes = Vec::new();
+    for mb in &boxes {
+        probes.push((mb.clone(), probe(host, &campaign(mb))?));
+    }
+    let releasable: u64 = probes
+        .iter()
+        .map(|(_, p)| attr_u64_v(p, "releasable"))
+        .sum();
     if phase == "release" {
         // the cancelled mails still counted in the send window are released before they are
         // deleted; a call that releases the last of them goes on to delete the campaign, which
         // `mail` refuses while open mails are left: those are deleted first
-        if releasable > RELEASE_SECTION || (releasable > 0 && attr_u64_v(&p, "open") == 0) {
-            delete_campaign()?;
+        if let Some((mb, _)) = probes.iter().find(|(_, p)| {
+            let r = attr_u64_v(p, "releasable");
+            r > RELEASE_SECTION || (r > 0 && attr_u64_v(p, "open") == 0)
+        }) {
+            delete_campaign(mb)?;
             order_expecting(host, &m.id, &version, vec![set_phase("release")])?;
-            return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "release" }));
+            return Ok(step("release"));
         }
         phase = "mails".into();
     }
@@ -175,28 +204,32 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
             let done = progress_done(host, &m.id)? + list.len() as u64;
             ops.extend(progress_ops(host, &m, "discard", done, 0)?);
             order_expecting(host, &m.id, &version, ops)?;
-            return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "mails" }));
+            return Ok(step("mails"));
         }
-        if releasable > 0 {
-            // only mails still counted in the window are left: release them now
-            delete_campaign()?;
+        if let Some((mb, p)) = probes.iter().find(|(_, p)| attr_u64_v(p, "releasable") > 0) {
+            // only mails still counted in the window are left: release them now, which deletes
+            // the campaign with the last of them; `mail` refuses that while a mail is open (sent
+            // and not frozen yet)
+            if attr_u64_v(p, "open") > 0 {
+                return Err(campaign_open(&m.id, p));
+            }
+            delete_campaign(mb)?;
             order_expecting(host, &m.id, &version, vec![set_phase("mails")])?;
-            return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "release" }));
+            return Ok(step("release"));
         }
         phase = "campaign".into();
     }
-    if phase == "campaign" && !p["campaign"].is_null() {
-        if p.get("deletable").and_then(Value::as_bool) != Some(true) {
-            return Err(error(
-                "massmail.campaign_open",
-                "mails of the campaign are still open at mail",
-                json!({ "id": m.id, "open": p.get("open"), "sent": p.get("sent"), "failed": p.get("failed"),
-                    "hint": "the step is tried again later; mails of the campaign that are neither sent nor withdrawn keep it" }),
-            ));
+    if phase == "campaign" {
+        let mut again = false;
+        for (mb, p) in probes.iter().filter(|(_, p)| !p["campaign"].is_null()) {
+            if p.get("deletable").and_then(Value::as_bool) != Some(true) {
+                return Err(campaign_open(&m.id, p));
+            }
+            again |= more(&delete_campaign(mb)?);
         }
-        if more(&delete_campaign()?) {
+        if again {
             order_expecting(host, &m.id, &version, vec![set_phase("campaign")])?;
-            return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "campaign" }));
+            return Ok(step("campaign"));
         }
     }
     let then = attr_str(&d, "then").unwrap_or_else(|| "draft".into());
@@ -219,6 +252,43 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({ "more": false, "tx": "", "portion": n, "phase": "done", "then": then }))
 }
 
+fn campaign_open(id: &str, p: &Value) -> String {
+    error(
+        "massmail.campaign_open",
+        "mails of the campaign are still open at mail",
+        json!({ "id": id, "open": p.get("open"), "sent": p.get("sent"), "failed": p.get("failed"),
+            "hint": "the step is tried again later; mails of the campaign that are neither sent nor withdrawn keep it" }),
+    )
+}
+
+/// The mailboxes of a mailing's campaign: the one linked and every one an unfrozen mail of the
+/// campaign names, at most [`MAILBOXES`].
+fn mailboxes(host: &dyn Host, m: &Loaded) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = refs(&m.view, "mailbox");
+    while out.len() < MAILBOXES {
+        let mut w = format!(
+            "campaign = '{}' and _frozen = false and queueMailbox.exists()",
+            m.id
+        );
+        for b in &out {
+            w.push_str(&format!(" and queueMailbox != '{b}'"));
+        }
+        let (list, _) = items(&host.query_as_system(MAIL, &json!({ "where": w, "limit": 1 }))?);
+        match list
+            .first()
+            .and_then(|v| part(v, MAIL))
+            .and_then(|a| attr_str(a, "queueMailbox"))
+        {
+            Some(b) => out.push(b),
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
+/// The most mailboxes discarding works for one mailing.
+const MAILBOXES: usize = 20;
+
 /// Mails `mail` releases per call of `mail:deleteCampaign`.
 pub const RELEASE_SECTION: u64 = 50;
 
@@ -234,14 +304,11 @@ fn attr_u64_v(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// The next objects to delete: the mails of the mailing's campaign from its mailbox that are not
-/// frozen (also a mail stored without its row; with `window`, only those not counted in the send
+/// The next objects to delete: the mails of the mailing's campaign that are not frozen, whatever
+/// mailbox they name (also a mail stored without its row; with `window`, only those not counted in the send
 /// window any more), then its rows without a mail, at most [`PORTION`].
 fn to_delete(host: &dyn Host, m: &Loaded, window: bool) -> Result<Vec<String>, String> {
-    let mut w = format!(
-        "campaign = '{}' and queueMailbox = '{}' and _frozen = false",
-        m.id, m.mailbox
-    );
+    let mut w = format!("campaign = '{}' and _frozen = false", m.id);
     if window {
         w.push_str(" and (inWindow.empty() or inWindow = false)");
     }

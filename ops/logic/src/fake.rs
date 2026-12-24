@@ -36,7 +36,10 @@
 //!   send window, `inWindow`, first, 50 per call, answering `more` while some are left; then
 //!   `mail.campaign_in_use` while open mails of it exist; with `probe: true` it only answers
 //!   `{releasable, open, sent, failed, more, deletable}`) and the errors
-//!   `mail.campaign_cancelled`, `mail.campaign_busy`, `mail.campaign_paused` (given with [`Fake::answer`]). [`Fake::send_all`] plays the sending
+//!   `mail.campaign_cancelled`, `mail.campaign_busy`, `mail.campaign_paused` (given with [`Fake::answer`]). `cancelCampaign` and `deleteCampaign`
+//!   take the mailing's `dispatcher`, a mailing with `status` `cancelled`, or the marker
+//!   `create@mail:CampaignWrite` (`mail.not_campaign_dispatcher`); every call for a campaign in
+//!   [`Fake::failing_campaigns`] fails. [`Fake::send_all`] plays the sending
 //!   drone: every mail with `mail:SendOrder` whose campaign is not paused is sent.
 //! - **tasks:** one task per object (a second attach is `type.already_attached`), a status of
 //!   `open`, `done`, `cancelled`; a task with a `role` is never set `done` or `cancelled`
@@ -197,13 +200,13 @@ pub(crate) struct Fake {
     pub cancel_section: RefCell<usize>,
     /// Every hook run: op and params.
     pub hook_runs: RefCell<Vec<(String, Value)>>,
-    /// When set, what `mail` stored in a job (mails, campaigns) stays when the job fails: a call
-    /// committed on its own while the operation that made it fails afterwards.
-    pub calls_commit: RefCell<bool>,
     /// The next orders of the carrier after a `mail:compose` fail (`version.changed`), as many as
-    /// given (the second one is the deleting of the mails stored, when the first fails).
+    /// given; the job is undone with what `mail` stored in it.
     pub order_fails: RefCell<u32>,
     composed: RefCell<bool>,
+    /// Campaigns (mailing ids) every call of `mail` for which fails (`lock.held`), as when the
+    /// mailbox the mails name is gone.
+    pub failing_campaigns: RefCell<BTreeSet<String>>,
 }
 
 pub(crate) fn kerr(id: &str, status: u16, description: &str, params: Value) -> String {
@@ -386,8 +389,8 @@ impl Fake {
             read_only: RefCell::new(0),
             cancel_section: RefCell::new(2),
             hook_runs: RefCell::new(vec![]),
-            calls_commit: RefCell::new(false),
             order_fails: RefCell::new(0),
+            failing_campaigns: RefCell::new(BTreeSet::new()),
             composed: RefCell::new(false),
         };
         for (acct, t) in [
@@ -623,33 +626,7 @@ impl Fake {
             r = self.transaction_hooks().and(r);
         }
         if r.is_err() {
-            let kept: Vec<(String, Obj)> = if *self.calls_commit.borrow() {
-                self.k
-                    .borrow()
-                    .objects
-                    .iter()
-                    .filter(|(id, o)| {
-                        !before.objects.contains_key(*id)
-                            && (o.parts.contains_key(MAIL) || o.parts.contains_key(CAMPAIGN))
-                    })
-                    .map(|(id, o)| {
-                        let mut o = o.clone();
-                        o.parts.remove(RECIPIENT);
-                        (id.clone(), o)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let next = self.k.borrow().next;
             *self.k.borrow_mut() = before;
-            let mut k = self.k.borrow_mut();
-            if !kept.is_empty() {
-                k.next = next;
-            }
-            for (id, o) in kept {
-                k.objects.insert(id, o);
-            }
         }
         *self.failure.borrow_mut() = None;
         self.changes.borrow_mut().clear();
@@ -1685,6 +1662,33 @@ impl Fake {
         Ok(json!({ k: v, "campaign": c }))
     }
 
+    /// As `mail`: `cancelCampaign` and `deleteCampaign` (the probe too) take the mailing's
+    /// `dispatcher`, a mailing whose `status` is `cancelled`, or who holds
+    /// `create@mail:CampaignWrite` (the mailing module's carrier); else
+    /// `mail.not_campaign_dispatcher`.
+    fn campaign_right(&self, p: &Value) -> Result<(), String> {
+        let who = self.who();
+        if self.allowed(&who, CAMPAIGN_WRITE) {
+            return Ok(());
+        }
+        let campaign = p["campaign"].as_str().unwrap_or_default();
+        let ok = self.get_obj(campaign).ok().is_some_and(|o| {
+            o.parts.get(MAILING).is_some_and(|a| {
+                a.get("dispatcher").and_then(Value::as_str) == Some(who.as_str())
+                    || a.get("status").and_then(Value::as_str) == Some("cancelled")
+            })
+        });
+        if ok {
+            return Ok(());
+        }
+        Err(kerr(
+            "mail.not_campaign_dispatcher",
+            403,
+            "the caller does not dispatch the campaign",
+            json!({ "campaign": campaign }),
+        ))
+    }
+
     fn cancel_campaign(&self, p: &Value) -> Result<Value, String> {
         let mailbox = p["mailbox"].as_str().unwrap_or_default();
         let campaign = p["campaign"].as_str().unwrap_or_default();
@@ -1875,6 +1879,19 @@ impl Fake {
             .and_then(VecDeque::pop_front)
         {
             return a.map_err(|e| self.fail(e));
+        }
+        if let Some(c) = params.get("campaign").and_then(Value::as_str)
+            && self.failing_campaigns.borrow().contains(c)
+        {
+            return Err(self.fail(kerr(
+                "lock.held",
+                409,
+                "the mails are held",
+                json!({ "campaign": c }),
+            )));
+        }
+        if matches!(op, "mail:cancelCampaign" | "mail:deleteCampaign") {
+            self.campaign_right(params).map_err(|e| self.fail(e))?;
         }
         let r = match op {
             "mail:compose" => {

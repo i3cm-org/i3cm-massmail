@@ -181,23 +181,6 @@ pub(crate) struct RowDone {
     pub failure: Option<String>,
     pub skipped: bool,
     pub bytes: usize,
-    /// The mail this call stored at `mail` (not one taken over): deleted again when the order
-    /// that should carry its row fails.
-    pub made: Option<String>,
-}
-
-/// Deletes the mails a call stored at `mail` whose order then failed, as the carrier and as far as
-/// it goes: a call of `mail` stands on its own, the order that should have written the rows did
-/// not. What is left is taken over by the next call of the same row, or deleted by `discard`.
-pub(crate) fn compensate(host: &dyn Host, made: &[String]) {
-    if made.is_empty() {
-        return;
-    }
-    let ops: Vec<Value> = made
-        .iter()
-        .map(|id| json!({ "op": "delete", "id": id }))
-        .collect();
-    let _ = host.order_as_system(&Value::Array(ops));
 }
 
 /// The operations that create the `massmail:Row` of a row that became no mail, in the room of
@@ -242,7 +225,6 @@ pub(crate) fn compose_row(
         failure: err.clone(),
         skipped: skipped.is_some(),
         bytes: 0,
-        made: None,
     };
     if skip_column && r.skipped {
         return Ok(left_out(Some("column"), None));
@@ -261,7 +243,7 @@ pub(crate) fn compose_row(
         Ok(x) => x,
         Err(err) => return Ok(left_out(None, Some(row_error(&err)))),
     };
-    let (mail, done, made) = store(host, c.m, r.line, &e, &original)?;
+    let (mail, done) = store(host, c.m, r.line, &e, &original)?;
     let mut rec =
         json!({ "mailingId": c.m.id, "line": r.line, "values": values, "partsHash": e.parts_hash });
     if !e.warnings.is_empty() {
@@ -279,27 +261,26 @@ pub(crate) fn compose_row(
         failure: None,
         skipped: false,
         bytes: original.len(),
-        made: made.then_some(mail),
     })
 }
 
 /// Stores the finished message of a row at `mail` (`mail:compose` as the carrier with the
 /// message as `original`, `campaign` the mailing and `key` the line, the recipients as `to`, `cc`
-/// and `bcc`: blind copies are never written into the message). Answers the id of the mail,
-/// whether it carries the row already and whether this call stored it.
+/// and `bcc`: blind copies are never written into the message). Answers the id of the mail and
+/// whether it carries the row already.
 ///
-/// A key `mail` holds already (`existing`) is a mail of this mailing and line that an earlier call
-/// stored but whose row was never written: with the same message (but for `Date` and
-/// `Message-ID`) it is taken over (adopted) and gets the row now; with another one it is deleted
-/// and the row stored again. A mail of the key that carries this row already is done; one that
-/// was sent, is frozen or carries anything else is `massmail.key_taken`.
+/// The call of `mail` and the order that writes the row are one transaction: when the order
+/// fails, the mail is gone as well. A key `mail` holds already (`existing`) without the row is a
+/// mail left from before (an older version of the module, say): it is deleted and the row stored
+/// again. A mail of the key that carries this row already is done; one that was sent, is frozen
+/// or carries anything else is `massmail.key_taken`.
 fn store(
     host: &dyn Host,
     m: &Loaded,
     line: usize,
     e: &entry::Entry,
     original: &[u8],
-) -> Result<(String, bool, bool), String> {
+) -> Result<(String, bool), String> {
     let ticket = host.put_upload_as_system(original)?;
     let params = json!({
         "mailbox": m.mailbox,
@@ -307,7 +288,7 @@ fn store(
         "to": e.to, "cc": e.cc, "bcc": e.bcc,
         "campaign": m.id, "key": line.to_string(), "archive": false, "sentCopy": false,
     });
-    // a mail of the key whose message is another is deleted and the row stored again, once
+    // a mail of the key left without its row is deleted and the row stored again, once
     for _ in 0..2 {
         let made = host.call_as_system("mail:compose", &params)?;
         let mail = made
@@ -323,15 +304,12 @@ fn store(
             })?
             .to_string();
         if made.get("existing").and_then(Value::as_bool) != Some(true) {
-            return Ok((mail, false, true));
+            return Ok((mail, false));
         }
-        match existing(host, m, line, &mail, original)? {
-            Existing::Adopt => return Ok((mail, false, false)),
-            Existing::Done => return Ok((mail, true, false)),
-            Existing::Other => {
-                host.order_as_system(&json!([{ "op": "delete", "id": mail }]))?;
-            }
+        if existing(host, m, line, &mail)? {
+            return Ok((mail, true));
         }
+        host.order_as_system(&json!([{ "op": "delete", "id": mail }]))?;
     }
     Err(key_taken(m, line, ""))
 }
@@ -344,56 +322,9 @@ fn key_taken(m: &Loaded, line: usize, mail: &str) -> String {
     )
 }
 
-/// What a mail `mail` answers for a key stored before is to the row.
-enum Existing {
-    /// Stored by an earlier call of this row whose order failed: taken over.
-    Adopt,
-    /// It carries this row already.
-    Done,
-    /// Stored for this row but with another message (another build of it): deleted, stored again.
-    Other,
-}
-
-/// The message of a mail without the headers that differ between two builds of one row (`Date`,
-/// `Message-ID`), to compare a mail stored before with the row's message now.
-fn message_body(raw: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw);
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let mut out = String::new();
-    let mut skip = false;
-    for l in head.split("\r\n") {
-        if l.starts_with([' ', '\t']) {
-            if !skip {
-                out.push_str(l);
-                out.push_str("\r\n");
-            }
-            continue;
-        }
-        let name = l
-            .split(':')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        skip = name == "date" || name == "message-id";
-        if !skip {
-            out.push_str(l);
-            out.push_str("\r\n");
-        }
-    }
-    out.push_str("\r\n");
-    out.push_str(body);
-    out.into_bytes()
-}
-
-/// Looks at the mail `mail` answers as stored before for the key of a row (see [`store`]).
-fn existing(
-    host: &dyn Host,
-    m: &Loaded,
-    line: usize,
-    mail: &str,
-    original: &[u8],
-) -> Result<Existing, String> {
+/// Looks at the mail `mail` answers as stored before for the key of a row (see [`store`]):
+/// whether it carries the row already (else it is left without its row, to delete).
+fn existing(host: &dyn Host, m: &Loaded, line: usize, mail: &str) -> Result<bool, String> {
     let taken = || key_taken(m, line, mail);
     let view = host.get_as_system(mail).map_err(|_| taken())?;
     let a = part(&view, MAIL).cloned().unwrap_or_default();
@@ -406,20 +337,12 @@ fn existing(
         return Err(taken());
     }
     match part(&view, RECIPIENT) {
-        None => {
-            // the same message but for the headers every build sets anew
-            let stored = host.content_as_system(mail).map_err(|_| taken())?;
-            if message_body(&stored) == message_body(original) {
-                Ok(Existing::Adopt)
-            } else {
-                Ok(Existing::Other)
-            }
-        }
+        None => Ok(false),
         Some(r)
             if attr_str(r, "mailingId").as_deref() == Some(m.id.as_str())
                 && attr_u64(r, "line") == line as u64 =>
         {
-            Ok(Existing::Done)
+            Ok(true)
         }
         Some(_) => Err(taken()),
     }
@@ -489,16 +412,8 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
     let mut digest = attr_str(&p, "digest").unwrap_or_default();
     let mut bytes = 0usize;
     let mut at = done;
-    let mut made = Vec::new();
     while at < total && at < done + PORTION_ROWS && (at == done || bytes < PORTION_BYTES) {
-        let r = match compose_row(host, &c, &rows[at], true) {
-            Ok(r) => r,
-            Err(e) => {
-                compensate(host, &made);
-                return Err(e);
-            }
-        };
-        made.extend(r.made);
+        let r = compose_row(host, &c, &rows[at], true)?;
         ops.extend(r.ops);
         errors += u64::from(r.error);
         skipped += u64::from(r.skipped);
@@ -521,14 +436,8 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
             "at": stamp(host.now()), "total": total, "skippedRows": skipped, "errorRows": errors, "input": input, "fingerprint": fingerprint } }));
         ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
     }
-    let written = progress_ops(host, &m, "prepare", at as u64, total as u64).and_then(|p| {
-        ops.extend(p);
-        order_expecting(host, &m.id, &version, ops)
-    });
-    if let Err(e) = written {
-        compensate(host, &made);
-        return Err(e);
-    }
+    ops.extend(progress_ops(host, &m, "prepare", at as u64, total as u64)?);
+    order_expecting(host, &m.id, &version, ops)?;
     Ok(Portion {
         done: at as u64,
         total: total as u64,

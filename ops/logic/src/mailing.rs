@@ -113,6 +113,12 @@ pub(crate) fn load(host: &dyn Host, id: &str, system: bool) -> Result<Loaded, St
     from_view(host, view, system)
 }
 
+/// Read a mailing as the caller, also without a linked mailbox (see [`from_view_any_mailbox`]).
+pub(crate) fn load_any_mailbox(host: &dyn Host, id: &str) -> Result<Loaded, String> {
+    let view = host.get(id).map_err(|_| not_a_mailing(id))?;
+    from_view_any_mailbox(host, view, false)
+}
+
 /// Why the upgrade left a mailing of an older version waiting, and when it last tried:
 /// `{reason, at}`, or null.
 pub(crate) fn upgrade_waiting(a: &Map<String, Value>) -> Value {
@@ -124,6 +130,25 @@ pub(crate) fn upgrade_waiting(a: &Map<String, Value>) -> Value {
 
 /// A mailing from its view; reads the letterhead.
 pub(crate) fn from_view(host: &dyn Host, view: Value, system: bool) -> Result<Loaded, String> {
+    from_view_in(host, view, system, true)
+}
+
+/// A mailing from its view, also without a linked mailbox (`mailbox` empty then): for
+/// discarding, which goes by the mailboxes its mails name.
+pub(crate) fn from_view_any_mailbox(
+    host: &dyn Host,
+    view: Value,
+    system: bool,
+) -> Result<Loaded, String> {
+    from_view_in(host, view, system, false)
+}
+
+fn from_view_in(
+    host: &dyn Host,
+    view: Value,
+    system: bool,
+    need_mailbox: bool,
+) -> Result<Loaded, String> {
     let id = id_of(&view);
     let attrs = part(&view, MAILING)
         .cloned()
@@ -154,6 +179,7 @@ pub(crate) fn from_view(host: &dyn Host, view: Value, system: bool) -> Result<Lo
                 json!({ "id": id, "hint": "ask for read on the mailbox (mail:mailboxUser)" }),
             ));
         }
+        None if !need_mailbox => String::new(),
         None => {
             return Err(error(
                 "massmail.no_sender",
