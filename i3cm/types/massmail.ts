@@ -191,7 +191,8 @@ export class Prepared {
 
 /**
  * Prepared mails being removed (`stepDiscard`): `then` what follows (`draft`, `prepare` anew,
- * `delete` the mailing), `phase` the step reached (`cancel`, `mails`, `campaign`).
+ * `delete` the mailing), `phase` the step reached (`cancel`, `release`, `mails`, `campaign`). A
+ * writer of the mailing may attach it with `then` alone; the module writes the rest.
  */
 @ns("massmail")
 @requires(Mailing)
@@ -200,8 +201,8 @@ export class Prepared {
 @noFreeze
 export class Discarding {
   then!: Enum<"draft" | "prepare" | "delete">;
-  since!: DateTime;
-  phase?: Enum<"cancel" | "mails" | "campaign">;
+  since?: DateTime;
+  phase?: Enum<"cancel" | "release" | "mails" | "campaign">;
   portion?: Int;
   runBase?: Int;
   tx?: string;
