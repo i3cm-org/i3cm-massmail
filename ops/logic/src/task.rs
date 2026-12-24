@@ -286,8 +286,9 @@ pub fn plan(id: &str, view: &Value, w: Option<&Wanted>) -> Vec<Value> {
 
 /// The errors that tell an input of a mailing is gone or out of reach (a mailbox, letterhead or
 /// list deleted or unlinked): the mailing counts as changed. Any other error is passed on.
-const GONE: [&str; 5] = [
+const GONE: [&str; 6] = [
     "object.not_found",
+    "massmail.no_sender",
     "massmail.not_a_mailing",
     "massmail.not_readable",
     "massmail.too_many_parts",

@@ -1678,3 +1678,13 @@ fn a_list_linked_directly_is_prepared() {
     assert_eq!(state_of(&h, &id), "checked");
     assert_eq!(recipients_of(&h, &id).len(), 3);
 }
+
+#[test]
+fn a_mailbox_unlinked_from_a_checked_mailing_makes_it_changed() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    h.client_order(json!([{ "op": "unlink", "id": id, "end": "mailbox" }]))
+        .unwrap();
+    assert_eq!(state_of(&h, &id), "changed");
+    assert_eq!(task_of(&h, &id).unwrap().0, "prepare_again");
+}

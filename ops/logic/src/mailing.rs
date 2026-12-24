@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use crate::entry;
 use crate::recipients::{self, Row};
-use crate::state::{self, State};
+use crate::state::State;
 use crate::*;
 
 /// Rows of one mailing: a longer list is `massmail.list_too_large` (split it).
@@ -815,14 +815,17 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Err(not_a_mailing(&id));
     }
     let id = id_of(&view);
-    let m = from_view(host, view, false)?;
-    let input = match has(&m.view, PREPARED) && !has(&m.view, APPROVED) {
-        true => Some(input_fingerprint(host, &m)?),
-        false => None,
-    };
-    let s = state::state(&m.view, input.as_deref());
+    // a mailbox or letterhead the caller cannot read is refused; one that is gone makes a
+    // prepared mailing "changed", as for its task
+    if let Err(e) = from_view(host, view.clone(), false)
+        && error_id_of(&e).as_deref() == Some("massmail.not_readable")
+    {
+        return Err(e);
+    }
+    let s = crate::task::state_now(host, &view)?;
+    let list = refs(&view, "list").into_iter().next();
     let pick = |t: &str, keys: &[&str]| {
-        part(&m.view, t).map(|a| {
+        part(&view, t).map(|a| {
             Value::Object(
                 keys.iter()
                     .filter_map(|k| a.get(*k).map(|v| ((*k).to_string(), v.clone())))
@@ -834,8 +837,8 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({
         "mailing": id,
         "state": s.key(),
-        "frozen": m.view.get("frozen").cloned().unwrap_or(Value::Bool(false)),
-        "list": m.list,
+        "frozen": view.get("frozen").cloned().unwrap_or(Value::Bool(false)),
+        "list": list,
         "preparing": pick(PREPARING, &["since", "done", "total", "listError"]),
         "prepared": pick(PREPARED, &["at", "total", "skippedRows", "errorRows", "fingerprint"]),
         "discarding": pick(DISCARDING, &["then", "since", "phase"]),
@@ -844,7 +847,7 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "stopping": pick(STOPPING, &["at", "final"]),
         "closed": pick(CLOSED, &["at", "reason", "mails", "handed", "sent", "failed", "cancelled", "skippedRows", "errorRows", "closedAt", "closedBy"]),
         "progress": progress,
-        "task": crate::task::shown(&m.view),
+        "task": crate::task::shown(&view),
         "open": s != State::Closed,
     }))
 }
