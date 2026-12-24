@@ -1,0 +1,941 @@
+//! The operations and hooks against the fake kernel of `crate::fake`.
+
+use serde_json::{Value, json};
+
+use crate::fake::*;
+use crate::state::State;
+use crate::*;
+
+fn err_id(e: &str) -> String {
+    serde_json::from_str::<Value>(e).unwrap()["error_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn err_params(e: &str) -> Value {
+    serde_json::from_str::<Value>(e).unwrap()["params"].clone()
+}
+
+fn mailing_params() -> Value {
+    json!({
+        "name": "Annual meeting", "mailbox": "mb1", "letterhead": "lh1", "fromName": "Example Club",
+        "subject": "Invitation for {{ vorname }}", "body": String::from_utf8(ex("message.md")).unwrap(),
+        "toColumns": ["to"], "ccColumns": ["cc"], "sesConfigurationSet": "massmail",
+    })
+}
+
+const HEADER: &str = "to;cc;vorname;nachname;funktion;datum";
+
+/// A list of `n` recipients.
+fn list_of(n: usize) -> String {
+    let mut s = format!("{HEADER}\n");
+    for i in 0..n {
+        s.push_str(&format!("r{i:04}@example.org;;R{i};N;;1\n"));
+    }
+    s
+}
+
+fn new_mailing(h: &Fake, params: &Value) -> String {
+    h.as_("acct-author");
+    h.run("createMailing", params).unwrap()["mailing"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn accept(h: &Fake, id: &str, csv: &str) -> Result<Value, String> {
+    h.as_("acct-author");
+    let up = h.upload(csv.as_bytes());
+    h.run("acceptList", &json!({ "id": id, "upload": up, "filename": "list.csv" }))
+}
+
+/// The preparation worked through by the drone.
+fn prepare_all(h: &Fake, id: &str) -> Vec<Value> {
+    h.as_("acct-drone");
+    let mut answers = Vec::new();
+    loop {
+        let r = h.run("stepPrepare", &json!({ "id": id })).unwrap();
+        let more = r["more"] == json!(true);
+        answers.push(r);
+        if !more {
+            break;
+        }
+    }
+    h.as_("acct-author");
+    answers
+}
+
+fn state_of(h: &Fake, id: &str) -> String {
+    h.as_("acct-author");
+    h.run("progress", &json!({ "id": id })).unwrap()["state"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A prepared mailing of `params` with the list `csv`.
+fn prepared(h: &Fake, params: &Value, csv: &str) -> String {
+    let id = new_mailing(h, params);
+    accept(h, &id, csv).unwrap();
+    prepare_all(h, &id);
+    id
+}
+
+fn recipients_of(h: &Fake, id: &str) -> Vec<String> {
+    h.of_type(RECIPIENT)
+        .into_iter()
+        .filter(|m| h.attrs(m, RECIPIENT)["mailingId"] == json!(id))
+        .collect()
+}
+
+fn task_of(h: &Fake, id: &str) -> Option<(String, String)> {
+    let a = h.attrs(id, task::TASK);
+    if a.is_empty() {
+        return None;
+    }
+    Some((
+        a["subject"]
+            .as_str()
+            .unwrap()
+            .split(" · ")
+            .next()
+            .unwrap()
+            .to_string(),
+        a["role"].as_str().unwrap().to_string(),
+    ))
+}
+
+fn approve(h: &Fake, id: &str, count: u64) -> Result<Value, String> {
+    h.as_("acct-approver");
+    let r = h.run("approve", &json!({ "id": id, "count": count }));
+    h.as_("acct-author");
+    r
+}
+
+fn hand_over_all(h: &Fake, id: &str) {
+    h.as_("acct-drone");
+    while h.run("stepHandOver", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    h.as_("acct-author");
+}
+
+// ---------- preparing ----------
+
+#[test]
+fn a_list_is_prepared_in_portions_one_mail_per_row() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    let r = accept(&h, &id, &list_of(60)).unwrap();
+    assert_eq!(r["prepared"], json!(false));
+    assert_eq!(state_of(&h, &id), "preparing");
+    assert_eq!(task_of(&h, &id), None);
+    let answers = prepare_all(&h, &id);
+    assert_eq!(answers.len(), 3);
+    assert!(answers.iter().all(|a| a["tx"] == json!("")));
+    assert_eq!(answers[0]["progress"], json!({ "done": 25, "total": 60 }));
+    assert_eq!(recipients_of(&h, &id).len(), 60);
+    assert_eq!(h.of_type(CAMPAIGN).len(), 1);
+    assert!(!h.carries(&id, PREPARING));
+    let p = h.attrs(&id, PREPARED);
+    assert_eq!(p["total"], 60);
+    assert_eq!(p["errorRows"], 0);
+    assert_eq!(state_of(&h, &id), "checked");
+    assert_eq!(
+        task_of(&h, &id),
+        Some(("approve".into(), task::ROLE_APPROVER.into()))
+    );
+    // the progress object follows the work
+    let pr = h.of_type(PROGRESS);
+    assert_eq!(pr.len(), 1);
+    assert_eq!(h.attrs(&pr[0], PROGRESS)["done"], 60);
+}
+
+#[test]
+fn a_short_list_is_prepared_within_accept() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    let csv = String::from_utf8(ex("recipients.csv")).unwrap();
+    let r = accept(&h, &id, &csv).unwrap();
+    assert_eq!(r["prepared"], json!(true));
+    assert_eq!(r["state"], json!("checked"));
+    assert_eq!(recipients_of(&h, &id).len(), 2);
+}
+
+#[test]
+fn a_failed_portion_writes_nothing_and_is_repeated() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(60)).unwrap();
+    h.as_("acct-drone");
+    h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    // the second portion fails at its third mail
+    h.answer("mail:compose", Ok(json!({ "mail": null })));
+    let e = h.run("stepPrepare", &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.bad_answer");
+    assert_eq!(h.attrs(&id, PREPARING)["done"], 25);
+    assert_eq!(recipients_of(&h, &id).len(), 25);
+    let r = h
+        .run("failPrepare", &json!({ "id": id, "kind": "retry", "error": e }))
+        .unwrap();
+    assert_eq!(r["rolledBack"], json!(false));
+    assert_eq!(task_of(&h, &id), None);
+    prepare_all(&h, &id);
+    assert_eq!(recipients_of(&h, &id).len(), 60);
+    let mut lines: Vec<u64> = recipients_of(&h, &id)
+        .iter()
+        .map(|m| h.attrs(m, RECIPIENT)["line"].as_u64().unwrap())
+        .collect();
+    lines.sort();
+    lines.dedup();
+    assert_eq!(lines.len(), 60);
+}
+
+#[test]
+fn the_author_stops_a_preparation_and_the_mails_go() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(60)).unwrap();
+    h.as_("acct-drone");
+    h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    h.as_("acct-author");
+    h.client_order(json!([{ "op": "detach", "id": id, "type": PREPARING }]))
+        .unwrap();
+    assert!(h.carries(&id, DISCARDING));
+    assert_eq!(state_of(&h, &id), "discarding");
+    h.as_("acct-drone");
+    while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    assert!(recipients_of(&h, &id).is_empty());
+    assert!(h.of_type(CAMPAIGN).is_empty());
+    assert_eq!(state_of(&h, &id), "draft");
+    assert_eq!(task_of(&h, &id), None);
+}
+
+#[test]
+fn an_error_of_the_list_is_a_task_for_the_author() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    let csv = "to;vorname\na@example.org;A\n".to_string();
+    let mut long = csv.clone();
+    for i in 0..30 {
+        long.push_str(&format!("x{i}@example.org;X\n"));
+    }
+    accept(&h, &id, &long).unwrap();
+    h.as_("acct-drone");
+    let r = h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    assert_eq!(r["more"], json!(false));
+    assert!(r["listError"].as_str().unwrap().starts_with("massmail.missing_columns"));
+    assert!(recipients_of(&h, &id).is_empty());
+    assert_eq!(state_of(&h, &id), "prepare_failed");
+    assert_eq!(
+        task_of(&h, &id),
+        Some(("fix_list".into(), task::ROLE_AUTHOR.into()))
+    );
+    assert_eq!(
+        h.view(&id).unwrap()["references"]["assignees"],
+        json!(["acct-author"])
+    );
+    // another list mends it
+    accept(&h, &id, &list_of(30)).unwrap();
+    assert_eq!(state_of(&h, &id), "preparing");
+    assert_eq!(task_of(&h, &id), None);
+    assert_eq!(h.of_type(LIST).len(), 1, "the old list is deleted");
+}
+
+#[test]
+fn a_list_too_large_is_split() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(mailing::MAX_ROWS + 1)).unwrap();
+    h.as_("acct-drone");
+    let r = h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    assert!(r["listError"].as_str().unwrap().starts_with("massmail.list_too_large"));
+    assert_eq!(state_of(&h, &id), "prepare_failed");
+}
+
+#[test]
+fn one_mail_per_line_is_checked_at_the_end_of_an_order() {
+    let h = Fake::new();
+    let csv = String::from_utf8(ex("recipients.csv")).unwrap();
+    let id = prepared(&h, &mailing_params(), &csv);
+    let r = h.job(|| {
+        let m = h.call_as_system(
+            "mail:compose",
+            &json!({ "mailbox": "mb1", "campaign": "other", "campaignKey": "1" }),
+        )?;
+        h.order_as_system(&json!([{ "op": "attach", "id": m["mail"], "type": RECIPIENT,
+            "values": { "mailingId": id, "line": 2 } }]))
+    });
+    assert_eq!(err_id(&r.unwrap_err()), "massmail.duplicate_line");
+}
+
+#[test]
+fn the_drone_reads_no_mailing_but_works_through_the_carrier() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(30)).unwrap();
+    // the drone may write the work type only, not the mailing
+    h.deny("acct-drone", &format!("write@{MAILING}"));
+    h.deny("acct-drone", &format!("create@{}", task::TASK));
+    prepare_all(&h, &id);
+    assert_eq!(
+        task_of(&h, &id),
+        Some(("approve".into(), task::ROLE_APPROVER.into()))
+    );
+    // someone who may not write the work type gets nothing
+    h.deny("acct-other", &format!("write@{PREPARING}"));
+    h.deny("acct-other", &format!("write@{MAILING}"));
+    h.as_("acct-other");
+    let e = h.run("stepPrepare", &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.not_preparing");
+}
+
+// ---------- the mail of a row ----------
+
+#[test]
+fn every_row_becomes_a_finished_mail_at_mail() {
+    let h = Fake::new();
+    let csv = "to;cc;vorname;nachname;funktion;datum;iban\nanna@example.org;;Anna;Stern;;1;DE00\n";
+    let id = prepared(&h, &mailing_params(), csv);
+    let calls = h.calls_of("mail:compose");
+    assert_eq!(calls.len(), 1);
+    let c = &calls[0];
+    assert_eq!(c["mailbox"], json!("mb1"));
+    assert_eq!(c["campaign"], json!(id));
+    assert_eq!(c["campaignKey"], json!("2"));
+    assert_eq!(c["archive"], json!(false));
+    assert_eq!(c["sentCopy"], json!(false));
+    for k in ["assets", "letterhead", "list", "html", "text"] {
+        assert!(c.get(k).is_none(), "{k} goes to mail");
+    }
+    let mail = &recipients_of(&h, &id)[0];
+    let r = h.attrs(mail, RECIPIENT);
+    assert_eq!(r["line"], 2);
+    let values: Value = serde_json::from_str(r["values"].as_str().unwrap()).unwrap();
+    assert!(values.get("iban").is_none(), "only the columns the mail uses");
+    assert_eq!(values["vorname"], json!("Anna"));
+    assert!(r["partsHash"].as_str().is_some());
+    let original = String::from_utf8(h.content_as_system(mail).unwrap()).unwrap();
+    let lower = original.to_ascii_lowercase();
+    assert!(lower.contains("x-ses-configuration-set: massmail"));
+    assert!(lower.contains("x-ses-message-tags"));
+    assert!(original.contains("anna@example.org"));
+    assert!(original.contains("Invitation for Anna"));
+    assert_eq!(h.attrs(mail, MAIL)["campaignKey"], json!("2"));
+}
+
+#[test]
+fn a_row_without_address_and_a_skipped_row_are_placeholders() {
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["skipColumn"] = json!("send");
+    let csv = "to;cc;vorname;nachname;funktion;datum;send\nanna@example.org;;A;N;;1;ja\nnot-an-address;;B;N;;1;ja\nc@example.org;;C;N;;1;nein\n";
+    let id = prepared(&h, &p, csv);
+    let p = h.attrs(&id, PREPARED);
+    assert_eq!(p["total"], 3);
+    assert_eq!(p["errorRows"], 1);
+    assert_eq!(p["skippedRows"], 1);
+    assert_eq!(state_of(&h, &id), "checked_with_errors");
+    assert_eq!(
+        task_of(&h, &id),
+        Some(("fix_rows".into(), task::ROLE_AUTHOR.into()))
+    );
+    let placeholders: Vec<String> = recipients_of(&h, &id)
+        .into_iter()
+        .filter(|m| h.content_as_system(m).is_err())
+        .collect();
+    assert_eq!(placeholders.len(), 2);
+    let e = approve(&h, &id, 1).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.render_failed_rows");
+}
+
+#[test]
+fn the_size_rule_makes_a_row_error() {
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["maxMailSizeKb"] = json!(1);
+    let id = prepared(&h, &p, &list_of(3));
+    assert_eq!(h.attrs(&id, PREPARED)["errorRows"], 3);
+    let r = h.attrs(&recipients_of(&h, &id)[0], RECIPIENT);
+    assert!(r["error"].as_str().unwrap().starts_with("massmail.too_large"));
+}
+
+#[test]
+fn nobody_hands_over_or_deposits_a_mail_but_the_module() {
+    let h = Fake::new();
+    let csv = String::from_utf8(ex("recipients.csv")).unwrap();
+    let id = prepared(&h, &mailing_params(), &csv);
+    let mail = recipients_of(&h, &id)[0].clone();
+    h.as_("acct-author");
+    for t in [SEND_ORDER, DEPOSIT_ORDER] {
+        let e = h
+            .client_order(json!([{ "op": "attach", "id": mail, "type": t, "values": {} }]))
+            .unwrap_err();
+        assert_eq!(err_id(&e), "massmail.module_only", "{t}");
+    }
+    // the carrier neither before the approval
+    let e = h
+        .job(|| h.order_as_system(&json!([{ "op": "attach", "id": mail, "type": SEND_ORDER, "values": {} }])))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+    // the part of the row is the module's
+    let e = h
+        .client_order(json!([{ "op": "update", "id": mail, "types": { RECIPIENT: { "values": "{}" } } }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+}
+
+#[test]
+fn no_package_and_no_generator_any_more() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(30));
+    approve(&h, &id, 30).unwrap();
+    hand_over_all(&h, &id);
+    assert!(h.calls_of("mail:sendRendered").is_empty());
+    assert!(h.generator_requests.borrow().is_empty());
+    for op in ["renderBatch", "sendBatch", "cancel", "acknowledge"] {
+        let e = h.run(op, &json!({ "id": id })).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.unknown_operation");
+    }
+}
+
+// ---------- approving and handing over ----------
+
+#[test]
+fn approve_needs_a_person_the_count_and_four_eyes() {
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["fourEyes"] = json!(true);
+    let id = prepared(&h, &p, &list_of(5));
+    for acct in ["acct-drone", "acct-agent"] {
+        h.as_(acct);
+        let e = h.run("approve", &json!({ "id": id, "count": 5 })).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.human_required");
+    }
+    h.as_("acct-author");
+    let e = h.run("approve", &json!({ "id": id, "count": 5 })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.four_eyes");
+    let e = approve(&h, &id, 4).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.count_mismatch");
+    assert_eq!(err_params(&e)["expected"], 5);
+    let r = approve(&h, &id, 5).unwrap();
+    assert_eq!(r["state"], json!("handing_over"));
+    assert!(h.carries(&id, APPROVED) && h.carries(&id, HANDOVER));
+    assert_eq!(task_of(&h, &id), None, "the approve task is gone");
+    let list = h.view(&id).unwrap()["references"]["list"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(h.view(&list).unwrap()["frozen"] == json!(true));
+}
+
+#[test]
+fn the_hand_over_gives_every_valid_mail_the_order_to_send() {
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["skipColumn"] = json!("send");
+    let mut csv = String::from("to;cc;vorname;nachname;funktion;datum;send\n");
+    for i in 0..120 {
+        let send = if i % 10 == 0 { "nein" } else { "ja" };
+        csv.push_str(&format!("r{i:03}@example.org;;R;N;;1;{send}\n"));
+    }
+    let id = prepared(&h, &p, &csv);
+    approve(&h, &id, 108).unwrap();
+    // no order before the drone works
+    assert!(h.of_type(SEND_ORDER).is_empty());
+    h.as_("acct-drone");
+    let r = h.run("stepHandOver", &json!({ "id": id })).unwrap();
+    assert_eq!(r["more"], json!(true));
+    hand_over_all(&h, &id);
+    let ordered = h.of_type(SEND_ORDER);
+    assert_eq!(ordered.len(), 108);
+    assert!(ordered.iter().all(|m| h.attrs(m, RECIPIENT).get("skipped").is_none()));
+    assert!(!h.carries(&id, HANDOVER));
+    assert_eq!(state_of(&h, &id), "sending");
+    assert_eq!(task_of(&h, &id), None);
+}
+
+#[test]
+fn a_stale_approval_hands_nothing_over() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    let r = approve(&h, &id, 3).unwrap();
+    let a = r["approval"].as_str().unwrap().to_string();
+    h.edit(&a, |o| {
+        o.parts
+            .get_mut(APPROVAL)
+            .unwrap()
+            .insert("fingerprint".into(), json!("other"));
+    });
+    h.as_("acct-drone");
+    let e = h.run("stepHandOver", &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.approval_mismatch");
+    assert_eq!(err_params(&e)["final"], json!(true));
+    assert!(h.of_type(SEND_ORDER).is_empty());
+}
+
+#[test]
+fn an_approval_stands_only_with_its_mailing() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    h.as_("acct-approver");
+    let e = h
+        .client_order(json!([
+            { "op": "create", "ref": "a", "room": MODULE_ROOM, "types": { APPROVAL: { "mailingId": id, "count": 3, "at": "2026-12-24T12:00:00Z" } } },
+            { "op": "link", "reference": LINK_APPROVAL, "from": "a", "to": id },
+        ]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.approval_mismatch");
+    // nor does anyone attach Approved but the module
+    let e = h
+        .client_order(json!([{ "op": "attach", "id": id, "type": APPROVED, "values": { "at": "2026-12-24T12:00:00Z" } }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+}
+
+// ---------- states ----------
+
+fn view_with(types: &[(&str, Value)]) -> Value {
+    let mut parts = vec![json!({ "type": MAILING, "attributes": {} })];
+    parts.extend(
+        types
+            .iter()
+            .map(|(t, a)| json!({ "type": t, "attributes": a })),
+    );
+    json!({ "id": "m", "parts": parts })
+}
+
+#[test]
+fn the_state_follows_from_the_subtypes() {
+    type Case<'a> = (Vec<(&'a str, Value)>, Option<&'a str>, State);
+    let cases: Vec<Case> = vec![
+        (vec![], None, State::Draft),
+        (vec![(PREPARING, json!({}))], None, State::Preparing),
+        (vec![(PREPARING, json!({ "listError": "x: y" }))], None, State::PrepareFailed),
+        (vec![(PREPARING, json!({})), (PREPARING_FAILURE, json!({}))], None, State::PrepareFailed),
+        (vec![(PREPARED, json!({ "input": "i" }))], Some("i"), State::Checked),
+        (vec![(PREPARED, json!({ "input": "i", "errorRows": 1 }))], Some("i"), State::CheckedWithErrors),
+        (vec![(PREPARED, json!({ "input": "i" }))], Some("j"), State::Changed),
+        (vec![(PREPARED, json!({})), (DISCARDING, json!({}))], None, State::Discarding),
+        (vec![(DISCARDING, json!({})), (DISCARDING_FAILURE, json!({}))], None, State::DiscardFailed),
+        (vec![(PREPARED, json!({})), (APPROVED, json!({})), (HANDOVER, json!({}))], None, State::HandingOver),
+        (vec![(APPROVED, json!({})), (HANDOVER, json!({})), (HANDOVER_FAILURE, json!({}))], None, State::HandOverFailed),
+        (vec![(APPROVED, json!({}))], None, State::Sending),
+        (vec![(APPROVED, json!({})), (STOPPING, json!({}))], None, State::Stopped),
+        (vec![(APPROVED, json!({})), (STOPPING, json!({ "final": true }))], None, State::Ending),
+        (vec![(APPROVED, json!({})), (CLOSED, json!({}))], None, State::Closed),
+    ];
+    for (types, input, want) in cases {
+        assert_eq!(state::state(&view_with(&types), input), want, "{types:?}");
+    }
+}
+
+#[test]
+fn the_state_is_no_field_any_more() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    for (k, v) in [("status", json!("approved")), ("checkedSeq", json!(3)), ("generator", json!("g"))] {
+        let e = h
+            .client_order(json!([{ "op": "update", "id": id, "types": { MAILING: { k: v } } }]))
+            .unwrap_err();
+        assert_eq!(err_id(&e), "massmail.module_only", "{k}");
+    }
+    let e = h
+        .client_order(json!([{ "op": "attach", "id": id, "type": PREPARED, "values": {} }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+}
+
+#[test]
+fn a_change_of_the_template_wants_a_new_preparation() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    h.client_order(json!([{ "op": "update", "id": id, "types": { MAILING: { "subject": "New {{ vorname }}" } } }]))
+        .unwrap();
+    assert_eq!(state_of(&h, &id), "changed");
+    assert_eq!(
+        task_of(&h, &id),
+        Some(("prepare_again".into(), task::ROLE_AUTHOR.into()))
+    );
+    let e = approve(&h, &id, 3).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.changed");
+    // discard and prepare anew
+    h.run("discard", &json!({ "id": id, "then": "prepare" })).unwrap();
+    h.as_("acct-drone");
+    while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    prepare_all(&h, &id);
+    assert_eq!(state_of(&h, &id), "checked");
+    approve(&h, &id, 3).unwrap();
+}
+
+#[test]
+fn a_change_of_the_letterhead_shows_at_the_next_watch() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    h.edit("lh1", |o| {
+        o.parts
+            .get_mut(LETTERHEAD)
+            .unwrap()
+            .insert("description".into(), json!("new"));
+    });
+    assert_eq!(task_of(&h, &id).unwrap().0, "approve");
+    assert_eq!(state_of(&h, &id), "changed");
+    h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(task_of(&h, &id).unwrap().0, "prepare_again");
+}
+
+#[test]
+fn an_approved_mailing_does_not_change() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    approve(&h, &id, 3).unwrap();
+    let e = h
+        .client_order(json!([{ "op": "update", "id": id, "types": { MAILING: { "subject": "x" } } }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.mailing_fixed");
+    let e = h.client_order(json!([{ "op": "delete", "id": id }])).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.mailing_fixed");
+    let e = h
+        .run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.approved");
+}
+
+#[test]
+fn the_filters_find_the_work() {
+    let h = Fake::new();
+    let a = new_mailing(&h, &mailing_params());
+    accept(&h, &a, &list_of(30)).unwrap();
+    let b = prepared(&h, &mailing_params(), &list_of(3));
+    approve(&h, &b, 3).unwrap();
+    let found = |f: &str| -> Vec<String> {
+        let r = h.query_as_system("", &json!({ "where": format!("@massmail:{f}") })).unwrap();
+        items(&r).0.iter().map(id_of).collect()
+    };
+    assert_eq!(found("readyToPrepare"), vec![a.clone()]);
+    assert_eq!(found("readyToHandOver"), vec![b.clone()]);
+    assert!(found("readyToDiscard").is_empty());
+    assert!(found("readyToCancel").is_empty());
+    h.run("stop", &json!({ "id": b, "final": true })).unwrap();
+    assert_eq!(found("readyToCancel"), vec![b.clone()]);
+}
+
+#[test]
+fn a_mailing_whose_mails_are_out_is_closed_and_frozen_after_its_task() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(4));
+    approve(&h, &id, 4).unwrap();
+    hand_over_all(&h, &id);
+    // mails still on their way: not closed
+    h.run_as_system("watch", &json!({})).unwrap();
+    assert!(!h.carries(&id, CLOSED));
+    assert_eq!(h.send_all(&["3"]), 4);
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["closed"], 1);
+    let c = h.attrs(&id, CLOSED);
+    assert_eq!(c["reason"], json!("sent"));
+    assert_eq!(c["mails"], 4);
+    assert_eq!(c["sent"], 3);
+    assert_eq!(c["failed"], 1);
+    assert_eq!(
+        task_of(&h, &id),
+        Some(("closed".into(), task::ROLE_AUTHOR.into()))
+    );
+    h.run_as_system("watch", &json!({})).unwrap();
+    assert!(h.view(&id).unwrap()["frozen"] == json!(false));
+    h.client_order(json!([{ "op": "update", "id": id, "types": { task::TASK: { "status": "done" } } }]))
+        .unwrap();
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["frozen"], 1);
+    assert!(h.view(&id).unwrap()["frozen"] == json!(true));
+    assert!(!h.carries(&id, task::TASK));
+}
+
+#[test]
+fn watch_runs_for_the_module_only() {
+    let h = Fake::new();
+    let e = h.run("watch", &json!({})).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+}
+
+// ---------- stopping ----------
+
+#[test]
+fn stopping_pauses_the_campaign_and_resuming_resumes_it() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(4));
+    approve(&h, &id, 4).unwrap();
+    hand_over_all(&h, &id);
+    // attached directly, without the operation
+    h.client_order(json!([{ "op": "attach", "id": id, "type": STOPPING, "values": { "at": "2026-12-24T12:00:00Z" } }]))
+        .unwrap();
+    assert_eq!(h.calls_of("mail:pauseCampaign").len(), 1);
+    assert_eq!(state_of(&h, &id), "stopped");
+    assert_eq!(h.send_all(&[]), 0);
+    h.run("resume", &json!({ "id": id })).unwrap();
+    assert_eq!(h.calls_of("mail:resumeCampaign").len(), 1);
+    assert_eq!(h.send_all(&[]), 4);
+}
+
+#[test]
+fn ending_withdraws_in_sections_and_closes() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(5));
+    approve(&h, &id, 5).unwrap();
+    hand_over_all(&h, &id);
+    h.run("stop", &json!({ "id": id, "final": true })).unwrap();
+    assert_eq!(state_of(&h, &id), "ending");
+    h.as_("acct-drone");
+    let mut steps = 0;
+    while h.run("stepCancel", &json!({ "id": id })).unwrap()["more"] == json!(true) {
+        steps += 1;
+        assert!(steps < 10);
+    }
+    assert!(steps >= 2, "in sections");
+    // repeating does no harm
+    assert_eq!(h.run("stepCancel", &json!({ "id": id })).unwrap()["more"], json!(false));
+    let c = h.attrs(&id, CLOSED);
+    assert_eq!(c["reason"], json!("ended"));
+    assert_eq!(c["cancelled"], 5);
+    assert!(!h.carries(&id, STOPPING));
+    assert!(h.of_type(SEND_ORDER).is_empty());
+    assert_eq!(state_of(&h, &id), "closed");
+}
+
+#[test]
+fn ending_during_the_hand_over_hands_nothing_further() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(120));
+    approve(&h, &id, 120).unwrap();
+    h.as_("acct-drone");
+    h.run("stepHandOver", &json!({ "id": id })).unwrap();
+    let handed = h.of_type(SEND_ORDER).len();
+    h.as_("acct-approver");
+    h.run("stop", &json!({ "id": id, "final": true })).unwrap();
+    h.as_("acct-drone");
+    let r = h.run("stepHandOver", &json!({ "id": id })).unwrap();
+    assert_eq!(r["stopped"], json!(true));
+    assert_eq!(h.of_type(SEND_ORDER).len(), handed);
+    assert!(!h.carries(&id, HANDOVER));
+    while h.run("stepCancel", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    assert_eq!(h.attrs(&id, CLOSED)["reason"], json!("ended"));
+}
+
+#[test]
+fn only_who_may_stops() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    let e = h.run("stop", &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.not_stoppable");
+    approve(&h, &id, 3).unwrap();
+    h.deny("acct-other", &format!("create@{STOPPING}"));
+    h.as_("acct-other");
+    let e = h.run("stop", &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "rights.denied");
+    h.as_("acct-approver");
+    h.run("stop", &json!({ "id": id })).unwrap();
+    // an ending is not undone
+    h.run("stop", &json!({ "id": id, "final": true })).unwrap();
+    let e = h
+        .client_order(json!([{ "op": "detach", "id": id, "type": STOPPING }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+}
+
+// ---------- tasks ----------
+
+#[test]
+fn the_task_check_refuses_a_task_that_does_not_fit() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    h.muted.borrow_mut().insert("syncTask".into());
+    let e = accept(&h, &id, &String::from_utf8(ex("recipients.csv")).unwrap()).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.task_mismatch");
+    assert!(h.of_type(LIST).is_empty(), "the whole order is undone");
+}
+
+#[test]
+fn watch_repairs_a_missing_task_once() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    h.edit(&id, |o| {
+        o.parts.remove(task::TASK);
+    });
+    h.run_as_system("watch", &json!({})).unwrap();
+    h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(task_of(&h, &id).unwrap().0, "approve");
+}
+
+#[test]
+fn a_foreign_task_is_left_alone() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    h.edit(&id, |o| {
+        let mut a = serde_json::Map::new();
+        a.insert("subject".into(), json!("call the printer"));
+        a.insert("role".into(), json!("other:clerk"));
+        a.insert("status".into(), json!("open"));
+        o.parts.insert(task::TASK.into(), a);
+    });
+    accept(&h, &id, &String::from_utf8(ex("recipients.csv")).unwrap()).unwrap();
+    assert_eq!(h.attrs(&id, task::TASK)["role"], json!("other:clerk"));
+}
+
+#[test]
+fn transaction_hooks_only_read() {
+    let ops: Vec<String> = declared_hooks()
+        .into_iter()
+        .filter(|h| h.phase == "transaction")
+        .map(|h| h.op)
+        .collect();
+    assert!(!ops.is_empty());
+    for op in ops {
+        assert!(
+            ["checkTask", "checkDeliveries", "checkApproval"].contains(&op.as_str()),
+            "{op}"
+        );
+    }
+}
+
+// ---------- discarding ----------
+
+#[test]
+fn discarding_with_delete_takes_list_progress_and_campaign() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(30));
+    let e = h.client_order(json!([{ "op": "delete", "id": id }])).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.has_deliveries");
+    h.run("discard", &json!({ "id": id, "then": "delete" })).unwrap();
+    h.as_("acct-drone");
+    while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    assert!(!h.exists(&id));
+    assert!(h.of_type(LIST).is_empty());
+    assert!(h.of_type(PROGRESS).is_empty());
+    assert!(h.of_type(CAMPAIGN).is_empty());
+    assert!(h.of_type(MAIL).is_empty());
+}
+
+#[test]
+fn a_campaign_in_use_is_not_deleted() {
+    let h = Fake::new();
+    let csv = String::from_utf8(ex("recipients.csv")).unwrap();
+    let id = prepared(&h, &mailing_params(), &csv);
+    h.as_("acct-drone");
+    let e = h
+        .job(|| h.call_as_system("mail:deleteCampaign", &json!({ "mailbox": "mb1", "campaign": id })))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "mail.campaign_in_use");
+    let p = err_params(&e);
+    for k in ["open", "sent", "failed", "more", "until"] {
+        assert!(p.get(k).is_some(), "{k}");
+    }
+}
+
+// ---------- preview and progress ----------
+
+#[test]
+fn preview_builds_one_mail_and_stores_nothing() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    let r = h
+        .run("preview", &json!({ "id": id, "row": { "to": "x@example.org", "cc": "", "vorname": "Xaver", "nachname": "Y", "funktion": "", "datum": "1" } }))
+        .unwrap();
+    assert!(r["subject"].as_str().unwrap().contains("Xaver"));
+    assert!(h.of_type(MAIL).is_empty());
+    let csv = String::from_utf8(ex("recipients.csv")).unwrap();
+    accept(&h, &id, &csv).unwrap();
+    let r = h.run("preview", &json!({ "id": id, "line": 3 })).unwrap();
+    assert!(r["subject"].as_str().unwrap().contains("Bob"));
+}
+
+// ---------- upgrade ----------
+
+#[test]
+fn the_upgrade_brings_older_mailings_into_the_new_form() {
+    let h = Fake::new();
+    // a finished mailing of 0.3.0
+    h.put(
+        "old1",
+        MODULE_ROOM,
+        MAILING,
+        json!({ "name": "old", "subject": "s", "body": "b", "status": "approved", "rows": 2, "handedSeq": 2, "generator": "g1", "handedAt": "2026-12-01T00:00:00Z" }),
+    );
+    // a draft with its list as content and rows
+    h.put(
+        "old2",
+        MODULE_ROOM,
+        MAILING,
+        json!({ "name": "draft", "subject": "s", "body": "b", "status": "draft", "rows": 2, "toColumns": ["to"], "listOptions": "{\"format\":\"csv\"}" }),
+    );
+    h.edit("old2", |o| {
+        o.content = Some((b"to\na@example.org\n".to_vec(), "text/csv".into(), "list.csv".into()));
+        o.refs.insert("mailbox".into(), vec!["mb1".into()]);
+    });
+    for i in 0..2 {
+        h.put(&format!("d{i}"), MODULE_ROOM, DELIVERY, json!({ "mailingId": "old2", "line": i + 2 }));
+    }
+    let mut more = true;
+    let mut state = Value::Null;
+    while more {
+        let r = h
+            .run_as_system("upgradeStock", &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0", "state": state }))
+            .unwrap();
+        more = r["more"] == json!(true);
+        state = r["state"].clone();
+    }
+    assert_eq!(h.attrs("old1", CLOSED)["reason"], json!("sent"));
+    assert!(h.view("old1").unwrap()["frozen"] == json!(true));
+    assert!(!h.carries("old1", task::TASK));
+    assert_eq!(h.generator_requests.borrow().len(), 1);
+    assert!(h.of_type(DELIVERY).is_empty());
+    assert!(h.attrs("old2", MAILING).get("status").is_none());
+    assert!(h.carries("old2", PREPARING));
+    let list = h.view("old2").unwrap()["references"]["list"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(h.content_as_system(&list).unwrap(), b"to\na@example.org\n");
+}
+
+#[test]
+fn the_upgrade_waits_for_a_hand_over_of_the_older_version() {
+    let h = Fake::new();
+    h.put(
+        "old1",
+        MODULE_ROOM,
+        MAILING,
+        json!({ "name": "old", "subject": "s", "body": "b", "status": "approved", "rows": 5, "handedSeq": 2 }),
+    );
+    let e = h
+        .run_as_system("upgradeStock", &json!({ "on": "upgrade" }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.upgrade_pending");
+    assert!(!h.carries("old1", CLOSED));
+}
+
+#[test]
+fn a_portion_the_drone_repeats_is_not_done_twice() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(60)).unwrap();
+    h.as_("acct-drone");
+    let r = h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    assert_eq!(r["portion"], 1);
+    let r = h.run("stepPrepare", &json!({ "id": id, "tx": "", "portion": 2 })).unwrap();
+    assert!(r.get("repeated").is_none());
+    assert_eq!(r["portion"], 2);
+    assert_eq!(recipients_of(&h, &id).len(), 50);
+    // the answer of portion 2 was lost: the drone calls it again
+    let r = h.run("stepPrepare", &json!({ "id": id, "tx": "", "portion": 2 })).unwrap();
+    assert_eq!(r["repeated"], json!(true));
+    assert_eq!(recipients_of(&h, &id).len(), 50);
+    // after a break the drone starts a new run without tx: portion 1 again
+    let r = h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    assert_eq!(r["portion"], 1);
+    assert_eq!(r["more"], json!(false));
+    assert_eq!(recipients_of(&h, &id).len(), 60);
+    // the cleanup op takes the error as the drone gives it
+    let r = h
+        .run("failStep", &json!({ "id": id, "kind": "failed", "error": { "id": "x.y", "message": "m" } }))
+        .unwrap();
+    assert_eq!(r["rolledBack"], json!(false));
+}
