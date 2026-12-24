@@ -576,7 +576,8 @@ pub fn watch_upgrade(host: &dyn Host, _params: &Value) -> Result<Value, String> 
 /// [`BUDGET_MS`] have not passed) and brings it over as the upgrade would: one with `status`
 /// `cancelled` is closed (`massmail:Closed`, reason `ended`) and frozen, any other becomes a
 /// draft (its campaign cancelled, its mails that never went out and the campaign deleted;
-/// prepared anew when it has a list). Answers `{mailing, state}`, with `upgradeWaiting` while it still waits.
+/// prepared anew when it has a list). Answers `{mailing, state}`, with `upgradeWaiting` while
+/// it still waits.
 pub(crate) fn discard_waiting(host: &dyn Host, v: &Value) -> Result<Value, String> {
     let id = id_of(v);
     let mut view = v.clone();
