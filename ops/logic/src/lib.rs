@@ -1,97 +1,138 @@
-//! Operations of the massmail module, written against a small `Host` trait so that they can be
-//! tested without the kernel. The component (`massmail-ops`) implements `Host` on the kernel's
-//! connection.
+//! Operations and hooks of the massmail module, written against a small `Host` trait so that they
+//! can be tested without the kernel. The component (`massmail-ops`) implements `Host` on the
+//! kernel's connection and dispatches by name through [`operation`].
 //!
-//! A mailing goes through these steps, each an operation:
+//! A mailing is a template (subject, body, letterhead, sender mailbox, address columns) and a
+//! recipient list (`massmail:RecipientList`). Its state is not a field: it follows from the
+//! subtypes attached to it ([`state`]):
 //!
-//! 1. `createMailing` stores the template (subject, body, letterhead, sender mailbox, address
-//!    columns); assets (images, stylesheets, fonts, attachments) are `massmail:Asset` objects,
-//!    part of the mailing or of a letterhead, written through the API.
-//! 2. `loadRecipients` takes the recipient list (CSV, XLSX, ODS, JSON) in with one call (module
-//!    `prepare`): a list of at most 25 rows and 256 KiB is read, loaded and checked within the
-//!    call; any other gets the part `massmail:Preparing`, and `stepPrepare` reads it, checks its
-//!    columns against the template and stores one row (`massmail:Delivery`) per recipient, at most
-//!    40 per portion, numbered by `seq` (rows naming the same file one after the other). Rows
-//!    cannot be changed once loaded: the hook `checkRow` refuses every create, change and delete
-//!    of a row by anyone but the module.
-//! 3. `preview` builds the mail of one row and stores nothing.
-//! 4. The check, within `loadRecipients` and `prepare` for up to 25 rows, else in the portions of
-//!    `stepPrepare`, builds the entry each row would hand to the module `mail` (`entry`, with the
-//!    kernel's mail merge `i3cm_text::merge`) and records at the row whether it can be sent, its
-//!    size and the fingerprint of its parts. It stores no message. `renderBatch` is gone.
-//! 5. `approve` is the confirmation of a person: only when the list is loaded, every row was
-//!    checked and none failed, with the number of mails the approver saw, by a person allowed to
-//!    approve (profile `approver`; with `fourEyes` not the author, and only a mailing that names
-//!    its author) who may create mails at the mailbox (`mail:importer` or `mail:clerk`). It records
-//!    the fingerprints of the rows in blocks of 20 (`rowHashes`) at the approval and makes the
-//!    approver the mailing's `dispatcher`. The state of a mailing (`status`, `createdBy`,
-//!    `renderedHash`, `approvedBy`, …) is written by the module only: the hook `checkMailing`
-//!    refuses it to everyone else, and an approved or cancelled mailing cannot be changed at all. The
-//!    hook `checkApproval` lets an approval stand only together with the state `approve` writes.
-//!    Unless `autoSend` is false, `approve` also creates a generator in the approver's identity
-//!    that calls `sendBatch` once a minute.
-//! 6. `sendBatch` (`dispatch`), called by the generator or by the person who approved, hands the
-//!    next rows over to `mail:sendRendered` in one package and moves the pointer `handedSeq`
-//!    behind them, in the same order of the kernel; before that it checks the rows against the
-//!    approval and builds every mail again, and nothing goes out that differs from what was
-//!    approved. With the last row it removes the generator.
+//! 1. `acceptList` takes a list in and attaches `massmail:Preparing`. The operations drone (or a
+//!    person by hand) calls `stepPrepare` portion by portion: every row becomes one mail of the
+//!    module `mail`, built here as a finished message and created with `mail:compose` in the
+//!    mailbox of the mailing (campaign = the mailing's id, campaign key = the line), carrying the
+//!    subtype `massmail:Recipient`. A row that cannot be built becomes a placeholder mail without
+//!    recipients, marked with its error. The last portion attaches `massmail:Prepared` with the
+//!    numbers and the fingerprint and detaches `Preparing`.
+//! 2. A person approves (`approve`): a `massmail:Approval` in the caller's identity; the module
+//!    attaches `massmail:Approved` and `massmail:HandOver`.
+//! 3. The drone calls `stepHandOver` portion by portion: every valid, not skipped mail gets the
+//!    order `mail:SendOrder`. From then on sending belongs to `mail`.
+//! 4. `massmail:Stopping` (attached by `stop` or directly) pauses the campaign at `mail`;
+//!    detaching it resumes. With `final` the drone cancels the campaign in sections
+//!    (`stepCancel`) and the mailing is closed (`massmail:Closed`).
+//! 5. The hourly schedule `watch` closes a mailing whose mails are all out, freezes a closed one
+//!    once its closing task is done, and brings tasks in step with changes it alone sees.
 //!
-//! A list can also be prepared in portions: `prepare` attaches the part `massmail:Preparing` to
-//! the mailing, and `stepPrepare`, called by the operations drone of `i3cm-drones` or by hand,
-//! reads, loads and checks it portion by portion until it detaches the part; final errors of the
-//! list stay at the part (`prepare`).
+//! `massmail:Discarding` (by `discard` or directly) removes the prepared mails again and leads
+//! back to a draft, to a new preparation, or to deleting the mailing.
 //!
-//! While a person has to act on a mailing (a loaded list waits for its check, rows of a draft
-//! failed, a checked draft waits for its approval, the hand-over stopped, rows failed at the
-//! hand-over), the module attaches a `tasks:Task` to it with the responsible role and detaches it
-//! when the cause is gone (`task`). The hook `noteChange` empties the fingerprint of a checked
-//! draft as soon as someone changes its template, recipients, mailbox or letterhead, so that the
-//! task asks for a new check; `acknowledge` accepts the rows that failed at the hand-over. The
-//! schedule `watch` runs every hour as the carrier: it notices a generator that rests
-//! (`handRestingSince`, the task `handover_stopped`) and brings in step the tasks no call did
-//! (`watch`).
+//! Tasks for people (`tasks:Task`) are written by the object hook `syncTask` as the module's
+//! carrier whenever a subtype is attached or detached or the template changes, and by the
+//! operations and `watch` where no hook runs; the transaction hook `checkTask` only checks that
+//! the task fits the state at the end of every order.
 //!
-//! The module never sends itself. `cancel` stops a mailing in two steps: the first call writes only
-//! its status, every further call (and every `sendBatch` of the stopped mailing) cancels the mails
-//! queued at `mail` with `mail:cancelCampaign` (which `mail` before 0.15 takes from the
-//! `dispatcher` only) and, when nothing is left there, removes the generator; until then queued
-//! mails keep going out. `progress` counts its rows by state, shows the state of its generator and,
-//! on request, counts the mails at `mail`.
-//!
-//! Errors are JSON strings made by `error`, with an HTTP `status`; errors of the kernel and of
+//! Errors are JSON strings made by [`error`], with an HTTP `status`; errors of the kernel and of
 //! `mail` are passed on unchanged.
 
-pub mod dispatch;
+pub mod discard;
 pub mod entry;
+pub mod handover;
+pub mod hooks;
 pub mod mailing;
 pub mod prepare;
 pub mod recipients;
+pub mod state;
+pub mod stop;
 pub mod task;
+pub mod upgrade;
 pub mod watch;
 
 use serde_json::{Map, Value, json};
 
-pub use dispatch::send_batch;
-pub use mailing::{
-    acknowledge, approve, cancel, check_approval, check_mailing, check_row, create_mailing,
-    note_change, preview, progress, render_batch,
-};
-pub use prepare::{check_preparing, fail_prepare, load_recipients, prepare, step_prepare};
-pub use task::sync_task;
-pub use watch::watch;
-
 pub const MAILING: &str = "massmail:Mailing";
-pub const DELIVERY: &str = "massmail:Delivery";
 pub const ASSET: &str = "massmail:Asset";
 pub const LETTERHEAD: &str = "massmail:Letterhead";
 pub const APPROVAL: &str = "massmail:Approval";
-pub const MAILBOX: &str = "mail:Mailbox";
+pub const LIST: &str = "massmail:RecipientList";
+pub const PROGRESS: &str = "massmail:Progress";
+pub const PREPARING: &str = "massmail:Preparing";
+pub const PREPARED: &str = "massmail:Prepared";
+pub const DISCARDING: &str = "massmail:Discarding";
+pub const APPROVED: &str = "massmail:Approved";
+pub const HANDOVER: &str = "massmail:HandOver";
+pub const STOPPING: &str = "massmail:Stopping";
+pub const CLOSED: &str = "massmail:Closed";
+pub const RECIPIENT: &str = "massmail:Recipient";
+/// Rows of 0.2.0 and earlier: kept for frozen mailings only.
+pub const DELIVERY: &str = "massmail:Delivery";
 
-pub const LINK_DELIVERY: &str = "massmail:Delivery.mailing";
+/// The failure types the kernel attaches when work of a processing type failed for good.
+pub const PREPARING_FAILURE: &str = "massmail:PreparingFailure";
+pub const DISCARDING_FAILURE: &str = "massmail:DiscardingFailure";
+pub const HANDOVER_FAILURE: &str = "massmail:HandOverFailure";
+pub const STOPPING_FAILURE: &str = "massmail:StoppingFailure";
+
+pub const MAILBOX: &str = "mail:Mailbox";
+pub const MAIL: &str = "mail:Mail";
+pub const SEND_ORDER: &str = "mail:SendOrder";
+pub const DEPOSIT_ORDER: &str = "mail:DepositOrder";
+pub const SEND_LOG: &str = "mail:SendLog";
+pub const CAMPAIGN: &str = "mail:Campaign";
+
 pub const LINK_APPROVAL: &str = "massmail:Approval.mailing";
+pub const LINK_APPROVED: &str = "massmail:Approved.approval";
+pub const LINK_LIST: &str = "massmail:Mailing.list";
 
 /// The module's own room, where mailings are created unless a room is given.
 pub const ROOM: &str = "massmail";
+
+/// A handler of an operation or hook, as the component dispatches it.
+pub type Op = fn(&dyn Host, &Value) -> Result<Value, String>;
+
+/// The operations and hook handlers of the module by name (`i3cm/module.ts`).
+pub fn operation(name: &str) -> Option<Op> {
+    let f: Op = match name {
+        "createMailing" => mailing::create_mailing,
+        "acceptList" | "loadRecipients" => prepare::accept_list,
+        "prepare" => prepare::prepare,
+        "stepPrepare" => prepare::step_prepare,
+        "failPrepare" => prepare::fail_prepare,
+        "preview" => mailing::preview,
+        "progress" => mailing::progress,
+        "discard" => discard::discard,
+        "stepDiscard" => discard::step_discard,
+        "failStep" => handover::fail_step,
+        "approve" => handover::approve,
+        "stepHandOver" => handover::step_hand_over,
+        "stop" => stop::stop,
+        "resume" => stop::resume,
+        "stepCancel" => stop::step_cancel,
+        "watch" => watch::watch,
+        "upgradeStock" => upgrade::upgrade_stock,
+        "checkMailing" => hooks::check_mailing,
+        "checkModuleOnly" => hooks::check_module_only,
+        "checkRecipient" => hooks::check_recipient,
+        "checkApproval" => hooks::check_approval,
+        "syncTask" => hooks::sync_task,
+        "onStopping" => hooks::on_stopping,
+        "onDeleted" => hooks::on_deleted,
+        "checkTask" => hooks::check_task,
+        "checkDeliveries" => hooks::check_deliveries,
+        // gone: answer with the way instead
+        "renderBatch" | "sendBatch" | "cancel" | "acknowledge" => gone,
+        _ => return None,
+    };
+    Some(f)
+}
+
+/// The answer of an operation of earlier versions that is gone.
+fn gone(_host: &dyn Host, _params: &Value) -> Result<Value, String> {
+    Err(error(
+        "massmail.unknown_operation",
+        "this operation is gone: the mails are prepared and handed over by the operations drone",
+        json!({ "hint": "take a list in with acceptList, approve, stop or resume; follow a mailing with progress" }),
+    ))
+}
 
 /// What the operations need from the kernel. Everything but the `*_as_system` calls acts in the
 /// caller's identity, so the kernel checks every read and write against the caller's rights.
@@ -108,22 +149,24 @@ pub trait Host {
     fn get_as_system(&self, id: &str) -> Result<Value, String>;
     /// `query` as the carrier `system`.
     fn query_as_system(&self, type_: &str, filter: &Value) -> Result<Value, String>;
-    /// The bytes behind an upload handle of the caller.
-    fn upload(&self, handle: &str) -> Result<Vec<u8>, String>;
+    /// The bytes behind a pickup ticket.
+    fn upload(&self, ticket: &str) -> Result<Vec<u8>, String>;
+    /// Store bytes as the carrier and answer a pickup ticket for them.
+    fn put_upload_as_system(&self, bytes: &[u8]) -> Result<String, String>;
+    /// A ticket for the content of an object, read as the carrier.
+    fn content_ticket_as_system(&self, id: &str) -> Result<String, String>;
     /// The content of an object the caller can read.
     fn content(&self, id: &str) -> Result<Vec<u8>, String>;
     /// The content of an object, read as the carrier `system`.
     fn content_as_system(&self, id: &str) -> Result<Vec<u8>, String>;
     /// Whether the caller may now do `art` (for example `write@massmail:Mailing`) at the object.
     fn may(&self, id: &str, art: &str) -> Result<bool, String>;
-    /// `may` as the carrier `system`.
-    fn may_as_system(&self, id: &str, art: &str) -> Result<bool, String>;
-    /// Call an operation of a module (`ns:op`, for example `mail:sendRendered`) in the same
-    /// order and the caller's identity. A failed call aborts the whole order, even when the
-    /// module code catches the error.
+    /// Call an operation of a module (`ns:op`) in the same order and the caller's identity. A
+    /// failed call aborts the whole order, even when the module code catches the error.
     fn call(&self, op: &str, params: &Value) -> Result<Value, String>;
-    /// The generators (time orders) of this module, in the caller's identity: `create`,
-    /// `update`, `remove`, `list` as the kernel's `generator` takes them.
+    /// `call` as the carrier `system`.
+    fn call_as_system(&self, op: &str, params: &Value) -> Result<Value, String>;
+    /// The generators (time orders) of this module: `create`, `update`, `remove`, `list`.
     fn generator(&self, request: &Value) -> Result<Value, String>;
     /// The caller's account.
     fn me(&self) -> String;
@@ -144,34 +187,32 @@ pub const STATUSES: [u16; 4] = [400, 404, 409, 422];
 pub fn status(id: &str) -> u16 {
     match id {
         "massmail.not_draft"
-        | "massmail.already_loaded"
-        | "massmail.not_rendered"
         | "massmail.changed"
         | "massmail.count_mismatch"
         | "massmail.not_approvable"
         | "massmail.four_eyes"
-        | "massmail.no_rows"
         | "massmail.render_failed_rows"
         | "massmail.mailing_fixed"
         | "massmail.not_approved"
         | "massmail.loading"
         | "massmail.module_only"
-        | "massmail.not_sender"
         | "massmail.not_preparing"
-        | "massmail.human_required" => 409,
-        "massmail.not_a_mailing"
-        | "massmail.not_dispatcher"
-        | "massmail.not_readable"
-        | "massmail.no_line" => 404,
+        | "massmail.human_required"
+        | "massmail.approved"
+        | "massmail.has_deliveries"
+        | "massmail.task_mismatch"
+        | "massmail.duplicate_line"
+        | "massmail.not_stoppable"
+        | "massmail.approval_mismatch"
+        | "massmail.upgrade_pending" => 409,
+        "massmail.not_a_mailing" | "massmail.not_readable" | "massmail.no_line" => 404,
         "massmail.bad_list"
-        | "massmail.bad_rows"
         | "massmail.missing_columns"
         | "massmail.bad_template"
         | "massmail.render_failed"
         | "massmail.too_large"
-        | "massmail.too_many_rows"
         | "massmail.list_too_large"
-        | "massmail.unknown"
+        | "massmail.no_rows"
         | "massmail.no_sender"
         | "massmail.bad_address"
         | "massmail.no_recipient"
@@ -199,6 +240,15 @@ pub(crate) fn bad(param: &str, description: &str, hint: &str) -> String {
     )
 }
 
+/// The error id of an error as the kernel or a module passes it on.
+pub(crate) fn error_id_of(e: &str) -> Option<String> {
+    serde_json::from_str::<Value>(e)
+        .ok()?
+        .get("error_id")?
+        .as_str()
+        .map(String::from)
+}
+
 /// The attributes of one type of an object view.
 pub(crate) fn part<'a>(view: &'a Value, t: &str) -> Option<&'a Map<String, Value>> {
     view.get("parts")?
@@ -209,12 +259,27 @@ pub(crate) fn part<'a>(view: &'a Value, t: &str) -> Option<&'a Map<String, Value
         .as_object()
 }
 
+/// Whether an object view carries a type: a part of it, or the type named in `types`.
+pub(crate) fn has(view: &Value, t: &str) -> bool {
+    let named = |key: &str| {
+        view.get(key).and_then(Value::as_array).is_some_and(|ps| {
+            ps.iter()
+                .any(|p| p.get("type").and_then(Value::as_str) == Some(t) || p.as_str() == Some(t))
+        })
+    };
+    named("parts") || named("types")
+}
+
 pub(crate) fn attr_str(attrs: &Map<String, Value>, key: &str) -> Option<String> {
     attrs
         .get(key)
         .and_then(Value::as_str)
         .map(String::from)
         .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn attr_u64(attrs: &Map<String, Value>, key: &str) -> u64 {
+    attrs.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
 pub(crate) fn attr_list(attrs: &Map<String, Value>, key: &str) -> Vec<String> {
@@ -253,6 +318,13 @@ pub(crate) fn refs(view: &Value, end: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub(crate) fn id_of(view: &Value) -> String {
+    view.get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
 pub(crate) fn str_param(params: &Value, key: &str) -> Option<String> {
     params
         .get(key)
@@ -278,6 +350,37 @@ pub(crate) fn items(found: &Value) -> (Vec<Value>, Option<String>) {
             o.get("next").and_then(Value::as_str).map(String::from),
         ),
         _ => (Vec::new(), None),
+    }
+}
+
+/// Every object of a type matching a filter expression (empty: every object of the type), read
+/// as the carrier over all pages; `None` when there are more than `max`.
+pub(crate) fn all_as_system(
+    host: &dyn Host,
+    t: &str,
+    w: &str,
+    max: usize,
+) -> Result<Option<Vec<Value>>, String> {
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let mut f = json!({ "limit": 200 });
+        if !w.is_empty() {
+            f["where"] = json!(w);
+        }
+        if let Some(a) = &after {
+            f["after"] = json!(a);
+        }
+        let (list, next) = items(&host.query_as_system(t, &f)?);
+        let empty = list.is_empty();
+        out.extend(list);
+        if out.len() > max {
+            return Ok(None);
+        }
+        match next {
+            Some(nx) if !empty => after = Some(nx),
+            _ => return Ok(Some(out)),
+        }
     }
 }
 

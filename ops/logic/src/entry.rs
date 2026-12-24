@@ -1,16 +1,16 @@
-//! The entry of one row: what the module `mail` gets for one mail of a mailing (`items[]` of
-//! `mail:sendRendered`), built in one place for `preview`, the check and the hand-over.
+//! The mail of one row, built in one place for `preview` and the preparation.
 //!
-//! The mail merge of the kernel (`i3cm_text::merge`) fills subject and body from the row and
-//! builds the parts (HTML, text, images); it has no I/O, clock or randomness, so the same inputs
-//! give the same parts. The entry adds the recipients, the headers, the attachments of the call
-//! and two numbers: its size as `mail` counts it, and `partsHash`, the fingerprint of everything
-//! the mail is made of. `sendBatch` hands the entry over as it is built here.
+//! The mail merge (`i3cm_text::merge`) fills subject and body from the row and builds the parts
+//! (HTML, text, images); it has no I/O, clock or randomness, so the same inputs give the same
+//! parts. The entry adds the recipients, the headers, the attachments and two numbers: its size
+//! as `mail` counts it, and `partsHash`, the fingerprint of everything the mail is made of.
+//! [`original`] turns an entry into the finished message (`message/rfc822`) that the preparation
+//! hands to `mail:compose`; `mail` does not build it again.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use i3cm_text::compose::{Assets, InlineImage, normalize_name};
+use i3cm_text::compose::{self, Address, Assets, InlineImage, Message, Parts, normalize_name};
 use i3cm_text::merge::{self, Template};
 use serde_json::{Map, Value, json};
 
@@ -18,7 +18,7 @@ use crate::mailing::Loaded;
 use crate::recipients::{self, Row};
 use crate::*;
 
-/// The size limit of one entry and of one call of `mail:sendRendered` (after the size rule).
+/// The size limit of one mail (after the size rule of `mail`).
 pub const MAX_ENTRY_BYTES: usize = 2_097_152;
 /// Recipients (To, Cc, Bcc) of one entry.
 pub const MAX_RECIPIENTS: usize = 100;
@@ -49,23 +49,22 @@ pub(crate) struct FileRef {
     /// The file name of the content: the name the attachment has in the mail.
     pub filename: Option<String>,
     pub size: u64,
-    pub version: Value,
 }
+
+/// Files read in a call, by asset id: their digest and bytes.
+type ReadCache = BTreeMap<String, (Digest, std::rc::Rc<Vec<u8>>)>;
 
 /// What the mails of a mailing are built from besides template and row.
 pub(crate) struct Inputs {
     pub assets: Assets,
-    /// Assets of role `attachment`, ordered by name, with their length and SHA-256: attached to
-    /// every mail.
-    pub attachments: Vec<(FileRef, Digest)>,
+    /// Assets of role `attachment`, ordered by name, with their bytes: attached to every mail.
+    pub attachments: Vec<(FileRef, Digest, Vec<u8>)>,
     /// Assets of role `file` by their normalized name; read only when a row names one.
     pub files: BTreeMap<String, FileRef>,
-    /// One entry per asset for the fingerprint of the mailing.
-    pub keys: Vec<Value>,
     /// Bytes of the assets read so far (roles `asset` and `attachment`).
     bytes: u64,
     system: bool,
-    read: RefCell<BTreeMap<String, Digest>>,
+    read: RefCell<ReadCache>,
 }
 
 /// Length and SHA-256 of the bytes of an attachment, computed once per call.
@@ -85,8 +84,12 @@ impl Digest {
 }
 
 impl Inputs {
-    /// Length and SHA-256 of a file asset, read and hashed once per call.
-    pub fn file_digest(&self, host: &dyn Host, f: &FileRef) -> Result<Digest, String> {
+    /// Length, SHA-256 and bytes of a file asset, read and hashed once per call.
+    pub fn file_bytes(
+        &self,
+        host: &dyn Host,
+        f: &FileRef,
+    ) -> Result<(Digest, std::rc::Rc<Vec<u8>>), String> {
         if let Some(d) = self.read.borrow().get(&f.id) {
             return Ok(d.clone());
         }
@@ -95,7 +98,7 @@ impl Inputs {
         } else {
             host.content(&f.id)
         }?;
-        let d = Digest::of(&b);
+        let d = (Digest::of(&b), std::rc::Rc::new(b));
         self.read.borrow_mut().insert(f.id.clone(), d.clone());
         Ok(d)
     }
@@ -122,7 +125,6 @@ fn file_ref(v: &Value, name: &str) -> FileRef {
             .filter(|s| !s.is_empty())
             .map(String::from),
         size: c.get("size").and_then(Value::as_u64).unwrap_or(0),
-        version: v.get("_version").cloned().unwrap_or(Value::Null),
     }
 }
 
@@ -170,9 +172,7 @@ fn assets_of(
         let role = attr_str(&a, "role").unwrap_or_else(|| "asset".into());
         let f = file_ref(&v, &name);
         if role == "file" {
-            // not read here: a changed file shows at the rows that name it (partsHash)
-            out.keys
-                .push(json!([name, role, f.media_type, f.size, f.version]));
+            // not read here: only the rows that name it read it
             out.files.insert(normalize_name(&name), f);
             continue;
         }
@@ -199,12 +199,11 @@ fn assets_of(
         if out.bytes > MAX_INPUT_BYTES {
             return Err(too_large(out.bytes));
         }
-        out.keys
-            .push(json!([name, role, f.media_type, sha256_hex(&bytes)]));
         match role.as_str() {
             "attachment" => {
-                out.attachments.retain(|(o, _)| o.name != name);
-                out.attachments.push((f, Digest::of(&bytes)));
+                out.attachments.retain(|(o, _, _)| o.name != name);
+                let d = Digest::of(&bytes);
+                out.attachments.push((f, d, bytes));
             }
             _ => out.assets.insert(name, bytes, Some(f.media_type)),
         }
@@ -219,31 +218,30 @@ pub(crate) fn inputs(host: &dyn Host, m: &Loaded, system: bool) -> Result<Inputs
         assets: Assets::default(),
         attachments: Vec::new(),
         files: BTreeMap::new(),
-        keys: Vec::new(),
         bytes: 0,
         system,
         read: RefCell::new(BTreeMap::new()),
     };
-    if let Some((l, _)) = &m.letterhead {
+    if let Some((l, _, _)) = &m.letterhead {
         assets_of(host, l, "letterhead", system, &mut out)?;
     }
     assets_of(host, &m.id, "mailing", system, &mut out)?;
     out.attachments.sort_by(|a, b| a.0.name.cmp(&b.0.name));
-    out.keys.sort_by_key(Value::to_string);
     Ok(out)
 }
 
 /// One attachment of an entry: the asset, its file name in the mail, the media type at its
-/// content, the version of the asset when it was read, and length and SHA-256 of its bytes.
+/// content, length and SHA-256 of its bytes, and the bytes.
 pub(crate) struct Attached {
     pub id: String,
     pub filename: String,
     pub content_type: Value,
-    pub version: Value,
+    pub media_type: String,
     pub digest: Digest,
+    pub bytes: std::rc::Rc<Vec<u8>>,
 }
 
-/// The entry of one row.
+/// The mail of one row, before it is a message.
 pub(crate) struct Entry {
     pub subject: String,
     pub to: Vec<String>,
@@ -252,7 +250,7 @@ pub(crate) struct Entry {
     pub html: Option<String>,
     pub text: String,
     pub images: Vec<InlineImage>,
-    /// Headers of the entry (`items[].headers`).
+    /// Headers of the mail besides those the builder writes.
     pub headers: Vec<(String, String)>,
     /// Attachments of the call: those of the mailing, then the file of the row.
     pub attachments: Vec<Attached>,
@@ -269,8 +267,8 @@ pub fn b64_len(n: usize) -> usize {
     n.div_ceil(3) * 4
 }
 
-/// The SES tags of an entry: they name the mailing (`campaign`) and the row (`key`) as given to
-/// `mail`, so that an event can be matched to its mail.
+/// The SES tags of a mail: they name the mailing (`campaign`) and the row (`key`), so that an
+/// event can be matched to its mail.
 pub fn ses_tags(campaign: &str, key: &str) -> String {
     format!("massmail-mailing={campaign}, massmail-delivery={key}")
 }
@@ -322,8 +320,8 @@ fn is_svg(media_type: &str, filename: &str) -> bool {
         || filename.to_ascii_lowercase().ends_with(".svg")
 }
 
-/// Build the entry of one row. `key` is the key of the entry at `mail` (the id of the row's
-/// delivery). Everything `mail` would refuse for this entry is an error here.
+/// Build the mail of one row. `key` is its campaign key at `mail` (the line of the row).
+/// Everything `mail` would refuse for this mail is an error here.
 pub(crate) fn build(
     host: &dyn Host,
     m: &Loaded,
@@ -390,14 +388,13 @@ pub(crate) fn build(
     let mut headers = Vec::new();
     // the order of the headers is part of `partsHash`: tags first, then the original recipients
     if let Some(set) = attr_str(a, "sesConfigurationSet") {
-        // the header of the call (`X-SES-CONFIGURATION-SET`) is not part of the entry, but `mail`
-        // refuses the whole call for it: a row fails here instead
         if set.chars().any(|c| c.is_control() && c != '\t') {
             return Err(render_failed(
                 "sesConfigurationSet holds a control character",
                 "give the name of the configuration set on one line",
             ));
         }
+        headers.push((HEADER_SES_CONFIGURATION_SET.to_string(), set));
         headers.push((HEADER_SES_TAGS.to_string(), ses_tags(&m.id, key)));
     }
     if let Some(r) = attr_str(a, "redirectTo") {
@@ -446,7 +443,7 @@ pub(crate) fn build(
     }
     let mut warnings = parts.warnings;
     let mut attachments: Vec<Attached> = Vec::new();
-    for (i, (f, digest)) in inp.attachments.iter().enumerate() {
+    for (i, (f, digest, bytes)) in inp.attachments.iter().enumerate() {
         // as `mail` names an attachment without a file name: by its place in the call
         let filename = match &f.filename {
             Some(n) => n.clone(),
@@ -468,8 +465,9 @@ pub(crate) fn build(
             id: f.id.clone(),
             filename,
             content_type: f.content_type.clone(),
-            version: f.version.clone(),
+            media_type: f.media_type.clone(),
             digest: digest.clone(),
+            bytes: std::rc::Rc::new(bytes.clone()),
         });
     }
     let mut file = None;
@@ -506,12 +504,14 @@ pub(crate) fn build(
                     json!({ "bytes": b64_len(f.size as usize), "limit": MAX_ENTRY_BYTES, "hint": "make the file smaller" }),
                 ));
             }
+            let (digest, bytes) = inp.file_bytes(host, f)?;
             attachments.push(Attached {
                 id: f.id.clone(),
                 filename,
                 content_type: f.content_type.clone(),
-                version: f.version.clone(),
-                digest: inp.file_digest(host, f)?,
+                media_type: f.media_type.clone(),
+                digest,
+                bytes,
             });
             file = Some(norm);
         }
@@ -584,5 +584,52 @@ pub(crate) fn build(
         warnings,
         size,
         parts_hash,
+    })
+}
+
+/// The finished message of an entry: `From` the sender address of the mailbox with `fromName`,
+/// `Reply-To`, the recipients, the subject, `date` (seconds since 1970) and `message_id`; blind
+/// copies are envelope recipients only.
+pub(crate) fn original(
+    e: &Entry,
+    m: &Loaded,
+    sender: &str,
+    date: i64,
+    message_id: &str,
+) -> Result<Vec<u8>, String> {
+    let a = &m.attrs;
+    let from = match attr_str(a, "fromName") {
+        Some(n) => Address::named(n, sender),
+        None => Address::new(sender),
+    };
+    let mut msg = Message::new(from, e.subject.clone(), date, message_id);
+    msg.reply_to = attr_list(a, "replyTo")
+        .into_iter()
+        .map(Address::new)
+        .collect();
+    msg.to = e.to.iter().map(Address::new).collect();
+    msg.cc = e.cc.iter().map(Address::new).collect();
+    msg.bcc = e.bcc.iter().map(Address::new).collect();
+    msg.headers = e.headers.clone();
+    let parts = Parts {
+        html: e.html.clone(),
+        text: e.text.clone(),
+        images: e.images.clone(),
+        warnings: Vec::new(),
+    };
+    let files: Vec<compose::Attachment> = e
+        .attachments
+        .iter()
+        .map(|f| compose::Attachment {
+            name: f.filename.clone(),
+            media_type: Some(f.media_type.clone()),
+            data: f.bytes.as_ref().clone(),
+        })
+        .collect();
+    compose::build(&msg, &parts, &files).map_err(|err| {
+        render_failed(
+            &err.message,
+            "fix the sender, the recipients or the headers of the mail",
+        )
     })
 }
