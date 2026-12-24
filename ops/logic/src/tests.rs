@@ -1635,3 +1635,29 @@ fn an_input_gone_makes_the_mailing_changed() {
     h.run_as_system("watch", &json!({})).unwrap();
     assert_eq!(task_of(&h, &id).unwrap().0, "prepare_again");
 }
+
+#[test]
+fn a_list_of_exactly_the_short_rows_is_prepared_within_accept() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    let r = accept(&h, &id, &list_of(prepare::SHORT_ROWS)).unwrap();
+    assert_eq!(r["prepared"], json!(true));
+    assert_eq!(state_of(&h, &id), "checked");
+}
+
+#[test]
+fn a_failed_short_way_still_takes_the_list_in() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    h.edit("mb1", |o| {
+        let a = o.parts.get_mut(MAILBOX).unwrap();
+        for k in ["sendFrom", "smtpAccount", "account"] {
+            a.remove(k);
+        }
+    });
+    let r = accept(&h, &id, &list_of(3)).unwrap();
+    assert_eq!(r["prepared"], json!(false));
+    assert!(h.carries(&id, PREPARING));
+    assert_eq!(h.of_type(LIST).len(), 1);
+    assert!(recipients_of(&h, &id).is_empty());
+}

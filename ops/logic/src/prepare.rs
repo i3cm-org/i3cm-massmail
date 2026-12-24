@@ -503,7 +503,9 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     order_expecting(host, &m.id, &version_of(&now), sys)?;
     let short = bytes.len() <= SHORT_BYTES && count_lines(&bytes, &opts) <= SHORT_ROWS;
-    let prepared = short && short_way(host, &m.id)?;
+    // an error of the module's own (the template, the sender) leaves the work to the drone, which
+    // reports it; the list is taken in all the same
+    let prepared = short && short_way(host, &m.id).unwrap_or(false);
     let view = host.get_as_system(&m.id)?;
     Ok(
         json!({ "mailing": m.id, "list": list, "state": state::state(&view, None).key(), "prepared": prepared }),
@@ -514,7 +516,11 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// for any other format (read in full).
 fn count_lines(bytes: &[u8], opts: &ListOptions) -> usize {
     if opts.format == "csv" {
-        bytes.split(|b| *b == b'\n').count().saturating_sub(1)
+        bytes
+            .split(|b| *b == b'\n')
+            .filter(|l| l.iter().any(|b| !b.is_ascii_whitespace()))
+            .count()
+            .saturating_sub(1)
     } else {
         recipients::read_table(bytes, &opts.format, opts.delimiter, opts.sheet.as_deref())
             .map_or(usize::MAX, |t| t.rows.len())
