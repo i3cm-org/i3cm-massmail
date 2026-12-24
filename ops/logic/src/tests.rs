@@ -344,6 +344,87 @@ fn every_row_becomes_a_finished_mail_at_mail() {
     assert_eq!(h.attrs(mail, MAIL)["campaignKey"], json!("2"));
 }
 
+fn header_of(original: &str, name: &str) -> Vec<String> {
+    header_addresses(original, name)
+}
+
+#[test]
+fn blind_copies_reach_the_envelope_but_never_the_message() {
+    let h = Fake::new();
+    let mut p = mailing_params();
+    p["bccColumns"] = json!(["bcc"]);
+    let csv = "to;cc;bcc;vorname;nachname;funktion;datum\n\
+        anna@example.org;carl@example.org;bea@example.org;Anna;Stern;;1\n";
+    let id = prepared(&h, &p, csv);
+    let c = &h.calls_of("mail:compose")[0];
+    assert_eq!(c["to"], json!(["anna@example.org"]));
+    assert_eq!(c["cc"], json!(["carl@example.org"]));
+    assert_eq!(c["bcc"], json!(["bea@example.org"]));
+    let mail = &recipients_of(&h, &id)[0];
+    let original = String::from_utf8(h.content_as_system(mail).unwrap()).unwrap();
+    assert_eq!(header_of(&original, "To"), ["anna@example.org"]);
+    assert_eq!(header_of(&original, "Cc"), ["carl@example.org"]);
+    assert!(header_of(&original, "Bcc").is_empty());
+    assert!(!original.contains("bea@example.org"));
+    assert_eq!(
+        h.attrs(mail, MAIL)["envelope"],
+        json!(["anna@example.org", "carl@example.org", "bea@example.org"])
+    );
+}
+
+#[test]
+fn mail_refuses_recipients_that_differ_from_the_message() {
+    let h = Fake::new();
+    let ticket =
+        h.upload(b"From: a@example.org\r\nTo: x@example.org\r\nSubject: s\r\n\r\nbody\r\n");
+    let e = h
+        .job(|| {
+            h.call_as_system(
+                "mail:compose",
+                &json!({ "mailbox": "mb1", "campaign": "c1", "campaignKey": "1",
+                    "original": ticket, "to": ["y@example.org"], "cc": [], "bcc": [] }),
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err_id(&e), "mail.header_mismatch");
+}
+
+#[test]
+fn a_mailing_prepared_again_gets_new_message_ids() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    let message_ids = |h: &Fake| -> Vec<String> {
+        let mut v: Vec<String> = recipients_of(h, &id)
+            .iter()
+            .map(|m| {
+                let o = String::from_utf8(h.content_as_system(m).unwrap()).unwrap();
+                o.split("\r\n")
+                    .find(|l| l.to_ascii_lowercase().starts_with("message-id:"))
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let first = message_ids(&h);
+    assert_eq!(first.len(), 2);
+    assert!(first.iter().all(|m| m.contains(&id)));
+    // a new preparation, started later, makes new ones
+    *h.tick.borrow_mut() = 1000;
+    h.run("discard", &json!({ "id": id, "then": "prepare" }))
+        .unwrap();
+    h.as_("acct-drone");
+    while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    prepare_all(&h, &id);
+    *h.tick.borrow_mut() = 0;
+    let second = message_ids(&h);
+    assert_eq!(second.len(), 2);
+    for m in &second {
+        assert!(!first.contains(m), "{m}");
+    }
+}
+
 #[test]
 fn a_row_without_address_and_a_skipped_row_are_placeholders() {
     let h = Fake::new();

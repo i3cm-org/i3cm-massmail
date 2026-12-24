@@ -11,8 +11,12 @@
 //! portion of at most [`PORTION_ROWS`] rows (fewer when their mails reach [`PORTION_BYTES`]) and
 //! writes, in the same order, the mails, the position reached (`Preparing.done`) and the progress
 //! object. Each row becomes a mail of `mail` (`mail:compose` as the carrier, with the finished
-//! message as `original`, `campaign` the mailing's id and `campaignKey` the line, without copy in
-//! the sent folder and without archive) with the subtype `massmail:Recipient` (`mailingId`, `line`,
+//! message as `original`, its recipients as `to`, `cc` and `bcc` (blind copies are never written
+//! into the message; `mail` builds the envelope from the three lists and checks To and Cc against
+//! the message), `campaign` the mailing's id and `campaignKey` the line, without copy in the sent
+//! folder and without archive). The message carries the time of the portion as `Date` and a
+//! `Message-ID` of the mailing, the start of the preparation and the line, so a mailing prepared
+//! again gets new message ids) with the subtype `massmail:Recipient` (`mailingId`, `line`,
 //! `values`: only the columns the mail uses, `partsHash`, `warnings`). A row marked in the skip
 //! column, and a row whose mail cannot be built (`error`), get a placeholder mail without
 //! recipients and content that is never handed over. The last portion attaches
@@ -133,6 +137,7 @@ struct RowDone {
 }
 
 /// One row: the mail at `mail` and the subtype for it.
+#[allow(clippy::too_many_arguments)]
 fn compose_row(
     host: &dyn Host,
     m: &Loaded,
@@ -140,6 +145,7 @@ fn compose_row(
     inp: &entry::Inputs,
     sender: &str,
     cols: &[String],
+    run: &str,
     r: &ListRow,
 ) -> Result<RowDone, String> {
     let key = r.line.to_string();
@@ -149,19 +155,22 @@ fn compose_row(
         .collect();
     let mut rec =
         json!({ "mailingId": m.id, "line": r.line, "values": Value::Object(values).to_string() });
-    let base = json!({ "mailbox": m.mailbox, "campaign": m.id, "campaignKey": key, "archive": false, "sentCopy": false });
-    let mut params = base.clone();
+    let mut params = json!({ "mailbox": m.mailbox, "campaign": m.id, "campaignKey": key, "archive": false, "sentCopy": false });
     let (mut failed, mut hash, mut bytes) = (false, String::new(), 0usize);
     if r.skipped {
         rec["skipped"] = json!("column");
     } else {
         match entry::build(host, m, t, inp, &r.row, &key) {
             Ok(e) => {
-                let id = format!("massmail.{}.{}@{}", m.id, r.line, domain(sender));
+                let id = format!("massmail.{}.{run}.{}@{}", m.id, r.line, domain(sender));
                 match entry::original(&e, m, sender, host.now().timestamp(), &id) {
                     Ok(original) => {
                         bytes = original.len();
                         params["original"] = json!(host.put_upload_as_system(&original)?);
+                        // the envelope: To and Cc as in the message, blind copies only here
+                        params["to"] = json!(e.to);
+                        params["cc"] = json!(e.cc);
+                        params["bcc"] = json!(e.bcc);
                         rec["partsHash"] = json!(e.parts_hash);
                         hash = e.parts_hash.clone();
                         if !e.warnings.is_empty() {
@@ -255,13 +264,19 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
         Some(i) => i,
         None => mailing::input_fingerprint(host, &m)?,
     };
+    // the preparation's mark in the message ids: a mailing prepared again gets new ones
+    let run: String = attr_str(&p, "since")
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
     let mut ops = Vec::new();
     let (mut errors, mut skipped) = (attr_u64(&p, "errorRows"), attr_u64(&p, "skippedRows"));
     let mut digest = attr_str(&p, "digest").unwrap_or_default();
     let mut bytes = 0usize;
     let mut at = done;
     while at < total && at < done + PORTION_ROWS && (at == done || bytes < PORTION_BYTES) {
-        let r = compose_row(host, &m, &t, &inp, &sender, &cols, &rows[at])?;
+        let r = compose_row(host, &m, &t, &inp, &sender, &cols, &run, &rows[at])?;
         ops.push(r.attach);
         errors += u64::from(r.error);
         skipped += u64::from(r.skipped);

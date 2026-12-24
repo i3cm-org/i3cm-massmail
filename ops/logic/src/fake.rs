@@ -20,6 +20,8 @@
 //! - **Jobs:** [`Fake::run`] runs an operation as one order of the kernel: when it fails, or any
 //!   order or call in it failed, everything it wrote is undone.
 //! - **mail:** `compose` (a mail with `campaign`, `campaignKey`, the unique `campaignSlot`, the
+//!   envelope from `to`, `cc` and `bcc` kept as `envelope`; `mail.header_mismatch` when `to` or `cc`
+//!   differ from the To or Cc of the original; the
 //!   original as content, linked to its `mail:Campaign`, created with the first mail),
 //!   `pauseCampaign`, `resumeCampaign`, `cancelCampaign` (in sections of [`Fake::cancel_section`]
 //!   mails: the order to send is withdrawn and the mail stays in the send window), `deleteCampaign`
@@ -58,6 +60,33 @@ pub(crate) const MAIL_CARRIER: &str = "mail:system";
 pub(crate) const MAIL_ROOM: &str = "r-mail";
 /// The module room.
 pub(crate) const MODULE_ROOM: &str = "r1";
+/// The addresses of a header of a message, in lower case (folded lines joined).
+pub(crate) fn header_addresses(message: &str, name: &str) -> Vec<String> {
+    let head = message
+        .split("\r\n\r\n")
+        .next()
+        .unwrap_or_default()
+        .replace("\r\n ", " ")
+        .replace("\r\n\t", " ");
+    let prefix = format!("{}:", name.to_ascii_lowercase());
+    head.split("\r\n")
+        .filter(|l| l.to_ascii_lowercase().starts_with(&prefix))
+        .flat_map(|l| {
+            l[prefix.len()..]
+                .split(',')
+                .map(|a| {
+                    let a = a.trim();
+                    match (a.rfind('<'), a.rfind('>')) {
+                        (Some(i), Some(j)) if i < j => a[i + 1..j].to_lowercase(),
+                        _ => a.to_lowercase(),
+                    }
+                })
+                .filter(|a| !a.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Cancelled mails `deleteCampaign` releases per call.
 pub const RELEASE_SECTION: usize = 50;
 
@@ -1297,9 +1326,41 @@ impl Fake {
                 r["c"].as_str().unwrap().to_string()
             }
         };
+        let list = |k: &str| -> Vec<String> {
+            p.get(k)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_lowercase)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let (to, cc, bcc) = (list("to"), list("cc"), list("bcc"));
+        if let Some(t) = p.get("original").and_then(Value::as_str) {
+            let bytes = self.k.borrow().uploads.get(t).cloned().unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            for (name, given) in [("To", &to), ("Cc", &cc)] {
+                let mut have = header_addresses(&text, name);
+                have.sort();
+                let mut want = given.clone();
+                want.sort();
+                if have != want {
+                    return Err(kerr(
+                        "mail.header_mismatch",
+                        422,
+                        "the recipients differ from the headers of the original",
+                        json!({ "header": name, "given": want, "original": have }),
+                    ));
+                }
+            }
+        }
+        let envelope: Vec<String> = to.iter().chain(&cc).chain(&bcc).cloned().collect();
         let mut ops = vec![
             json!({ "op": "create", "ref": "m", "room": MAIL_ROOM, "types": { MAIL: {
-                "campaign": campaign, "campaignKey": key, "campaignSlot": slot, "title": "(no subject)" } } }),
+                "campaign": campaign, "campaignKey": key, "campaignSlot": slot, "title": "(no subject)",
+                "envelope": envelope } } }),
             json!({ "op": "link", "reference": "mail:Mail.campaignRef", "from": "m", "to": c }),
         ];
         if let Some(t) = p.get("original").and_then(Value::as_str) {
