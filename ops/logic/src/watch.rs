@@ -12,9 +12,13 @@
 //! Each mailing is read afresh and written in an order of its own. The run lists the mailings
 //! that are not frozen, page by page, and works them oldest first (by the time of the subtype it
 //! found them by). It writes at most [`MAX_PER_RUN`] of them (or `max`, if smaller) and reads on
-//! only while [`BUDGET_MS`] have not passed since it started; the others wait for the next run. More than
-//! [`MAX_LISTED`] open mailings of one kind are an error (`massmail.too_many_open`), not an empty
-//! list. Answers `{visited, closed, frozen, tasks, left}`.
+//! only while [`BUDGET_MS`] have not passed since it started; the others wait for the next run.
+//! More than [`MAX_LISTED`] open mailings of one kind are an error (`massmail.too_many_open`), not
+//! an empty
+//! list. Only mailings that may have work are visited ([`wants_visit`], decided from the listed
+//! view). A confirmed mailing that cannot be frozen (a failure or open work of another module on
+//! it, filter `freezable`) is skipped and counted as `unfreezable`. Answers `{visited, closed,
+//! frozen, tasks, left, unfreezable}`.
 
 use serde_json::{Value, json};
 
@@ -56,7 +60,7 @@ fn listed(host: &dyn Host, t: &str, out: &mut Vec<(String, String)>) -> Result<(
                 json!({ "type": t, "max": MAX_LISTED, "hint": "close or delete old mailings" }),
             ));
         }
-        for v in &list {
+        for v in list.iter().filter(|v| wants_visit(v)) {
             let at = part(v, t)
                 .and_then(|a| attr_str(a, "at").or_else(|| attr_str(a, "since")))
                 .unwrap_or_default();
@@ -65,6 +69,41 @@ fn listed(host: &dyn Host, t: &str, out: &mut Vec<(String, String)>) -> Result<(
         match next {
             Some(nx) if !list.is_empty() => after = Some(nx),
             _ => return Ok(()),
+        }
+    }
+}
+
+/// Whether a mailing as listed may have work for `watch`: one sending (its mails may be out), a
+/// closed one confirmed (to freeze) or whose task is not in step, a checked one (the fingerprint
+/// of its inputs is read on the visit), and any other not approved whose task is not in step.
+fn wants_visit(view: &Value) -> bool {
+    if view.get("frozen").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let id = id_of(view);
+    let out_of_step = |s: State| !task::plan(&id, view, task::wanted(view, s).as_ref()).is_empty();
+    match state::state(view, None) {
+        State::Sending | State::Checked | State::CheckedWithErrors => true,
+        State::Closed => task::confirmed(view) || out_of_step(State::Closed),
+        s if !s.approved() => out_of_step(s),
+        _ => false,
+    }
+}
+
+/// The confirmed closed mailings nothing keeps from freezing (filter `freezable`).
+fn freezable(host: &dyn Host) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut after: Option<String> = None;
+    loop {
+        let mut f = json!({ "where": "@massmail:freezable", "limit": 200 });
+        if let Some(a) = &after {
+            f["after"] = json!(a);
+        }
+        let (list, next) = items(&host.query_as_system(CLOSED, &f)?);
+        out.extend(list.iter().map(id_of));
+        match next {
+            Some(nx) if !list.is_empty() && out.len() <= MAX_LISTED => after = Some(nx),
+            _ => return Ok(out),
         }
     }
 }
@@ -87,6 +126,8 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let mut seen = std::collections::BTreeSet::new();
     found.retain(|(_, id)| seen.insert(id.clone()));
     let (mut visited, mut closed, mut frozen_n, mut tasks) = (0u64, 0u64, 0u64, 0u64);
+    let mut unfreezable = 0u64;
+    let mut can_freeze: Option<std::collections::BTreeSet<String>> = None;
     for (_, id) in &found {
         if (closed + frozen_n + tasks) as usize >= max
             || (host.now() - start).num_milliseconds() >= BUDGET_MS
@@ -112,16 +153,32 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
             // closed mailings: the closing task, then the freeze
             State::Closed => {
                 if task::confirmed(&view) {
-                    let mut ops = Vec::new();
+                    let version = crate::mailing::version_of(&view);
                     if task::held(&view).is_some_and(|(a, _)| task::is_own(&a)) {
-                        ops.extend(task::detach_ops(id, &view));
+                        // a task left over: detached first, frozen at the next run
+                        crate::mailing::order_expecting(
+                            host,
+                            id,
+                            &version,
+                            task::detach_ops(id, &view),
+                        )?;
+                        tasks += 1;
+                        continue;
                     }
-                    ops.push(json!({ "op": "freeze", "id": id }));
+                    if can_freeze.is_none() {
+                        can_freeze = Some(freezable(host)?);
+                    }
+                    // something of another kind on it (a failure, open work of another module)
+                    // keeps it from freezing: skipped, so that the others go on
+                    if !can_freeze.as_ref().is_some_and(|f| f.contains(id)) {
+                        unfreezable += 1;
+                        continue;
+                    }
                     crate::mailing::order_expecting(
                         host,
                         id,
-                        &crate::mailing::version_of(&view),
-                        ops,
+                        &version,
+                        vec![json!({ "op": "freeze", "id": id })],
                     )?;
                     frozen_n += 1;
                 } else if task::sync(host, id)? {
@@ -135,6 +192,6 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     let left = found.len() as u64 - visited;
     Ok(
-        json!({ "visited": visited, "closed": closed, "frozen": frozen_n, "tasks": tasks, "left": left }),
+        json!({ "visited": visited, "closed": closed, "frozen": frozen_n, "tasks": tasks, "left": left, "unfreezable": unfreezable }),
     )
 }

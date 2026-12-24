@@ -93,6 +93,12 @@ pub const RELEASE_SECTION: usize = 50;
 /// Types that refuse a freeze while attached.
 const NO_FREEZE: [&str; 4] = [PREPARING, DISCARDING, HANDOVER, STOPPING];
 
+/// Whether a type refuses the freeze of its object: the work types and every failure type
+/// (`<Type>Failure`, which the kernel declares `@noFreeze`).
+pub(crate) fn no_freeze(t: &str) -> bool {
+    NO_FREEZE.contains(&t) || t.ends_with("Failure")
+}
+
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Obj {
     pub room: String,
@@ -1176,7 +1182,7 @@ impl Fake {
             }
             "freeze" => {
                 let o = self.writable(&id)?;
-                if let Some(t) = NO_FREEZE.iter().find(|t| o.parts.contains_key(**t)) {
+                if let Some(t) = o.parts.keys().find(|t| no_freeze(t)) {
                     return Err(kerr(
                         "object.no_freeze",
                         409,
@@ -1234,6 +1240,10 @@ impl Fake {
                     a.extend(p.clone());
                 }
                 a.insert("_frozen".into(), json!(o.frozen));
+                a.insert(
+                    "_freezable".into(),
+                    json!(!o.parts.keys().any(|t| no_freeze(t))),
+                );
                 matches(&w, &a)
             })
             .map(|(id, o)| object_view(id, o))

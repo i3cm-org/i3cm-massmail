@@ -1056,7 +1056,8 @@ fn watch_pages_through_more_mailings_than_one_page() {
     });
     handing_over(&h, 2100);
     let r = h.run_as_system("watch", &json!({})).unwrap();
-    assert_eq!(r["visited"], json!(2101));
+    // mailings being handed over have no work for watch: listed, not visited
+    assert_eq!(r["visited"], json!(1));
     assert_eq!(r["left"], json!(0));
     assert_eq!(r["tasks"], json!(1));
     assert_eq!(task_of(&h, &id).unwrap().0, "approve");
@@ -1092,12 +1093,14 @@ fn watch_works_the_oldest_first_and_leaves_frozen_ones_out() {
 #[test]
 fn watch_stops_when_its_time_is_up() {
     let h = Fake::new();
-    handing_over(&h, 50);
+    for _ in 0..20 {
+        prepared(&h, &mailing_params(), &list_of(1));
+    }
     *h.tick.borrow_mut() = 1000;
     let r = h.run_as_system("watch", &json!({})).unwrap();
     let visited = r["visited"].as_u64().unwrap();
     assert!(visited > 0 && visited < 10, "{r}");
-    assert_eq!(r["left"].as_u64().unwrap(), 50 - visited);
+    assert_eq!(r["left"].as_u64().unwrap(), 20 - visited);
 }
 
 #[test]
@@ -1687,4 +1690,46 @@ fn a_mailbox_unlinked_from_a_checked_mailing_makes_it_changed() {
         .unwrap();
     assert_eq!(state_of(&h, &id), "changed");
     assert_eq!(task_of(&h, &id).unwrap().0, "prepare_again");
+}
+
+/// A mailing sent and closed, not yet confirmed.
+fn closed_mailing(h: &Fake) -> String {
+    let id = prepared(h, &mailing_params(), &list_of(2));
+    approve(h, &id, 2).unwrap();
+    hand_over_all(h, &id);
+    h.send_all(&[]);
+    h.run_as_system("watch", &json!({})).unwrap();
+    h.as_("acct-author");
+    assert!(h.carries(&id, CLOSED));
+    id
+}
+
+#[test]
+fn a_mailing_that_cannot_be_frozen_does_not_stop_the_others() {
+    let h = Fake::new();
+    let stuck = closed_mailing(&h);
+    let fine = closed_mailing(&h);
+    for id in [&stuck, &fine] {
+        h.run("confirmClose", &json!({ "id": id })).unwrap();
+    }
+    h.edit(&stuck, |o| {
+        o.parts.insert(
+            PREPARING_FAILURE.into(),
+            json!({ "error": "x" }).as_object().cloned().unwrap(),
+        );
+    });
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["frozen"], 1);
+    assert_eq!(r["unfreezable"], 1);
+    assert!(h.view(&fine).unwrap()["frozen"] == json!(true));
+    assert!(h.view(&stuck).unwrap()["frozen"] == json!(false));
+}
+
+#[test]
+fn watch_visits_only_mailings_with_work() {
+    let h = Fake::new();
+    closed_mailing(&h);
+    // closed, its task in step, not confirmed: nothing to do
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["visited"], 0);
 }

@@ -91,12 +91,15 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["keeper"] }
  * wait for a retry or failed for good when the drone locks from them): `readyToPrepare`
  * (preparations without an error of their list), `readyToDiscard`, `readyToHandOver` and
  * `readyToCancel` (stops with `final`). `ownTasks`: tasks with a role of this module.
+ * `freezable`: confirmed closed mailings that nothing keeps from freezing (no failure or open
+ * work of any module on them), for the schedule `watch`.
  */
 export const filters: Record<string, FilterDef> = {
   readyToPrepare: { type: "massmail:Preparing", where: "listError.empty()" },
   readyToDiscard: { type: "massmail:Discarding", where: "then.exists()" },
   readyToHandOver: { type: "massmail:HandOver", where: "since.exists()" },
   readyToCancel: { type: "massmail:Stopping", where: "final = true" },
+  freezable: { type: "massmail:Closed", where: "_freezable = true and _frozen = false and closedAt.exists()" },
   ownTasks: { type: "tasks:Task", where: "role = 'massmail:approver' or role = 'massmail:author'" },
 };
 
