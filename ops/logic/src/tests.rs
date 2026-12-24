@@ -445,6 +445,27 @@ fn only_a_person_starts_approve_and_no_module_code() {
 }
 
 #[test]
+fn the_carrier_reads_the_failures_of_the_work() {
+    let module =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../i3cm/module.ts"))
+            .unwrap();
+    let keeper = &module[module.find("name: \"keeper\"").unwrap()..];
+    let keeper = &keeper[..keeper.find("] },").unwrap()];
+    let read = keeper
+        .lines()
+        .find(|l| l.contains("art: [\"read\"]") && l.contains("massmail:"))
+        .unwrap();
+    for t in [
+        PREPARING_FAILURE,
+        DISCARDING_FAILURE,
+        HANDOVER_FAILURE,
+        STOPPING_FAILURE,
+    ] {
+        assert!(read.contains(&format!("\"{t}\"")), "{t}");
+    }
+}
+
+#[test]
 fn approve_needs_a_person_the_count_and_four_eyes() {
     let h = Fake::new();
     let mut p = mailing_params();

@@ -69,15 +69,16 @@ export const profiles: Profile[] = [
   { name: "handover", assign: "account", rights: [
     { sign: "+", art: ["read", "write"], types: ["massmail:HandOver", "massmail:Stopping"], room: "massmail" } ] },
   /**
-   * Only for the module's carrier `system`: writes the state, the links of the lists, the
-   * progress, the part `massmail:Recipient` of the mails and their order to send, and the tasks of
+   * Only for the module's carrier `system`: reads the failures of the work (so that the state of a
+   * mailing shows a failed preparation to the module as well), writes the state, the links of the
+   * lists, the progress, the part `massmail:Recipient` of the mails and their order to send, and the tasks of
    * mailings, after the checks of the operations. Reads mailboxes, campaigns, send logs, accounts
    * of persons and carriers in the room `root`, and makes mails through `mail:compose`.
    */
   { name: "keeper", assign: "account",
     selfService: "only the carrier system holds this profile; module code writes with it after its own checks", rights: [
     { sign: "+", art: ["read", "write", "delete", "freeze"], types: ["massmail:Mailing", "massmail:RecipientList"], room: "massmail" },
-    { sign: "+", art: ["read"], types: ["massmail:Letterhead", "massmail:Asset", "massmail:Approval"], room: "massmail" },
+    { sign: "+", art: ["read"], types: ["massmail:Letterhead", "massmail:Asset", "massmail:Approval", "massmail:PreparingFailure", "massmail:DiscardingFailure", "massmail:HandOverFailure", "massmail:StoppingFailure"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Progress", "massmail:Delivery", "massmail:Preparing", "massmail:Prepared", "massmail:Discarding", "massmail:Approved", "massmail:HandOver", "massmail:Stopping", "massmail:Closed"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["tasks:Task"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Recipient", "mail:Mail", "mail:SendOrder"], room: "root" },
