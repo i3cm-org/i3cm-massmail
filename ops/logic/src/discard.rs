@@ -1,0 +1,146 @@
+//! Discarding the prepared mails of a mailing: back to a draft, prepared anew, or deleted.
+//!
+//! `discard {id, then}` (or the author attaching `massmail:Discarding` with `then` directly)
+//! starts it; the operations drone calls `stepDiscard` until `more` is false. The steps, each
+//! repeatable, go by `Discarding.phase`:
+//!
+//! 1. `cancel`: `mail:cancelCampaign` until it answers `more: false` (nothing of an unapproved
+//!    mailing is queued, so this is one call as a rule);
+//! 2. `mails`: the mails of the mailing (those carrying `massmail:Recipient`) are deleted, a
+//!    portion of [`PORTION`] per call;
+//! 3. `campaign`: `mail:deleteCampaign` until it answers `more: false`;
+//! 4. then `Prepared` and `Discarding` are detached, and `then` is done: `draft` leaves a draft,
+//!    `prepare` attaches `Preparing`, `delete` deletes the mailing (its list and progress go with
+//!    it, see the hook `onDeleted`).
+//!
+//! An approved mailing is never discarded (`massmail.approved`).
+
+use serde_json::{Value, json};
+
+use crate::mailing::{self, order_expecting, progress_ops, version_of};
+use crate::prepare::{fresh, may_work};
+use crate::state::{self, State};
+use crate::*;
+
+/// Mails deleted per call.
+pub const PORTION: usize = 25;
+
+const THEN: [&str; 3] = ["draft", "prepare", "delete"];
+
+/// `discard {id, then?}`: by a writer of the mailing; `then` is `draft` (default), `prepare` or
+/// `delete`. Stops a running preparation. Refused for an approved mailing (`massmail.approved`);
+/// a mailing already being discarded answers as it is. Answers `{mailing, state}`.
+pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = id_param(params, "give the id of the mailing")?;
+    let then = str_param(params, "then").unwrap_or_else(|| "draft".into());
+    if !THEN.contains(&then.as_str()) {
+        return Err(bad("then", "then is draft, prepare or delete", "give then draft, prepare or delete"));
+    }
+    let m = mailing::load(host, &id, false)?;
+    if !host.may(&m.id, &format!("write@{MAILING}"))? {
+        return Err(mailing::denied(&m.id));
+    }
+    let s = state::state(&m.view, None);
+    if s.approved() {
+        return Err(error(
+            "massmail.approved",
+            "an approved mailing is not discarded",
+            json!({ "id": m.id, "hint": "stop it with stop and final true" }),
+        ));
+    }
+    if matches!(s, State::Discarding | State::DiscardFailed) {
+        return Ok(json!({ "mailing": m.id, "state": s.key() }));
+    }
+    let mut ops = Vec::new();
+    if has(&m.view, PREPARING) {
+        ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
+    }
+    ops.push(json!({ "op": "attach", "id": m.id, "type": DISCARDING, "values": {
+        "then": then, "since": stamp(host.now()), "phase": "cancel", "tx": "", "portion": 0 } }));
+    host.order_as_system(&Value::Array(ops))?;
+    Ok(json!({ "mailing": m.id, "state": State::Discarding.key() }))
+}
+
+/// `stepDiscard {id, tx?, portion?}`: the next step of discarding, by the operations drone
+/// (profile `preparer`) or by a writer of the mailing. Answers `{more, tx: "", phase}`.
+pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let id = id_param(params, "give the id of the mailing")?;
+    if !may_work(host, &id, DISCARDING)? {
+        return Err(mailing::not_a_mailing(&id));
+    }
+    let view = host
+        .get_as_system(&id)
+        .map_err(|_| mailing::not_a_mailing(&id))?;
+    let Some(d) = part(&view, DISCARDING).cloned() else {
+        return Ok(json!({ "more": false, "tx": "" }));
+    };
+    if crate::prepare::repeated(params, &d) {
+        return Ok(json!({ "more": true, "tx": "", "repeated": true, "portion": params["portion"], "phase": attr_str(&d, "phase") }));
+    }
+    let version = version_of(&view);
+    let m = mailing::from_view(host, view, true)?;
+    let campaign = json!({ "mailbox": m.mailbox, "campaign": m.id });
+    let mut phase = attr_str(&d, "phase").unwrap_or_else(|| "cancel".into());
+    let portion = attr_u64(&d, "portion") + 1;
+    let base = crate::prepare::run_base(params, &d);
+    let n = portion - base;
+    let set_phase = |phase: &str| {
+        json!({ "op": "update", "id": m.id, "types": { DISCARDING: { "phase": phase, "portion": portion, "runBase": base, "tx": "" } } })
+    };
+    if phase == "cancel" {
+        let r = host.call_as_system("mail:cancelCampaign", &campaign)?;
+        if r.get("more").and_then(Value::as_bool) == Some(true) {
+            order_expecting(host, &m.id, &version, vec![set_phase("cancel")])?;
+            return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "cancel" }));
+        }
+        phase = "mails".into();
+    }
+    if phase == "mails" {
+        let found = host.query_as_system(
+            RECIPIENT,
+            &json!({ "where": format!("mailingId = '{}'", m.id), "limit": PORTION }),
+        )?;
+        let (list, _) = items(&found);
+        if !list.is_empty() {
+            let mut ops: Vec<Value> = list
+                .iter()
+                .map(|v| json!({ "op": "delete", "id": id_of(v) }))
+                .collect();
+            ops.push(set_phase("mails"));
+            let done = progress_done(host, &m.id)? + list.len() as u64;
+            ops.extend(progress_ops(host, &m, "discard", done, 0)?);
+            order_expecting(host, &m.id, &version, ops)?;
+            return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "mails" }));
+        }
+        phase = "campaign".into();
+    }
+    if phase == "campaign" {
+        let r = host.call_as_system("mail:deleteCampaign", &campaign)?;
+        if r.get("more").and_then(Value::as_bool) == Some(true) {
+            order_expecting(host, &m.id, &version, vec![set_phase("campaign")])?;
+            return Ok(json!({ "more": true, "tx": "", "portion": n, "phase": "campaign" }));
+        }
+    }
+    let then = attr_str(&d, "then").unwrap_or_else(|| "draft".into());
+    let mut ops = Vec::new();
+    if has(&m.view, PREPARED) {
+        ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARED }));
+    }
+    ops.push(json!({ "op": "detach", "id": m.id, "type": DISCARDING }));
+    match then.as_str() {
+        "prepare" if m.list.is_some() => {
+            ops.push(json!({ "op": "attach", "id": m.id, "type": PREPARING, "values": fresh(host) }));
+        }
+        "delete" => ops = vec![json!({ "op": "delete", "id": m.id })],
+        _ => {}
+    }
+    order_expecting(host, &m.id, &version, ops)?;
+    Ok(json!({ "more": false, "tx": "", "portion": n, "phase": "done", "then": then }))
+}
+
+fn progress_done(host: &dyn Host, id: &str) -> Result<u64, String> {
+    Ok(mailing::progress_of(host, id)?
+        .and_then(|p| part(&p, PROGRESS).cloned())
+        .filter(|a| attr_str(a, "job").as_deref() == Some("discard"))
+        .map_or(0, |a| attr_u64(&a, "done")))
+}
