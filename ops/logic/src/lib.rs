@@ -10,12 +10,14 @@
 //!    person by hand) calls `stepPrepare` portion by portion: every row becomes one mail of the
 //!    module `mail`, built here as a finished message and created with `mail:compose` in the
 //!    mailbox of the mailing (campaign = the mailing's id, campaign key = the line), carrying the
-//!    subtype `massmail:Recipient`. A row that cannot be built becomes a placeholder mail without
-//!    recipients, marked with its error. The last portion attaches `massmail:Prepared` with the
-//!    numbers and the fingerprint and detaches `Preparing`.
+//!    subtype `massmail:Recipient`. A row left out by the skip column, and a row that cannot be
+//!    built, becomes no mail but a `massmail:Row` of the mailing (with the reason or the error).
+//!    The last portion attaches `massmail:Prepared` with the numbers and the fingerprint and
+//!    detaches `Preparing`. The author may leave out a row (`skip`) or take one in again
+//!    (`unskip`) while the mailing is prepared and not approved.
 //! 2. A person approves (`approve`): a `massmail:Approval` in the caller's identity; the module
 //!    attaches `massmail:Approved` and `massmail:HandOver`.
-//! 3. The drone calls `stepHandOver` portion by portion: every valid, not skipped mail gets the
+//! 3. The drone calls `stepHandOver` portion by portion: every mail gets the
 //!    order `mail:SendOrder`. From then on sending belongs to `mail`.
 //! 4. `massmail:Stopping` (attached by `stop` or directly) pauses the campaign at `mail`;
 //!    detaching it resumes. With `final` the drone cancels the campaign in sections
@@ -41,6 +43,7 @@ pub mod hooks;
 pub mod mailing;
 pub mod prepare;
 pub mod recipients;
+pub mod rows;
 pub mod state;
 pub mod stop;
 pub mod task;
@@ -63,6 +66,8 @@ pub const HANDOVER: &str = "massmail:HandOver";
 pub const STOPPING: &str = "massmail:Stopping";
 pub const CLOSED: &str = "massmail:Closed";
 pub const RECIPIENT: &str = "massmail:Recipient";
+/// A row of the list that became no mail (left out, or its mail could not be built).
+pub const ROW: &str = "massmail:Row";
 /// Rows of 0.3.0 and earlier: kept for frozen mailings only.
 pub const DELIVERY: &str = "massmail:Delivery";
 
@@ -82,6 +87,7 @@ pub const CAMPAIGN: &str = "mail:Campaign";
 pub const LINK_APPROVAL: &str = "massmail:Approval.mailing";
 pub const LINK_APPROVED: &str = "massmail:Approved.approval";
 pub const LINK_LIST: &str = "massmail:Mailing.list";
+pub const LINK_ROW: &str = "massmail:Row.mailing";
 
 /// The module's own room, where mailings are created unless a room is given.
 pub const ROOM: &str = "massmail";
@@ -108,6 +114,8 @@ pub fn operation(name: &str) -> Option<Op> {
         "resume" => stop::resume,
         "stepCancel" => stop::step_cancel,
         "confirmClose" => task::confirm_close,
+        "skip" => rows::skip,
+        "unskip" => rows::unskip,
         "watch" => watch::watch,
         "upgradeStock" => upgrade::upgrade_stock,
         "checkMailing" => hooks::check_mailing,
@@ -171,6 +179,8 @@ pub trait Host {
     fn generator(&self, request: &Value) -> Result<Value, String>;
     /// The caller's account.
     fn me(&self) -> String;
+    /// The account of this module's carrier `system`.
+    fn carrier(&self) -> Result<String, String>;
     /// Whether the caller is this module's carrier `system`.
     fn is_system(&self) -> Result<bool, String>;
     /// The rooms of this module as `{name: id}`.
@@ -207,6 +217,8 @@ pub fn status(id: &str) -> u16 {
         | "massmail.too_many_open"
         | "massmail.not_closed"
         | "massmail.campaign_open"
+        | "massmail.key_taken"
+        | "massmail.not_checked"
         | "massmail.not_stoppable"
         | "massmail.approval_mismatch"
         | "massmail.upgrade_pending" => 409,

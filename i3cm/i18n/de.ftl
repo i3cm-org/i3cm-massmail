@@ -43,6 +43,8 @@ massmail-Closed-reason-sent = Alle Mails versandt
 massmail-Closed-reason-ended = Beendet
 massmail-Recipient-name = Zeile { $line } einer Serienmail
 massmail-Recipient-description = Die Zeile der Liste, aus der eine Mail entstand
+massmail-Row-name = Zeile { $line } einer Serienmail ohne Mail
+massmail-Row-description = Eine Zeile der Liste, aus der keine Mail entstand: ausgelassen, oder die Mail ließ sich nicht bauen
 
 ## Attributes of older versions
 massmail-Mailing-status-draft = Entwurf

@@ -27,10 +27,10 @@ export const profiles: Profile[] = [
    * their failures, the progress and the tasks of mailings below the module room.
    */
   { name: "reader", assign: "person", rights: [
-    { sign: "+", art: ["read"], types: ["massmail:Mailing", "massmail:RecipientList", "massmail:Letterhead", "massmail:Asset", "massmail:Approval", "massmail:Progress", "massmail:Delivery", "massmail:Recipient", "tasks:Task", "massmail:Preparing", "massmail:Prepared", "massmail:Discarding", "massmail:Approved", "massmail:HandOver", "massmail:Stopping", "massmail:Closed", "massmail:PreparingFailure", "massmail:DiscardingFailure", "massmail:HandOverFailure", "massmail:StoppingFailure"], room: "massmail" } ] },
+    { sign: "+", art: ["read"], types: ["massmail:Mailing", "massmail:RecipientList", "massmail:Letterhead", "massmail:Asset", "massmail:Approval", "massmail:Progress", "massmail:Delivery", "massmail:Recipient", "massmail:Row", "tasks:Task", "massmail:Preparing", "massmail:Prepared", "massmail:Discarding", "massmail:Approved", "massmail:HandOver", "massmail:Stopping", "massmail:Closed", "massmail:PreparingFailure", "massmail:DiscardingFailure", "massmail:HandOverFailure", "massmail:StoppingFailure"], room: "massmail" } ] },
   /**
-   * Writes mailings, letterheads and their assets, takes lists in, prepares, previews and
-   * discards. Stops and resumes mailings. Does not approve. The responsible role of the tasks
+   * Writes mailings, letterheads and their assets, takes lists in, prepares, previews, leaves rows
+   * out and takes them in again (`skip`, `unskip`), and discards. Stops and resumes mailings. Does not approve. The responsible role of the tasks
    * `fix_list`, `fix_rows`, `prepare_again` and `closed`. Needs `mail:mailboxUser` (read on the
    * mailbox) as well.
    */
@@ -70,17 +70,20 @@ export const profiles: Profile[] = [
   /**
    * Only for the module's carrier `system`: reads the failures of the work (so that the state of a
    * mailing shows a failed preparation to the module as well), writes the state, the links of the
-   * lists, the progress, the part `massmail:Recipient` of the mails and their order to send, and the tasks of
-   * mailings, after the checks of the operations. Reads mailboxes, campaigns, send logs, accounts
+   * lists, the progress, the rows without a mail (`massmail:Row`), the part `massmail:Recipient` of
+   * the mails and their order to send, and the tasks of mailings, after the checks of the
+   * operations. Holds the marker `create@mail:CampaignWrite` where the mails lie, so that `mail`
+   * lets it write the unsent mails of its campaigns. Reads mailboxes, campaigns, send logs, accounts
    * of persons and carriers in the room `root`, and makes mails through `mail:compose`.
    */
   { name: "keeper", assign: "account",
     selfService: "only the carrier system holds this profile; module code writes with it after its own checks", rights: [
     { sign: "+", art: ["read", "write", "delete", "freeze"], types: ["massmail:Mailing", "massmail:RecipientList"], room: "massmail" },
     { sign: "+", art: ["read"], types: ["massmail:Letterhead", "massmail:Asset", "massmail:Approval", "massmail:PreparingFailure", "massmail:DiscardingFailure", "massmail:HandOverFailure", "massmail:StoppingFailure"], room: "massmail" },
-    { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Progress", "massmail:Delivery", "massmail:Preparing", "massmail:Prepared", "massmail:Discarding", "massmail:Approved", "massmail:HandOver", "massmail:Stopping", "massmail:Closed"], room: "massmail" },
+    { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Progress", "massmail:Delivery", "massmail:Row", "massmail:Preparing", "massmail:Prepared", "massmail:Discarding", "massmail:Approved", "massmail:HandOver", "massmail:Stopping", "massmail:Closed"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["tasks:Task"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Recipient", "mail:Mail", "mail:SendOrder"], room: "root" },
+    { sign: "+", art: ["create"], types: ["mail:CampaignWrite"], room: "root" },
     { sign: "+", art: ["read"], types: ["mail:Mailbox", "mail:Campaign", "mail:SendLog", "base:PersonAccount", "base:Carrier"], room: "root" } ] },
 ];
 
@@ -112,6 +115,7 @@ export const filters: Record<string, FilterDef> = {
  * - `discard`, `stepDiscard`: removing prepared mails again;
  * - `approve`, `stepHandOver`, `failStep`: the approval of a person and the hand-over to `mail`;
  * - `stop`, `resume`, `stepCancel`: pausing, resuming and ending at `mail`;
+ * - `skip`, `unskip`: a row of a prepared mailing left out, or taken in again;
  * - `confirmClose`: the author confirms the closing task of a closed mailing;
  * - `watch`: the hourly schedule; `upgradeStock`: the lifecycle hook of an upgrade;
  * - the operations of the hooks below (`hookOnly`).
@@ -136,6 +140,8 @@ export const operations: OperationDef[] = [
   { name: "resume", impersonates: ["system"] },
   { name: "stepCancel", impersonates: ["system"] },
   { name: "confirmClose", impersonates: ["system"] },
+  { name: "skip", impersonates: ["system"] },
+  { name: "unskip", impersonates: ["system"] },
   { name: "watch", impersonates: ["system"] },
   { name: "upgradeStock", impersonates: ["system"], hookOnly: true },
   { name: "renderBatch" },
@@ -160,7 +166,8 @@ export const schedules: ScheduleDef[] = [ { op: "watch", rrule: "FREQ=HOURLY" } 
  * - `checkMailing` (before): what a writer may change at a mailing in its state; the attributes
  *   of older versions are the module's; `fourEyes` stays on; no delete with prepared mails or once
  *   approved.
- * - `checkModuleOnly` (before): the subtypes of the state and the progress are the module's, but
+ * - `checkModuleOnly` (before): the subtypes of the state, the rows without a mail and the
+ *   progress are the module's, but
  *   a writer may detach `Preparing` and attach `Discarding`, and author and approver attach,
  *   detach and set `final` at `Stopping`.
  * - `checkRecipient` (before): `massmail:Recipient` is the module's; `mail:SendOrder` only by the
@@ -170,7 +177,8 @@ export const schedules: ScheduleDef[] = [ { op: "watch", rrule: "FREQ=HOURLY" } 
  * - `syncTask` (after): the task follows the state.
  * - `onStopping` (after): pauses or resumes the campaign at `mail`.
  * - `onDeleted` (after): a deleted mailing takes its list and progress with it.
- * - `checkTask`, `checkDeliveries` (transaction): the task fits the state; one mail per line.
+ * - `checkTask`, `checkDeliveries` (transaction): the task fits the state; one mail or row
+ *   without a mail per line, as many as the list has rows.
  * - `upgradeStock` (lifecycle `upgrade`): mailings of older versions into this form.
  */
 export const hooks: HookDef[] = [
@@ -218,6 +226,10 @@ export const hooks: HookDef[] = [
   { type: "massmail:Progress", on: "create", phase: "before", op: "checkModuleOnly" },
   { type: "massmail:Progress", on: "update", phase: "before", op: "checkModuleOnly" },
   { type: "massmail:Progress", on: "delete", phase: "before", op: "checkModuleOnly" },
+  { type: "massmail:Row", on: "create", phase: "before", op: "checkModuleOnly" },
+  { type: "massmail:Row", on: "update", phase: "before", op: "checkModuleOnly" },
+  { type: "massmail:Row", on: "delete", phase: "before", op: "checkModuleOnly" },
+  { type: "massmail:Row", phase: "transaction", on: ["create"], op: "checkDeliveries" },
   { type: "massmail:Stopping", on: "create", phase: "after", op: "onStopping" },
   { type: "massmail:Stopping", on: "delete", phase: "after", op: "onStopping" },
   { type: "massmail:Recipient", on: "create", phase: "before", op: "checkRecipient" },

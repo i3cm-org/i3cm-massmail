@@ -19,15 +19,23 @@
 //!   a job with the list of changed objects. Depth 16.
 //! - **Jobs:** [`Fake::run`] runs an operation as one order of the kernel: when it fails, or any
 //!   order or call in it failed, everything it wrote is undone.
-//! - **mail:** `compose` (a mail with `campaign`, `campaignKey`, the unique `campaignSlot`, the
-//!   envelope from `to`, `cc` and `bcc` kept as `envelope`; `mail.header_mismatch` when `to` or `cc`
-//!   differ from the To or Cc of the original; the
-//!   original as content, linked to its `mail:Campaign`, created with the first mail),
-//!   `pauseCampaign`, `resumeCampaign`, `cancelCampaign` (in sections of [`Fake::cancel_section`]
-//!   mails: the order to send is detached and the send log says `withdrawn`), `deleteCampaign`
-//!   (releases the mails of older versions still in the send window, `inWindow`, first, 50 per
-//!   call, answering `more`; then
-//!   `mail.campaign_in_use` while open mails of it exist) and the errors
+//! - **mail:** `compose` with a finished `original` (`{ticket, sha256}`; without it, with a
+//!   parameter that builds a message, without `key` next to `campaign` or with another SHA-256:
+//!   `mail.bad_params`): the mailing named as `campaign` must name the caller as its `dispatcher`
+//!   and the mailbox (`mail.campaign_not_released`); From must be the mailbox's sender address,
+//!   To and Cc the addresses of `to` and `cc`, and no Bcc header (`mail.header_mismatch`, `{header,
+//!   expected, got}`); a key stored before answers `existing`. The mail gets `campaign`,
+//!   `campaignKey`, the unique `campaignSlot`, `sendStatus` `draft`, the envelope as `envelope`
+//!   and the original as content, linked to its `mail:Campaign`, created with the first mail.
+//!   A mail of a campaign, unsent and not frozen, is written (update, content, link, unlink) only
+//!   with the marker `create@mail:CampaignWrite`, which the carrier holds unless a test takes it.
+//!   Objects of `massmail:Row` are part of their mailing: deleted and frozen with it.
+//! - **mail, campaigns:** `pauseCampaign`, `resumeCampaign`, `cancelCampaign` (in sections of
+//!   [`Fake::cancel_section`] mails: the order to send is detached and the send log says
+//!   `withdrawn`), `deleteCampaign` (releases the cancelled mails of older versions still in the
+//!   send window, `inWindow`, first, 50 per call, answering `more` while some are left; then
+//!   `mail.campaign_in_use` while open mails of it exist; with `probe: true` it only answers
+//!   `{releasable, open, sent, failed, more, deletable}`) and the errors
 //!   `mail.campaign_cancelled`, `mail.campaign_busy`, `mail.campaign_paused` (given with [`Fake::answer`]). [`Fake::send_all`] plays the sending
 //!   drone: every mail with `mail:SendOrder` whose campaign is not paused is sent.
 //! - **tasks:** one task per object (a second attach is `type.already_attached`), a status of
@@ -88,6 +96,20 @@ pub(crate) fn header_addresses(message: &str, name: &str) -> Vec<String> {
         })
         .collect()
 }
+
+/// Parameters of `mail:compose` that build a message; next to `original` they are refused.
+const COMPOSE_BUILD: [&str; 7] = [
+    "replyTo",
+    "fromName",
+    "subject",
+    "markdown",
+    "inReplyTo",
+    "references",
+    "attachments",
+];
+
+/// The marker right of a mailing module's carrier to write an unsent mail of a campaign.
+pub(crate) const CAMPAIGN_WRITE: &str = "create@mail:CampaignWrite";
 
 /// Cancelled mails `deleteCampaign` releases per call.
 pub const RELEASE_SECTION: usize = 50;
@@ -189,6 +211,7 @@ fn back_end(reference: &str) -> String {
         "massmail:Asset.mailing" | "massmail:Asset.letterhead" => "assets",
         "tasks:Task.assignees" => "assignedTasks",
         "mail:Mail.campaignRef" => "mails",
+        "massmail:Row.mailing" => "rowsWithoutMail",
         _ => "back",
     }
     .to_string()
@@ -522,10 +545,14 @@ impl Fake {
     }
 
     fn allowed(&self, account: &str, art: &str) -> bool {
-        if account == CARRIER || account == MAIL_CARRIER {
+        if account == MAIL_CARRIER {
             return true;
         }
         let d = self.denied.borrow();
+        if account == CARRIER {
+            // the carrier holds every right but those a test takes away by name
+            return !d.get(account).is_some_and(|set| set.contains(art));
+        }
         let Some(set) = d.get(account) else {
             return true;
         };
@@ -734,6 +761,49 @@ impl Fake {
         }
     }
 
+    /// A mail of a campaign, neither frozen nor sent, is written (header data, content, links)
+    /// only by `mail` and by who holds the marker `create@mail:CampaignWrite` (the mailing module's
+    /// carrier); attaching, detaching and deleting stay free.
+    fn campaign_guard(&self, id: &str) -> Result<(), String> {
+        let Ok(o) = self.get_obj(id) else {
+            return Ok(());
+        };
+        let campaign = o.parts.get(MAIL).is_some_and(|a| {
+            a.get("campaign")
+                .and_then(Value::as_str)
+                .is_some_and(|c| !c.is_empty())
+        });
+        let sent = o
+            .parts
+            .get(SEND_LOG)
+            .is_some_and(|l| l.get("outcome") == Some(&json!("sent")));
+        if campaign && !o.frozen && !sent && !self.allowed(&self.who(), CAMPAIGN_WRITE) {
+            return Err(kerr(
+                "rights.denied",
+                403,
+                "a mail of a campaign is written by the mailing module only",
+                json!({ "id": id, "art": CAMPAIGN_WRITE }),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The objects that are part of an object (`@partOf`): the rows of a mailing.
+    fn parts_of(&self, id: &str) -> Vec<String> {
+        self.k
+            .borrow()
+            .objects
+            .iter()
+            .filter(|(_, o)| {
+                o.parts.contains_key(ROW)
+                    && o.refs
+                        .get("mailing")
+                        .is_some_and(|l| l.iter().any(|x| x == id))
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     fn bump(&self, id: &str) {
         if let Some(o) = self.k.borrow_mut().objects.get_mut(id) {
             o.version += 1;
@@ -881,6 +951,7 @@ impl Fake {
             }
             "update" => {
                 self.writable(&id)?;
+                self.campaign_guard(&id)?;
                 let types = op["types"].as_object().cloned().unwrap_or_default();
                 for t in types.keys() {
                     self.may_do("write", t)?;
@@ -938,6 +1009,10 @@ impl Fake {
                     None,
                     &json!({ "id": id, "op": op }),
                 )?;
+                // the parts of an object (`@partOf`, here `massmail:Row`) go with it
+                for child in self.parts_of(&id) {
+                    self.apply_op(&json!({ "op": "delete", "id": child }))?;
+                }
                 self.note(&id, "delete", |c| c.deleted = true);
                 {
                     let mut k = self.k.borrow_mut();
@@ -1098,6 +1173,7 @@ impl Fake {
                 let to = op["to"].as_str().unwrap_or_default().to_string();
                 let (t, end) = reference.rsplit_once('.').unwrap();
                 self.writable(&from)?;
+                self.campaign_guard(&from)?;
                 self.get_obj(&to)?;
                 self.may_do("write", t)?;
                 let back = back_end(&reference);
@@ -1131,6 +1207,7 @@ impl Fake {
                 let end = op["end"].as_str().unwrap_or_default().to_string();
                 let target = op.get("target").and_then(Value::as_str).map(String::from);
                 self.writable(&id)?;
+                self.campaign_guard(&id)?;
                 let others: Vec<String> = self
                     .get_obj(&id)?
                     .refs
@@ -1167,6 +1244,7 @@ impl Fake {
             }
             "content" => {
                 self.writable(&id)?;
+                self.campaign_guard(&id)?;
                 let ticket = op["ticket"].as_str().unwrap_or_default();
                 let bytes = self
                     .k
@@ -1208,9 +1286,9 @@ impl Fake {
                         json!({ "id": id, "type": t }),
                     ));
                 }
-                {
+                for child in std::iter::once(id.clone()).chain(self.parts_of(&id)) {
                     let mut k = self.k.borrow_mut();
-                    let o = k.objects.get_mut(&id).unwrap();
+                    let o = k.objects.get_mut(&child).unwrap();
                     o.frozen = true;
                     o.version += 1;
                 }
@@ -1308,52 +1386,54 @@ impl Fake {
     }
 
     fn compose(&self, p: &Value) -> Result<Value, String> {
+        let bad = |param: &str, d: &str| kerr("mail.bad_params", 400, d, json!({ "param": param }));
+        if let Some(b) = COMPOSE_BUILD
+            .iter()
+            .find(|b| p.get(**b).is_some_and(|v| !v.is_null()))
+        {
+            return Err(bad(
+                b,
+                "a finished original takes no parameters to build a message",
+            ));
+        }
         let mailbox = p["mailbox"].as_str().unwrap_or_default().to_string();
         let mb = self.get_obj(&mailbox).map_err(|_| {
             kerr(
-                "mail.not_found",
+                "mail.not_a_mailbox",
                 404,
                 "no such mailbox",
                 json!({ "mailbox": mailbox }),
             )
         })?;
-        if !mb.parts.contains_key(MAILBOX) {
-            return Err(kerr("mail.not_found", 404, "not a mailbox", json!({})));
-        }
-        let campaign = p["campaign"].as_str().unwrap_or_default().to_string();
-        let key = p["campaignKey"].as_str().unwrap_or_default().to_string();
-        let slot = format!("{campaign}|{key}");
-        let taken = self.k.borrow().objects.values().any(|o| {
-            o.parts.get(MAIL).is_some_and(|a| {
-                a.get("campaignSlot").and_then(Value::as_str) == Some(slot.as_str())
-            })
-        });
-        if taken {
-            return Err(kerr(
-                "value.not_unique",
-                409,
-                "the campaign key is taken",
-                json!({ "campaignKey": key }),
-            ));
-        }
-        let c = match self.campaign_of(&mailbox, &campaign) {
-            Some(c) => {
-                if self.attrs(&c, CAMPAIGN).get("cancelled") == Some(&json!(true)) {
-                    return Err(kerr(
-                        "mail.campaign_cancelled",
-                        409,
-                        "the campaign is cancelled",
-                        json!({ "campaign": campaign }),
-                    ));
-                }
-                c
-            }
-            None => {
-                let r = self.mail_write(json!([{ "op": "create", "ref": "c", "room": MAIL_ROOM, "types": { CAMPAIGN: {
-                    "mailing": campaign, "queueMailbox": mailbox, "slot": format!("{mailbox}|{campaign}") } } }]))?;
-                r["c"].as_str().unwrap().to_string()
-            }
+        let Some(mba) = mb.parts.get(MAILBOX).cloned() else {
+            return Err(kerr("mail.not_a_mailbox", 404, "not a mailbox", json!({})));
         };
+        let sender = ["sendFrom", "smtpAccount", "account"]
+            .iter()
+            .find_map(|k| mba.get(*k).and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_lowercase();
+        let campaign = p["campaign"].as_str().unwrap_or_default().to_string();
+        let key = p["key"].as_str().unwrap_or_default().to_string();
+        if !campaign.is_empty() {
+            if key.is_empty() {
+                return Err(bad("key", "every mail of a campaign needs a key"));
+            }
+            // the mailing names the caller as its dispatcher, and the mailbox
+            let released = self.get_obj(&campaign).ok().is_some_and(|o| {
+                o.parts.get(MAILING).is_some_and(|a| {
+                    a.get("dispatcher").and_then(Value::as_str) == Some(self.who().as_str())
+                }) && o.refs.get("mailbox").is_some_and(|l| l.contains(&mailbox))
+            });
+            if !released {
+                return Err(kerr(
+                    "mail.campaign_not_released",
+                    409,
+                    "the mailing does not name the caller",
+                    json!({ "campaign": campaign, "mailbox": mailbox }),
+                ));
+            }
+        }
         let list = |k: &str| -> Vec<String> {
             p.get(k)
                 .and_then(Value::as_array)
@@ -1366,37 +1446,138 @@ impl Fake {
                 .unwrap_or_default()
         };
         let (to, cc, bcc) = (list("to"), list("cc"), list("bcc"));
-        if let Some(t) = p.get("original").and_then(Value::as_str) {
-            let bytes = self.k.borrow().uploads.get(t).cloned().unwrap_or_default();
-            let text = String::from_utf8_lossy(&bytes).to_string();
-            for (name, given) in [("To", &to), ("Cc", &cc)] {
-                let mut have = header_addresses(&text, name);
-                have.sort();
-                let mut want = given.clone();
-                want.sort();
-                if have != want {
-                    return Err(kerr(
-                        "mail.header_mismatch",
-                        422,
-                        "the recipients differ from the headers of the original",
-                        json!({ "header": name, "given": want, "original": have }),
-                    ));
-                }
+        if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+            return Err(kerr(
+                "mail.no_recipient",
+                400,
+                "a message needs at least one recipient",
+                json!({ "param": "to" }),
+            ));
+        }
+        let original = p.get("original").filter(|o| o.is_object());
+        let ticket = original
+            .and_then(|o| o["ticket"].as_str())
+            .filter(|t| !t.is_empty());
+        let sha = original
+            .and_then(|o| o["sha256"].as_str())
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        let (Some(ticket), Some(sha)) = (ticket, sha) else {
+            return Err(bad("original", "original must be {ticket, sha256}"));
+        };
+        let slot = format!("{campaign}|{key}");
+        let existing = self
+            .k
+            .borrow()
+            .objects
+            .iter()
+            .find(|(_, o)| {
+                !key.is_empty()
+                    && o.parts.get(MAIL).is_some_and(|a| {
+                        a.get("campaignSlot").and_then(Value::as_str) == Some(slot.as_str())
+                    })
+            })
+            .map(|(id, _)| id.clone());
+        if let Some(id) = existing {
+            return Ok(
+                json!({ "mail": id, "messageId": "", "existing": true, "sendStatus": "draft" }),
+            );
+        }
+        let bytes = self
+            .k
+            .borrow()
+            .uploads
+            .get(ticket)
+            .cloned()
+            .ok_or_else(|| kerr("upload.not_found", 404, "no such upload", json!({})))?;
+        if sha256_hex(&bytes) != sha.to_ascii_lowercase() {
+            return Err(kerr(
+                "mail.bad_params",
+                400,
+                "the upload is not the original named",
+                json!({ "param": "original", "found": sha256_hex(&bytes) }),
+            ));
+        }
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        let message_id = text
+            .split("\r\n\r\n")
+            .next()
+            .unwrap_or_default()
+            .split("\r\n")
+            .find(|l| l.to_ascii_lowercase().starts_with("message-id:"))
+            .map(|l| l[11..].trim().to_string())
+            .ok_or_else(|| bad("original", "the original needs a Message-ID"))?;
+        let mismatch = |header: &str, expected: Vec<String>, got: Vec<String>| {
+            kerr(
+                "mail.header_mismatch",
+                409,
+                "the original does not match the mailbox and the parameters",
+                json!({ "header": header, "expected": expected, "got": got }),
+            )
+        };
+        let from = header_addresses(&text, "From");
+        if from != [sender.clone()] {
+            return Err(mismatch("From", vec![sender], from));
+        }
+        for (name, given) in [("To", &to), ("Cc", &cc)] {
+            let mut have = header_addresses(&text, name);
+            have.sort();
+            have.dedup();
+            let mut want = given.clone();
+            want.sort();
+            want.dedup();
+            if have != want {
+                return Err(mismatch(name, want, have));
             }
         }
-        let envelope: Vec<String> = to.iter().chain(&cc).chain(&bcc).cloned().collect();
-        let mut ops = vec![
-            json!({ "op": "create", "ref": "m", "room": MAIL_ROOM, "types": { MAIL: {
-                "campaign": campaign, "campaignKey": key, "campaignSlot": slot, "title": "(no subject)",
-                "queueMailbox": mailbox,
-                "envelope": envelope } } }),
-            json!({ "op": "link", "reference": "mail:Mail.campaignRef", "from": "m", "to": c }),
-        ];
-        if let Some(t) = p.get("original").and_then(Value::as_str) {
-            ops.push(json!({ "op": "content", "id": "m", "ticket": t, "mediaType": "message/rfc822", "filename": "mail.eml" }));
+        let blind = header_addresses(&text, "Bcc");
+        if !blind.is_empty() {
+            return Err(mismatch("Bcc", vec![], blind));
         }
+        let c = if campaign.is_empty() {
+            None
+        } else {
+            Some(match self.campaign_of(&mailbox, &campaign) {
+                Some(c) => {
+                    if self.attrs(&c, CAMPAIGN).get("cancelled") == Some(&json!(true)) {
+                        return Err(kerr(
+                            "mail.campaign_cancelled",
+                            409,
+                            "the campaign is cancelled",
+                            json!({ "campaign": campaign }),
+                        ));
+                    }
+                    c
+                }
+                None => {
+                    let r = self.mail_write(json!([{ "op": "create", "ref": "c", "room": MAIL_ROOM, "types": { CAMPAIGN: {
+                        "mailing": campaign, "queueMailbox": mailbox, "slot": format!("{mailbox}|{campaign}") } } }]))?;
+                    r["c"].as_str().unwrap().to_string()
+                }
+            })
+        };
+        let envelope: Vec<String> = to.iter().chain(&cc).chain(&bcc).cloned().collect();
+        let mut a = json!({ "title": "(no subject)", "messageId": message_id, "sendStatus": "draft",
+            "prerendered": true, "queueMailbox": mailbox, "envelope": envelope,
+            "archive": p.get("archive").cloned().unwrap_or(json!(campaign.is_empty())),
+            "sentCopy": p.get("sentCopy").cloned().unwrap_or(json!(campaign.is_empty())) });
+        if !campaign.is_empty() {
+            a["campaign"] = json!(campaign);
+            a["campaignKey"] = json!(key);
+            a["campaignSlot"] = json!(slot);
+        }
+        let mut ops =
+            vec![json!({ "op": "create", "ref": "m", "room": MAIL_ROOM, "types": { MAIL: a } })];
+        if let Some(c) = c {
+            ops.push(
+                json!({ "op": "link", "reference": "mail:Mail.campaignRef", "from": "m", "to": c }),
+            );
+        }
+        ops.push(json!({ "op": "content", "id": "m", "ticket": ticket, "mediaType": "message/rfc822", "filename": "mail.eml" }));
         let r = self.mail_write(Value::Array(ops))?;
-        Ok(json!({ "mail": r["m"] }))
+        Ok(
+            json!({ "mail": r["m"], "messageId": message_id, "contentHash": sha256_hex(&bytes),
+            "attachments": 0, "embedded": 0, "dateAdded": false, "sendStatus": "draft", "state": "draft" }),
+        )
     }
 
     fn set_campaign(&self, p: &Value, k: &str, v: bool) -> Result<Value, String> {
@@ -1451,52 +1632,90 @@ impl Fake {
     fn delete_campaign(&self, p: &Value) -> Result<Value, String> {
         let mailbox = p["mailbox"].as_str().unwrap_or_default();
         let campaign = p["campaign"].as_str().unwrap_or_default();
+        let probe = match p.get("probe") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(kerr(
+                    "mail.bad_params",
+                    400,
+                    "probe must be true or false",
+                    json!({ "param": "probe" }),
+                ));
+            }
+        };
         let Some(c) = self.campaign_of(mailbox, campaign) else {
-            return Ok(json!({ "deleted": false, "released": 0, "more": false }));
+            if probe {
+                return Ok(
+                    json!({ "probe": true, "campaign": null, "mailing": campaign, "mailbox": mailbox,
+                    "releasable": 0, "open": 0, "sent": 0, "failed": 0, "more": false, "until": null, "deletable": false }),
+                );
+            }
+            return Ok(json!({ "deleted": false, "campaign": null }));
         };
         let mails = self.mails_of(campaign);
+        let cancelled =
+            |m: &str| self.attrs(m, MAIL).get("sendStatus") == Some(&json!("cancelled"));
+        // cancelled mails still counted in the send window
         let held: Vec<&String> = mails
             .iter()
-            .filter(|m| self.attrs(m, MAIL).get("inWindow") == Some(&json!(true)))
+            .filter(|m| self.attrs(m, MAIL).get("inWindow") == Some(&json!(true)) && cancelled(m))
             .collect();
-        if !held.is_empty() {
-            let n = held.len().min(RELEASE_SECTION);
-            let ops: Vec<Value> = held[..n]
-                .iter()
-                .map(|m| json!({ "op": "update", "id": m, "types": { MAIL: { "inWindow": false } } }))
-                .collect();
-            self.mail_write(Value::Array(ops))?;
-            return Ok(json!({ "deleted": false, "released": n, "more": true }));
-        }
         let outcome = |m: &str| {
             self.attrs(m, SEND_LOG)
                 .get("outcome")
                 .and_then(Value::as_str)
                 .map(String::from)
         };
-        let open: Vec<&String> = mails
-            .iter()
-            .filter(|m| {
-                !self.view(m).is_ok_and(|v| v["frozen"] == json!(true))
-                    && outcome(m).as_deref() != Some("withdrawn")
-            })
-            .collect();
-        if !open.is_empty() {
-            let count = |o: &str| {
-                open.iter()
-                    .filter(|m| outcome(m).as_deref() == Some(o))
-                    .count()
-            };
+        let open = |mails: &[String]| -> Vec<String> {
+            mails
+                .iter()
+                .filter(|m| {
+                    !self.view(m).is_ok_and(|v| v["frozen"] == json!(true))
+                        && outcome(m).as_deref() != Some("withdrawn")
+                        && !cancelled(m)
+                })
+                .cloned()
+                .collect()
+        };
+        let count = |open: &[String], o: &str| {
+            open.iter()
+                .filter(|m| outcome(m).as_deref() == Some(o))
+                .count()
+        };
+        if probe {
+            let o = open(&mails);
+            return Ok(
+                json!({ "probe": true, "campaign": c, "mailing": campaign, "mailbox": mailbox,
+                "releasable": held.len().min(100), "open": o.len().min(100), "sent": count(&o, "sent"),
+                "failed": count(&o, "failed"), "more": o.len() > 100, "until": null,
+                "deletable": held.is_empty() && o.is_empty() }),
+            );
+        }
+        let mut released = 0;
+        if !held.is_empty() {
+            released = held.len().min(RELEASE_SECTION);
+            let ops: Vec<Value> = held[..released]
+                .iter()
+                .map(|m| json!({ "op": "update", "id": m, "types": { MAIL: { "inWindow": false } } }))
+                .collect();
+            self.mail_write(Value::Array(ops))?;
+            if held.len() > released {
+                return Ok(json!({ "deleted": false, "released": released, "more": true }));
+            }
+        }
+        let o = open(&mails);
+        if !o.is_empty() {
             return Err(kerr(
                 "mail.campaign_in_use",
                 409,
                 "the campaign still has open mails",
                 json!({
-                "open": open.len().min(100), "sent": count("sent"), "failed": count("failed"), "more": open.len() > 100, "until": null }),
+                "open": o.len().min(100), "sent": count(&o, "sent"), "failed": count(&o, "failed"), "more": o.len() > 100, "until": null }),
             ));
         }
         self.mail_write(json!([{ "op": "delete", "id": c }]))?;
-        Ok(json!({ "deleted": true, "released": 0, "more": false }))
+        Ok(json!({ "deleted": true, "released": released, "more": false }))
     }
 
     /// The sending drone of `mail`: every mail with the order to send whose campaign is not paused
@@ -1673,6 +1892,10 @@ impl Host for Fake {
 
     fn me(&self) -> String {
         self.who()
+    }
+
+    fn carrier(&self) -> Result<String, String> {
+        Ok(CARRIER.into())
     }
 
     fn is_system(&self) -> Result<bool, String> {

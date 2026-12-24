@@ -43,6 +43,8 @@ massmail-Closed-reason-sent = All mails sent
 massmail-Closed-reason-ended = Ended
 massmail-Recipient-name = Row { $line } of a mailing
 massmail-Recipient-description = The row of the list a mail was made from
+massmail-Row-name = Row { $line } of a mailing without a mail
+massmail-Row-description = A row of the list that became no mail: left out, or its mail could not be built
 
 ## Attributes of older versions
 massmail-Mailing-status-draft = Draft

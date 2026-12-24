@@ -53,10 +53,14 @@ export class Asset {
  * letterhead and the list change in a draft and in a prepared mailing not yet approved (which then
  * counts as changed), not while it is prepared or discarded and never once it is approved.
  *
+ * `dispatcher`: the account that stores the mails at `mail` (the module's carrier), written by the
+ * module whenever a preparation starts; `mail` stores the mails of a campaign only for the account
+ * the mailing names there. Written by the module only.
+ *
  * Deprecated, kept for mailings of version 0.3.0 and earlier only (the upgrade empties them at
  * open mailings; frozen mailings keep them as records; written by the module only): `status`,
  * `createdBy`, `columns`, `rows`, `skipped`, `listSha256`, `renderedHash`, `checkedSeq`,
- * `approvedBy`, `approvedAt`, `dispatcher`, `sender`, `loaded`, `listOptions`, `handedSeq`,
+ * `approvedBy`, `approvedAt`, `sender`, `loaded`, `listOptions`, `handedSeq`,
  * `handedAt`, `generator`, `checkFailed`, `failedRows`, `failedAckAt`, `handRestingSince`,
  * `taskDue`, and the list kept as the mailing's content.
  */
@@ -172,11 +176,12 @@ export class Preparing {
 }
 
 /**
- * A prepared mailing: every row of its list has a mail in the mailbox. `total` rows,
- * `skippedRows` left out by the skip column, `errorRows` whose mail could not be built; `input` is
- * the fingerprint of the inputs the mails were made from (template, mailbox, letterhead, list,
- * assets: when it differs from the inputs now, the mailing is changed), `fingerprint` that of the
- * prepared mails, which the approval names.
+ * A prepared mailing: every row of its list has a mail in the mailbox or is a `massmail:Row`.
+ * `total` rows, `skippedRows` left out (by the skip column or `skip`), `errorRows` whose mail
+ * could not be built; `input` is the fingerprint of the inputs the mails were made from
+ * (template, mailbox, letterhead, list, assets: when it differs from the inputs now, the mailing
+ * is changed), `fingerprint` that of the prepared mails and rows, which the approval names
+ * (`skip` and `unskip` write it anew).
  */
 @ns("massmail")
 @requires(Mailing)
@@ -274,10 +279,10 @@ export class Closed {
 
 /**
  * The row of a list a mail of `mail` was made from: attached by the module to the mail
- * (`mail:compose`, campaign the mailing, campaign key the line). `mailingId`, `line`, `values`
- * (JSON: only the columns the mail uses), `partsHash` (the fingerprint of everything the mail is
- * made of), `warnings`. `skipped` (`column`) and `error` (`<error_id>: <description>`) mark a
- * placeholder mail without recipients that is never handed over. Written by the module only.
+ * (`mail:compose` with the finished message, campaign the mailing, key the line). `mailingId`,
+ * `line`, `values` (JSON: only the columns the mail uses), `partsHash` (the fingerprint of
+ * everything the mail is made of), `warnings`. Only a built mail carries it; a row that becomes no
+ * mail is a `massmail:Row`. Written by the module only.
  */
 @ns("massmail")
 @requires(Mail)
@@ -287,8 +292,23 @@ export class Recipient {
   values?: string;
   partsHash?: string;
   warnings?: string;
+}
+
+/**
+ * A row of the list that became no mail, in the room of its mailing and part of it (frozen and
+ * deleted with it): `mailingId`, `line`, `values` (JSON: only the columns a mail would use), and
+ * `skipped` (the reason it is left out: `column` for the skip column, else as given to `skip`) or
+ * `error` (`<error_id>: <description>`: the mail could not be built). Every line of a prepared
+ * list is either a mail with `massmail:Recipient` or a `Row`. Written by the module only.
+ */
+@ns("massmail")
+export class Row {
+  @indexed mailingId!: string;
+  @indexed line!: Int;
+  values?: string;
   skipped?: string;
   error?: string;
+  @partOf mailing?: Ref<Mailing, "rowsWithoutMail">;
 }
 
 /**

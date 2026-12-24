@@ -11,16 +11,18 @@
 //! portion of at most [`PORTION_ROWS`] rows (fewer when their mails reach [`PORTION_BYTES`]) and
 //! writes, in the same order, the mails, the position reached (`Preparing.done`) and the progress
 //! object. Each row becomes a mail of `mail` (`mail:compose` as the carrier, with the finished
-//! message as `original`, its recipients as `to`, `cc` and `bcc` (blind copies are never written
-//! into the message; `mail` builds the envelope from the three lists and checks To and Cc against
-//! the message), `campaign` the mailing's id and `campaignKey` the line, without copy in the sent
-//! folder and without archive). The message carries the time of the portion as `Date` and a
-//! `Message-ID` of the mailing, the start of the preparation and the line, so a mailing prepared
-//! again gets new message ids) with the subtype `massmail:Recipient` (`mailingId`, `line`,
-//! `values`: only the columns the mail uses, `partsHash`, `warnings`). A row marked in the skip
-//! column, and a row whose mail cannot be built (`error`), get a placeholder mail without
-//! recipients and content that is never handed over. The last portion attaches
-//! `massmail:Prepared` (`total`, `skippedRows`, `errorRows`, `input`, `fingerprint`) and detaches
+//! message as `original` (`{ticket, sha256}` of its upload), its recipients as `to`, `cc` and `bcc`
+//! (blind copies are never written into the message; `mail` builds the envelope from the three
+//! lists and checks From, To and Cc against the mailbox and the message), `campaign` the mailing's
+//! id and `key` the line, without copy in the sent folder and without archive). The message
+//! carries the time of the portion as `Date` and a `Message-ID` of the mailing, the start of the
+//! preparation and the line, so a mailing prepared again gets new message ids) with the subtype
+//! `massmail:Recipient` (`mailingId`, `line`, `values`: only the columns the mail uses,
+//! `partsHash`, `warnings`). A row marked in the skip column, and a row whose mail cannot be built,
+//! become no mail: `mail` stores no mail without an original. The module records them as
+//! `massmail:Row` in the room of the mailing (`skipped` with the reason `column`, or `error`).
+//! The last portion attaches `massmail:Prepared` (`total`, `skippedRows`, `errorRows`, `input`,
+//! `fingerprint`) and detaches
 //! `Preparing`. The fingerprint of the inputs is taken with the first portion and kept at
 //! `Preparing.input`; `Prepared.input` gets that value, so a letterhead, asset or list changed
 //! during the preparation makes the prepared mailing "changed" (prepare it again).
@@ -126,69 +128,154 @@ fn domain(address: &str) -> &str {
     address.rsplit('@').next().unwrap_or("localhost")
 }
 
-/// The result of one row: the subtype to attach, its partsHash, and whether it failed or is
-/// skipped.
-struct RowDone {
-    attach: Value,
-    hash: String,
-    error: bool,
-    skipped: bool,
-    bytes: usize,
+/// What one row needs of its mailing: the template, the inputs, the sender, the columns kept, the
+/// mark of the preparation in the message ids and the room of the mailing.
+pub(crate) struct RowCtx<'a> {
+    pub m: &'a Loaded,
+    pub t: &'a i3cm_text::merge::Template,
+    pub inp: &'a entry::Inputs,
+    pub sender: String,
+    pub cols: Vec<String>,
+    pub run: String,
+    pub room: String,
 }
 
-/// One row: the mail at `mail` and the subtype for it.
-#[allow(clippy::too_many_arguments)]
-fn compose_row(
+impl<'a> RowCtx<'a> {
+    /// The context of the rows of a mailing read as the carrier; `run` marks the message ids.
+    pub(crate) fn new(
+        host: &dyn Host,
+        m: &'a Loaded,
+        t: &'a i3cm_text::merge::Template,
+        inp: &'a entry::Inputs,
+        run: String,
+    ) -> Result<Self, String> {
+        Ok(RowCtx {
+            m,
+            t,
+            inp,
+            sender: mailing::sender(host, m, true)?,
+            cols: used_columns(m)?,
+            run,
+            room: mailing::room_of_mailing(host, m)?,
+        })
+    }
+
+    /// `values` of a row: only the columns the mail uses, as JSON.
+    pub(crate) fn values(&self, r: &ListRow) -> String {
+        let values: Map<String, Value> = self
+            .cols
+            .iter()
+            .filter_map(|c| r.row.get(c).map(|v| (c.clone(), json!(v))))
+            .collect();
+        Value::Object(values).to_string()
+    }
+}
+
+/// The result of one row: the operations that record it (the subtype of its mail, or a
+/// `massmail:Row`), its partsHash, and whether it failed or is left out.
+pub(crate) struct RowDone {
+    pub ops: Vec<Value>,
+    pub hash: String,
+    pub error: bool,
+    /// The error of a row not built, as kept at `Row.error`.
+    pub failure: Option<String>,
+    pub skipped: bool,
+    pub bytes: usize,
+}
+
+/// The operations that create the `massmail:Row` of a row that became no mail, in the room of
+/// the mailing and linked to it.
+pub(crate) fn row_ops(
+    mailing: &str,
+    room: &str,
+    line: usize,
+    values: &str,
+    skipped: Option<&str>,
+    err: Option<&str>,
+) -> Vec<Value> {
+    let local = format!("row-{line}");
+    let mut a = json!({ "mailingId": mailing, "line": line, "values": values });
+    if let Some(s) = skipped {
+        a["skipped"] = json!(s);
+    }
+    if let Some(e) = err {
+        a["error"] = json!(e);
+    }
+    vec![
+        json!({ "op": "create", "ref": local, "room": room, "types": { ROW: a } }),
+        json!({ "op": "link", "reference": LINK_ROW, "from": local, "to": mailing }),
+    ]
+}
+
+/// One row: its mail at `mail` (a row that is left out, or cannot be built, gets a
+/// `massmail:Row` instead). `skip_column` follows the skip column of the list; `unskip` builds a
+/// row the column leaves out.
+pub(crate) fn compose_row(
     host: &dyn Host,
-    m: &Loaded,
-    t: &i3cm_text::merge::Template,
-    inp: &entry::Inputs,
-    sender: &str,
-    cols: &[String],
-    run: &str,
+    c: &RowCtx<'_>,
     r: &ListRow,
+    skip_column: bool,
 ) -> Result<RowDone, String> {
     let key = r.line.to_string();
-    let values: Map<String, Value> = cols
-        .iter()
-        .filter_map(|c| r.row.get(c).map(|v| (c.clone(), json!(v))))
-        .collect();
-    let mut rec =
-        json!({ "mailingId": m.id, "line": r.line, "values": Value::Object(values).to_string() });
-    let mut params = json!({ "mailbox": m.mailbox, "campaign": m.id, "campaignKey": key, "archive": false, "sentCopy": false });
-    let (mut failed, mut hash, mut bytes) = (false, String::new(), 0usize);
-    if r.skipped {
-        rec["skipped"] = json!("column");
-    } else {
-        match entry::build(host, m, t, inp, &r.row, &key) {
-            Ok(e) => {
-                let id = format!("massmail.{}.{run}.{}@{}", m.id, r.line, domain(sender));
-                match entry::original(&e, m, sender, host.now().timestamp(), &id) {
-                    Ok(original) => {
-                        bytes = original.len();
-                        params["original"] = json!(host.put_upload_as_system(&original)?);
-                        // the envelope: To and Cc as in the message, blind copies only here
-                        params["to"] = json!(e.to);
-                        params["cc"] = json!(e.cc);
-                        params["bcc"] = json!(e.bcc);
-                        rec["partsHash"] = json!(e.parts_hash);
-                        hash = e.parts_hash.clone();
-                        if !e.warnings.is_empty() {
-                            rec["warnings"] = json!(json!(e.warnings).to_string());
-                        }
-                    }
-                    Err(err) => {
-                        failed = true;
-                        rec["error"] = json!(row_error(&err));
-                    }
-                }
-            }
-            Err(err) => {
-                failed = true;
-                rec["error"] = json!(row_error(&err));
-            }
-        }
+    let values = c.values(r);
+    let left_out = |skipped: Option<&str>, err: Option<String>| RowDone {
+        ops: row_ops(&c.m.id, &c.room, r.line, &values, skipped, err.as_deref()),
+        hash: String::new(),
+        error: err.is_some(),
+        failure: err.clone(),
+        skipped: skipped.is_some(),
+        bytes: 0,
+    };
+    if skip_column && r.skipped {
+        return Ok(left_out(Some("column"), None));
     }
+    let built = entry::build(host, c.m, c.t, c.inp, &r.row, &key).and_then(|e| {
+        let id = format!(
+            "massmail.{}.{}.{}@{}",
+            c.m.id,
+            c.run,
+            r.line,
+            domain(&c.sender)
+        );
+        entry::original(&e, c.m, &c.sender, host.now().timestamp(), &id).map(|o| (e, o))
+    });
+    let (e, original) = match built {
+        Ok(x) => x,
+        Err(err) => return Ok(left_out(None, Some(row_error(&err)))),
+    };
+    let mail = store(host, c.m, &key, &e, &original)?;
+    let mut rec =
+        json!({ "mailingId": c.m.id, "line": r.line, "values": values, "partsHash": e.parts_hash });
+    if !e.warnings.is_empty() {
+        rec["warnings"] = json!(json!(e.warnings).to_string());
+    }
+    Ok(RowDone {
+        ops: vec![json!({ "op": "attach", "id": mail, "type": RECIPIENT, "values": rec })],
+        hash: e.parts_hash,
+        error: false,
+        failure: None,
+        skipped: false,
+        bytes: original.len(),
+    })
+}
+
+/// Stores the finished message of a row at `mail` (`mail:compose` as the carrier with the
+/// message as `original`, `campaign` the mailing and `key` the line, the recipients as `to`, `cc`
+/// and `bcc`: blind copies are never written into the message) and answers the id of the mail.
+fn store(
+    host: &dyn Host,
+    m: &Loaded,
+    key: &str,
+    e: &entry::Entry,
+    original: &[u8],
+) -> Result<String, String> {
+    let ticket = host.put_upload_as_system(original)?;
+    let params = json!({
+        "mailbox": m.mailbox,
+        "original": { "ticket": ticket, "sha256": sha256_hex(original) },
+        "to": e.to, "cc": e.cc, "bcc": e.bcc,
+        "campaign": m.id, "key": key, "archive": false, "sentCopy": false,
+    });
     let made = host.call_as_system("mail:compose", &params)?;
     let mail = made
         .get("mail")
@@ -201,17 +288,20 @@ fn compose_row(
                 json!({ "hint": "update the module mail" }),
             )
         })?;
-    Ok(RowDone {
-        attach: json!({ "op": "attach", "id": mail, "type": RECIPIENT, "values": rec }),
-        hash,
-        error: failed,
-        skipped: r.skipped,
-        bytes,
-    })
+    if made.get("existing").and_then(Value::as_bool) == Some(true) {
+        // a mail of this line is stored already: it was made by an earlier preparation that was
+        // not discarded
+        return Err(error(
+            "massmail.key_taken",
+            "a mail of this row is stored at mail already",
+            json!({ "id": m.id, "line": key, "mail": mail, "hint": "discard the mailing (discard with then prepare) and prepare it again" }),
+        ));
+    }
+    Ok(mail.to_string())
 }
 
-/// The error of a row as kept at `Recipient.error`: `<error_id>: <description>`.
-fn row_error(e: &str) -> String {
+/// The error of a row as kept at `Row.error`: `<error_id>: <description>`.
+pub(crate) fn row_error(e: &str) -> String {
     let v: Value = serde_json::from_str(e).unwrap_or(Value::Null);
     let id = v["error_id"].as_str().unwrap_or("massmail.render_failed");
     let d = v["description"].as_str().unwrap_or(e);
@@ -255,9 +345,7 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
     };
     let total = rows.len();
     let t = mailing::template(&m)?;
-    let sender = mailing::sender(host, &m, true)?;
     let inp = entry::inputs(host, &m, true)?;
-    let cols = used_columns(&m)?;
     // The inputs as they were when the preparation started: a change during it makes the
     // prepared mailing "changed".
     let input = match attr_str(&p, "input").filter(|s| !s.is_empty()) {
@@ -270,14 +358,15 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
         .chars()
         .filter(char::is_ascii_digit)
         .collect();
+    let c = RowCtx::new(host, &m, &t, &inp, run)?;
     let mut ops = Vec::new();
     let (mut errors, mut skipped) = (attr_u64(&p, "errorRows"), attr_u64(&p, "skippedRows"));
     let mut digest = attr_str(&p, "digest").unwrap_or_default();
     let mut bytes = 0usize;
     let mut at = done;
     while at < total && at < done + PORTION_ROWS && (at == done || bytes < PORTION_BYTES) {
-        let r = compose_row(host, &m, &t, &inp, &sender, &cols, &run, &rows[at])?;
-        ops.push(r.attach);
+        let r = compose_row(host, &c, &rows[at], true)?;
+        ops.extend(r.ops);
         errors += u64::from(r.error);
         skipped += u64::from(r.skipped);
         bytes += r.bytes;
@@ -408,6 +497,16 @@ pub(crate) fn fresh(host: &dyn Host) -> Value {
         "digest": null, "portion": 0, "runBase": 0, "tx": "", "listError": null, "input": null })
 }
 
+/// The operations that start a preparation: a fresh `Preparing`, and the module's carrier named
+/// as the mailing's `dispatcher` (`mail` stores the mails of a campaign only for the account the
+/// mailing names).
+pub(crate) fn start_ops(host: &dyn Host, id: &str) -> Result<Vec<Value>, String> {
+    Ok(vec![
+        json!({ "op": "attach", "id": id, "type": PREPARING, "values": fresh(host) }),
+        json!({ "op": "update", "id": id, "types": { MAILING: { "dispatcher": host.carrier()? } } }),
+    ])
+}
+
 /// The errors of the module's own that end the short way without failing `acceptList`: the
 /// drone meets them again and reports them. Any other error (of the kernel, of `mail`) is passed
 /// on; a refused call fails the whole order anyway.
@@ -507,7 +606,7 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if has(&now, PREPARING) {
         sys.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
     }
-    sys.push(json!({ "op": "attach", "id": m.id, "type": PREPARING, "values": fresh(host) }));
+    sys.extend(start_ops(host, &m.id)?);
     if let Some(old) = &m.list
         && let Ok(v) = host.get_as_system(old)
         && refs(&v, "mailings").iter().all(|x| *x == m.id)
@@ -583,16 +682,12 @@ pub fn prepare(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if has(&m.view, PREPARING) {
         ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
     }
-    ops.push(json!({ "op": "attach", "id": m.id, "type": PREPARING, "values": fresh(host) }));
+    ops.extend(start_ops(host, &m.id)?);
     order_expecting(host, &m.id, &version_of(&m.view), ops)?;
     Ok(json!({ "mailing": m.id, "state": State::Preparing.key() }))
 }
 
-/// Whether mails of a mailing were made already.
+/// Whether mails (or rows without a mail) of a mailing were made already.
 fn mails_made(host: &dyn Host, id: &str) -> Result<bool, String> {
-    let found = host.query_as_system(
-        RECIPIENT,
-        &json!({ "where": format!("mailingId = '{id}'"), "limit": 1 }),
-    )?;
-    Ok(!items(&found).0.is_empty())
+    mailing::rows_made(host, id)
 }

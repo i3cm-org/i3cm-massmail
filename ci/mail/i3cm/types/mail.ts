@@ -49,3 +49,12 @@ export class SendLog {
 export class DepositOrder {
   @indexed since?: DateTime;
 }
+
+/**
+ * Marker: whoever holds `create` on it at the room of a mail of a campaign (the carrier of a
+ * mailing module) may still write that mail before it is sent (stand-in).
+ */
+@ns("mail")
+export class CampaignWrite {
+  note?: string;
+}

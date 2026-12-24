@@ -21,7 +21,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::mailing::{LEGACY_ATTRS, ListOptions};
-use crate::prepare::fresh;
+use crate::prepare::start_ops;
 use crate::task;
 use crate::watch::module_only;
 use crate::*;
@@ -137,7 +137,7 @@ fn draft(host: &dyn Host, view: &Value) -> Result<bool, String> {
         .collect();
     ops.push(json!({ "op": "update", "id": id, "types": { MAILING: cleared } }));
     if has_list || !refs(view, "list").is_empty() {
-        ops.push(json!({ "op": "attach", "id": id, "type": PREPARING, "values": fresh(host) }));
+        ops.extend(start_ops(host, &id)?);
     }
     host.order_as_system(&Value::Array(ops))?;
     Ok(true)

@@ -760,6 +760,24 @@ pub fn preview(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }))
 }
 
+/// Rows without a mail that `progress` shows.
+pub const SHOWN_ROWS: usize = 100;
+
+/// Whether a preparation of the mailing left anything behind: a mail (`massmail:Recipient`) or a
+/// row without a mail (`massmail:Row`), read as the carrier.
+pub(crate) fn rows_made(host: &dyn Host, id: &str) -> Result<bool, String> {
+    for t in [RECIPIENT, ROW] {
+        let found = host.query_as_system(
+            t,
+            &json!({ "where": format!("mailingId = '{id}'"), "limit": 1 }),
+        )?;
+        if !items(&found).0.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The progress object of a mailing (`massmail:Progress`), read as the carrier.
 pub(crate) fn progress_of(host: &dyn Host, id: &str) -> Result<Option<Value>, String> {
     let found = host.query_as_system(
@@ -807,7 +825,9 @@ pub(crate) fn person(host: &dyn Host) -> Result<Option<String>, String> {
 /// `progress {id}`: the state of a mailing and its numbers, as the caller reads it: `state`, the
 /// preparation (`prepared`: total, skippedRows, errorRows; `preparing`: done, total, `listError`), the
 /// hand-over (`handOver`: done), the stop (`stopping`: final), the close (`closed`), the last work
-/// (`progress`: job, done, total, at) and the module's task (`task`: kind, role, status).
+/// (`progress`: job, done, total, at), the rows that became no mail (`rows`: line, `skipped` or
+/// `error`, the first [`SHOWN_ROWS`] by id, `rowsMore` when there are more) and the module's task
+/// (`task`: kind, role, status).
 pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let view = host.get(&id).map_err(|_| not_a_mailing(&id))?;
@@ -834,6 +854,26 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
         })
     };
     let progress = progress_of(host, &id)?.and_then(|p| part(&p, PROGRESS).cloned());
+    // the rows that became no mail, as the caller reads them: left out (`skipped`) or not built
+    // (`error`)
+    let (found, next) = items(&host.query(
+        ROW,
+        &json!({ "where": format!("mailingId = '{id}'"), "limit": SHOWN_ROWS }),
+    )?);
+    let mut rows: Vec<Value> = found
+        .iter()
+        .filter_map(|v| part(v, ROW))
+        .map(|r| {
+            let mut o = json!({ "line": r.get("line") });
+            for k in ["skipped", "error"] {
+                if let Some(x) = r.get(k) {
+                    o[k] = x.clone();
+                }
+            }
+            o
+        })
+        .collect();
+    rows.sort_by_key(|r| r["line"].as_u64());
     Ok(json!({
         "mailing": id,
         "state": s.key(),
@@ -847,6 +887,8 @@ pub fn progress(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "stopping": pick(STOPPING, &["at", "final"]),
         "closed": pick(CLOSED, &["at", "reason", "mails", "handed", "sent", "failed", "cancelled", "skippedRows", "errorRows", "closedAt", "closedBy"]),
         "progress": progress,
+        "rows": rows,
+        "rowsMore": next.is_some() && !found.is_empty(),
         "task": crate::task::shown(&view),
         "open": s != State::Closed,
     }))

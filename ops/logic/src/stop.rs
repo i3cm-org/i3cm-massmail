@@ -76,7 +76,8 @@ pub fn resume(host: &dyn Host, params: &Value) -> Result<Value, String> {
 
 /// The numbers of a mailing, counted over its mails as the carrier: `mails`, `handed` (carry or
 /// carried the order to send), `sent`, `failed`, `cancelled` (by the outcome in their send log:
-/// `sent`, `failed`, `withdrawn`), `skippedRows`, `errorRows`, `open` (still carry the order).
+/// `sent`, `failed`, `withdrawn`), `skippedRows`, `errorRows` (the rows without a mail, left out
+/// or not built), `open` (still carry the order).
 pub fn counts(host: &dyn Host, id: &str) -> Result<Map<String, Value>, String> {
     let all = all_as_system(
         host,
@@ -108,14 +109,7 @@ pub fn counts(host: &dyn Host, id: &str) -> Result<Map<String, Value>, String> {
         }
     };
     for v in &all {
-        let r = part(v, RECIPIENT).cloned().unwrap_or_default();
         add("mails");
-        if attr_str(&r, "error").is_some() {
-            add("errorRows");
-        }
-        if attr_str(&r, "skipped").is_some() {
-            add("skippedRows");
-        }
         let log = part(v, SEND_LOG).and_then(|l| attr_str(l, "outcome"));
         if has(v, SEND_ORDER) {
             add("open");
@@ -128,6 +122,17 @@ pub fn counts(host: &dyn Host, id: &str) -> Result<Map<String, Value>, String> {
             Some("failed") => add("failed"),
             Some("withdrawn") => add("cancelled"),
             _ => {}
+        }
+    }
+    // the rows that became no mail: left out, or their mail could not be built
+    let rows = all_as_system(host, ROW, &format!("mailingId = '{id}'"), mailing::MAX_ROWS)?
+        .unwrap_or_default();
+    for v in &rows {
+        let r = part(v, ROW).cloned().unwrap_or_default();
+        if attr_str(&r, "skipped").is_some() {
+            add("skippedRows");
+        } else if attr_str(&r, "error").is_some() {
+            add("errorRows");
         }
     }
     Ok(KEYS

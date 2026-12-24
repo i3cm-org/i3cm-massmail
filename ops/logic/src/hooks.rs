@@ -8,8 +8,8 @@
 //!   older versions are the module's (`massmail.module_only`); `fourEyes` cannot be switched off.
 //!   A mailing with prepared mails is not deleted (`massmail.has_deliveries`: discard it with
 //!   `then: "delete"`), an approved one never.
-//! - `checkModuleOnly`: the subtypes of the state are attached, changed and detached by the module
-//!   only, with these exceptions: a writer of the mailing may detach `Preparing` (the preparation
+//! - `checkModuleOnly`: the subtypes of the state and the rows without a mail (`massmail:Row`) are
+//!   written by the module only, with these exceptions: a writer of the mailing may detach `Preparing` (the preparation
 //!   stops; prepared mails are discarded) and attach `Discarding` (with `then` and nothing else;
 //!   `then: "delete"` only who may delete the mailing);
 //!   `Stopping` is
@@ -33,9 +33,9 @@
 //!
 //! Transaction hooks (read only, may refuse the whole order):
 //! - `checkTask`: the task of a mailing fits its state (`massmail.task_mismatch`).
-//! - `checkDeliveries`: no mailing has two mails for one line of its list
-//!   (`massmail.duplicate_line`), and a prepared mailing has as many mails as it has rows
-//!   (`massmail.mails_mismatch`).
+//! - `checkDeliveries`: no line of a mailing's list is recorded twice, as a mail or as a row
+//!   without a mail (`massmail.duplicate_line`), and a prepared mailing has as many mails and rows
+//!   without a mail together as its list has rows (`massmail.mails_mismatch`).
 //! - `checkApproval` (`create`): a new approval stands only together with the `Approved` of its
 //!   mailing that links to it (`massmail.approval_mismatch`).
 
@@ -83,11 +83,7 @@ fn fixed(id: &str, s: State) -> String {
 }
 
 fn mails_exist(host: &dyn Host, id: &str) -> Result<bool, String> {
-    let found = host.query_as_system(
-        RECIPIENT,
-        &json!({ "where": format!("mailingId = '{id}'"), "limit": 1 }),
-    )?;
-    Ok(!items(&found).0.is_empty())
+    mailing::rows_made(host, id)
 }
 
 /// `checkMailing` (before `create`, `update`, `delete`, and `link`/`unlink` of `mailbox`,
@@ -179,8 +175,8 @@ fn mailing_view(host: &dyn Host, id: &str) -> Result<Option<Value>, String> {
     }
 }
 
-/// `checkModuleOnly` (before `create`, `update`, `delete` of the subtypes of the state and of
-/// `massmail:Progress`).
+/// `checkModuleOnly` (before `create`, `update`, `delete` of the subtypes of the state, of
+/// `massmail:Row` and of `massmail:Progress`).
 pub fn check_module_only(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if host.is_system()? {
         return Ok(json!({}));
@@ -189,7 +185,7 @@ pub fn check_module_only(host: &dyn Host, params: &Value) -> Result<Value, Strin
     let id = str_param(params, "id").unwrap_or_default();
     let op = op_kind(params);
     // deleting the whole mailing: `checkMailing` decides
-    if op == "delete" && t != PROGRESS {
+    if op == "delete" && t != PROGRESS && t != ROW {
         return Ok(json!({}));
     }
     let view = mailing_view(host, &id)?;
@@ -288,9 +284,7 @@ pub fn check_recipient(host: &dyn Host, params: &Value) -> Result<Value, String>
             let approved = mailing_of_mail(host, &mail)?.is_some_and(|m| {
                 has(&m, APPROVED) && !has(&m, CLOSED) && state::state(&m, None) != State::Ending
             });
-            let r = part(&mail, RECIPIENT).cloned().unwrap_or_default();
-            let valid = attr_str(&r, "error").is_none() && attr_str(&r, "skipped").is_none();
-            if !(system && approved && valid) {
+            if !(system && approved) {
                 return Err(error(
                     "massmail.module_only",
                     "the mails of a mailing are handed over by the module only, once it is approved",
@@ -378,9 +372,7 @@ pub fn sync_task(host: &dyn Host, params: &Value) -> Result<Value, String> {
         if has(&view, PREPARING) {
             ops.push(json!({ "op": "detach", "id": id, "type": PREPARING }));
         }
-        ops.push(
-            json!({ "op": "attach", "id": id, "type": PREPARING, "values": crate::prepare::fresh(host) }),
-        );
+        ops.extend(crate::prepare::start_ops(host, &id)?);
         host.order_as_system(&Value::Array(ops))?;
     }
     if on(params) == "attach" && attached == DISCARDING && !host.is_system()? {
@@ -520,9 +512,12 @@ pub fn check_task(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-/// `checkDeliveries` (transaction, `massmail:Recipient` created or attached): no line of a list
-/// has two mails. Only mails created in the order, or with `massmail:Recipient` attached in it,
-/// count; a mail of a mailing that got another type (its order to send, its log) does not.
+/// `checkDeliveries` (transaction, `massmail:Recipient` created or attached, `massmail:Row`
+/// created): every line of a list is recorded once, as a mail or as a row without a mail
+/// (`massmail.duplicate_line`), and a prepared mailing not yet approved has as many of both
+/// together as it has rows (`massmail.mails_mismatch`). Only mails created in the order, or with
+/// `massmail:Recipient` attached in it, and rows created in it count; a mail of a mailing that got
+/// another type (its order to send, its log) does not.
 pub fn check_deliveries(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let mut mailings = BTreeSet::new();
     for c in changed(params) {
@@ -534,45 +529,57 @@ pub fn check_deliveries(host: &dyn Host, params: &Value) -> Result<Value, String
             continue;
         }
         if let Ok(v) = host.get_as_system(&c.id)
-            && let Some(m) = part(&v, RECIPIENT).and_then(|r| attr_str(r, "mailingId"))
+            && let Some(m) = part(&v, RECIPIENT)
+                .or_else(|| part(&v, ROW))
+                .and_then(|r| attr_str(r, "mailingId"))
         {
             mailings.insert(m);
         }
     }
     for m in mailings {
-        let all = all_as_system(
-            host,
-            RECIPIENT,
-            &format!("mailingId = '{m}'"),
-            mailing::MAX_ROWS * 2,
-        )?
-        .ok_or_else(|| {
-            error(
-                "massmail.list_too_large",
-                "the mailing has more mails than the module checks",
-                json!({ "id": m, "hint": "split the mailing" }),
-            )
-        })?;
+        let mut lines = Vec::new();
+        let mut mails = 0usize;
+        for t in [RECIPIENT, ROW] {
+            let all = all_as_system(
+                host,
+                t,
+                &format!("mailingId = '{m}'"),
+                mailing::MAX_ROWS * 2,
+            )?
+            .ok_or_else(|| {
+                error(
+                    "massmail.list_too_large",
+                    "the mailing has more mails than the module checks",
+                    json!({ "id": m, "hint": "split the mailing" }),
+                )
+            })?;
+            if t == RECIPIENT {
+                mails = all.len();
+            }
+            lines.extend(
+                all.iter()
+                    .map(|v| part(v, t).map_or(0, |r| attr_u64(r, "line"))),
+            );
+        }
         let mut seen = BTreeSet::new();
-        for v in &all {
-            let line = part(v, RECIPIENT).map_or(0, |r| attr_u64(r, "line"));
-            if !seen.insert(line) {
+        for line in &lines {
+            if !seen.insert(*line) {
                 return Err(error(
                     "massmail.duplicate_line",
-                    "a line of the list has two mails",
-                    json!({ "id": m, "line": line, "hint": "repeat the step; the module makes one mail per line" }),
+                    "a line of the list is recorded twice",
+                    json!({ "id": m, "line": line, "hint": "repeat the step; the module makes one mail or row per line" }),
                 ));
             }
         }
         if let Ok(view) = host.get_as_system(&m)
             && let Some(p) = part(&view, PREPARED)
             && !state::state(&view, None).approved()
-            && all.len() as u64 != attr_u64(p, "total")
+            && lines.len() as u64 != attr_u64(p, "total")
         {
             return Err(error(
                 "massmail.mails_mismatch",
-                "the mailing has another number of mails than it has rows prepared",
-                json!({ "id": m, "mails": all.len(), "total": attr_u64(p, "total"), "hint": "discard the mailing and prepare it again" }),
+                "the mailing has another number of mails and rows without a mail than it has rows prepared",
+                json!({ "id": m, "mails": mails, "rows": lines.len() - mails, "total": attr_u64(p, "total"), "hint": "discard the mailing and prepare it again" }),
             ));
         }
     }

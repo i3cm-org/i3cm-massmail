@@ -88,6 +88,10 @@ impl massmail_logic::Host for Kernel<'_> {
         self.0.me()
     }
 
+    fn carrier(&self) -> Result<String, String> {
+        Ok(self.system()?.me())
+    }
+
     fn is_system(&self) -> Result<bool, String> {
         Ok(self.0.me() == self.system()?.me())
     }

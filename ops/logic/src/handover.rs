@@ -5,11 +5,11 @@
 //! the preparation and the number of mails. In the same order the module attaches
 //! `massmail:Approved` (linked to the approval) and `massmail:HandOver`, and freezes the list.
 //!
-//! `stepHandOver` (operations drone, profile `handover`) gives every valid, not skipped mail of
-//! the mailing the order `mail:SendOrder`, a portion of [`PORTION`] mails per call, going by id
-//! from where the last portion ended (`HandOver.after`). It checks first that the approval still
-//! fits the preparation (`massmail.approval_mismatch`, final). With `Stopping` and `final` it ends
-//! without handing anything further over. The last portion detaches `HandOver`.
+//! `stepHandOver` (operations drone, profile `handover`) gives every mail of the mailing (rows
+//! left out or not built have none) the order `mail:SendOrder`, a portion of [`PORTION`] mails
+//! per call, going by id from where the last portion ended (`HandOver.after`). It checks first
+//! that the approval still fits the preparation (`massmail.approval_mismatch`, final). With
+//! `Stopping` and `final` it ends without handing anything further over. The last portion detaches `HandOver`.
 
 use serde_json::{Value, json};
 
@@ -64,7 +64,7 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
             return Err(refuse(
                 "massmail.render_failed_rows",
                 "rows of the list could not be built",
-                "take a corrected list in (discard, then acceptList)",
+                "leave the faulty rows out (skip), or take a corrected list in (discard, then acceptList)",
             ));
         }
         State::Changed => {
@@ -192,10 +192,7 @@ pub fn step_hand_over(host: &dyn Host, params: &Value) -> Result<Value, String> 
     let (list, next) = items(&host.query_as_system(RECIPIENT, &f)?);
     let mut ops = Vec::new();
     for v in &list {
-        let r = part(v, RECIPIENT).cloned().unwrap_or_default();
-        if attr_str(&r, "error").is_some()
-            || attr_str(&r, "skipped").is_some()
-            || has(v, SEND_ORDER)
+        if has(v, SEND_ORDER)
             || has(v, SEND_LOG)
             || v.get("frozen").and_then(Value::as_bool) == Some(true)
         {
