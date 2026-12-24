@@ -983,6 +983,36 @@ fn a_prepared_mailing_has_as_many_mails_as_rows() {
 }
 
 #[test]
+fn a_step_of_discarding_leaves_an_approved_mailing_alone() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    approve(&h, &id, 3).unwrap();
+    // discarding that came in together with the approval
+    h.edit(&id, |o| {
+        o.parts.insert(
+            DISCARDING.into(),
+            json!({ "then": "draft", "phase": "cancel", "portion": 0 })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+    });
+    h.as_("acct-drone");
+    let r = h.run("stepDiscard", &json!({ "id": id })).unwrap();
+    assert_eq!(r["more"], json!(false));
+    assert!(!h.carries(&id, DISCARDING));
+    assert!(h.carries(&id, APPROVED));
+    assert_eq!(recipients_of(&h, &id).len(), 3);
+    assert!(h.calls_of("mail:cancelCampaign").is_empty());
+    assert!(h.calls_of("mail:deleteCampaign").is_empty());
+    h.as_("acct-author");
+    let e = h
+        .run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.approved");
+}
+
+#[test]
 fn discarding_with_delete_takes_list_progress_and_campaign() {
     let h = Fake::new();
     let id = prepared(&h, &mailing_params(), &list_of(30));

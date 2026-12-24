@@ -13,7 +13,10 @@
 //!    `prepare` attaches `Preparing`, `delete` deletes the mailing (its list and progress go with
 //!    it, see the hook `onDeleted`).
 //!
-//! An approved mailing is never discarded (`massmail.approved`).
+//! An approved mailing is never discarded (`massmail.approved`). Every write of the module is
+//! bound to the version of the mailing it read, so an approval in between makes it fail; a step
+//! that finds the mailing approved only detaches `Discarding` and touches neither mails nor
+//! campaign.
 
 use serde_json::{Value, json};
 
@@ -61,9 +64,9 @@ pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     ops.push(
         json!({ "op": "attach", "id": m.id, "type": DISCARDING, "values": {
-        "then": then, "since": stamp(host.now()), "phase": "cancel", "tx": "", "portion": 0 } }),
+        "then": then, "since": stamp(host.now()), "phase": "cancel", "tx": "", "portion": 0, "runBase": 0 } }),
     );
-    host.order_as_system(&Value::Array(ops))?;
+    order_expecting(host, &m.id, &version_of(&m.view), ops)?;
     Ok(json!({ "mailing": m.id, "state": State::Discarding.key() }))
 }
 
@@ -86,6 +89,15 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
         );
     }
     let version = version_of(&view);
+    if state::state(&view, None).approved() {
+        order_expecting(
+            host,
+            &id,
+            &version,
+            vec![json!({ "op": "detach", "id": id, "type": DISCARDING })],
+        )?;
+        return Ok(json!({ "more": false, "tx": "", "portion": 1, "phase": "approved" }));
+    }
     let m = mailing::from_view(host, view, true)?;
     let campaign = json!({ "mailbox": m.mailbox, "campaign": m.id });
     let mut phase = attr_str(&d, "phase").unwrap_or_else(|| "cancel".into());

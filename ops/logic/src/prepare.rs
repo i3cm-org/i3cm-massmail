@@ -459,8 +459,17 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let now = host.get_as_system(&m.id)?;
+    let s = state::state(&now, None);
+    if !matches!(s, State::Draft | State::PrepareFailed) {
+        return Err(error(
+            "massmail.not_draft",
+            "the mailing changed its state while the list was taken in",
+            json!({ "id": m.id, "state": s.key(), "hint": "look at the mailing and try again" }),
+        ));
+    }
     let mut sys = Vec::new();
-    if has(&m.view, PREPARING) {
+    if has(&now, PREPARING) {
         sys.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
     }
     sys.push(json!({ "op": "attach", "id": m.id, "type": PREPARING, "values": fresh(host) }));
@@ -470,7 +479,7 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
     {
         sys.push(json!({ "op": "delete", "id": old }));
     }
-    host.order_as_system(&Value::Array(sys))?;
+    order_expecting(host, &m.id, &version_of(&now), sys)?;
     let short = bytes.len() <= SHORT_BYTES && count_lines(&bytes, &opts) <= SHORT_ROWS;
     let prepared = short && short_way(host, &m.id)?;
     let view = host.get_as_system(&m.id)?;
@@ -529,7 +538,7 @@ pub fn prepare(host: &dyn Host, params: &Value) -> Result<Value, String> {
         ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
     }
     ops.push(json!({ "op": "attach", "id": m.id, "type": PREPARING, "values": fresh(host) }));
-    host.order_as_system(&Value::Array(ops))?;
+    order_expecting(host, &m.id, &version_of(&m.view), ops)?;
     Ok(json!({ "mailing": m.id, "state": State::Preparing.key() }))
 }
 
