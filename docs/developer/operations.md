@@ -657,7 +657,8 @@ whole order, so a step in which `mail` refuses wrote nothing.
 ## The upgrade from 0.3.0
 
 The lifecycle hook `upgradeStock` runs once per tenant when the module is updated, as the carrier,
-in sections of at most 10 mailings; the kernel calls again while it answers `more: true`, and the
+in sections of one mailing each (a call of `mail` that fails aborts the whole section, so it
+holds one mailing only); the kernel calls again while it answers `more: true`, and the
 module's operations answer `module.upgrade_pending` meanwhile. Every step goes by what the objects
 carry, so a call that fails is simply repeated.
 
@@ -698,7 +699,7 @@ again in a further round (three at most); the answer names it in `state.waiting`
 reason}`). An error of the module's own while trying one (an answer of `mail` it cannot use) is
 kept as the reason `error:<error id>`, and the next mailing goes on. A call of `mail` that fails
 aborts the whole run, as every failed call in the kernel does: nothing of it is written. The
-schedule `watchUpgrade` goes on every hour with two of the waiting mailings, in turn by the hour,
+schedule `watchUpgrade` goes on every hour with one of the waiting mailings, in turn by the hour,
 so that one whose call fails keeps none of the others waiting. Until then `progress` answers the
 state `upgrade_pending` with the reason, `discard` tries the mailing once more (see the table
 above), and every other operation answers `massmail.upgrade_pending` with the reason in

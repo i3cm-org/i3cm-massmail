@@ -1,7 +1,7 @@
 //! `upgradeStock`: brings the mailings of an older version (0.3.0 and earlier: the state in the
 //! attribute `status`, rows as `massmail:Delivery`, the list as the mailing's content) into the
 //! form of this version. It runs as the lifecycle hook `upgrade`, as the module's carrier, in
-//! sections: every call works up to [`SECTION`] mailings and answers `more: true` while some are
+//! sections: every call works [`SECTION`] mailing and answers `more: true` while some are
 //! left; the kernel calls again, and the kernel answers `module.upgrade_pending` for the module meanwhile.
 //!
 //! 1. **Nothing may be on its way.** An approved mailing whose rows are not all handed over
@@ -35,8 +35,9 @@ use crate::task;
 use crate::watch::module_only;
 use crate::*;
 
-/// Mailings per call.
-pub const SECTION: usize = 10;
+/// Mailings per call: one, since a call of `mail` that fails aborts the whole call, and with it
+/// what was written for the other mailings of the section.
+pub const SECTION: usize = 1;
 /// Rows of an older version deleted per call and mailing.
 pub const ROWS: usize = 200;
 
@@ -164,8 +165,8 @@ fn draft(host: &dyn Host, view: &Value) -> Result<bool, String> {
 const CANCEL_CALLS: usize = 20;
 /// Rounds over the mailings left waiting within one upgrade; `watchUpgrade` goes on after it.
 const ROUNDS: u64 = 3;
-/// Mailings left waiting `watchUpgrade` tries per run at most.
-pub const WATCH_MAILINGS: usize = 2;
+/// Mailings left waiting `watchUpgrade` tries per run at most: one, as with [`SECTION`].
+pub const WATCH_MAILINGS: usize = 1;
 /// Unfrozen mails of one campaign read per try at most; with more the mailing waits (`counting`).
 pub const COUNT_MAX: usize = 2000;
 /// Mails of a campaign never sent (drafts, failed ones) deleted per try at most, 50 per order.

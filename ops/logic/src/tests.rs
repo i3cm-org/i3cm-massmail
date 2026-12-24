@@ -2706,7 +2706,7 @@ fn the_hourly_check_tries_the_waiting_mailings_in_turn() {
     }
     upgrade_all(&h);
     let at = |h: &Fake, id: &str| h.attrs(id, MAILING)["upgradeWaitingAt"].clone();
-    // two per run, in turn by the hour: within three hours every one is tried
+    // one per run, in turn by the hour: within three hours every one is tried
     let mut tried = std::collections::BTreeSet::new();
     for _ in 0..3 {
         let before: Vec<Value> = ["oa", "ob", "oc"].iter().map(|id| at(&h, id)).collect();
@@ -2725,7 +2725,7 @@ fn the_hourly_check_tries_the_waiting_mailings_in_turn() {
     assert_eq!(tried.len(), 3);
     assert_eq!(h.send_all(&[]), 3);
     let mut migrated = 0;
-    for _ in 0..2 {
+    for _ in 0..3 {
         h.advance(3600);
         migrated += h.run_as_system("watchUpgrade", &json!({})).unwrap()["migrated"]
             .as_u64()
@@ -2988,18 +2988,19 @@ fn an_error_of_one_mailing_keeps_the_next_from_waiting() {
     legacy_with_queued(&h, "ob", "cancelled", 0);
     // mail answers no probe for the first: its error, and the next goes on
     h.answer("mail:deleteCampaign", Ok(json!({ "campaign": "x" })));
-    let state = h
-        .run_as_system(
+    let call = |state: &Value| {
+        h.run_as_system(
             "upgradeStock",
-            &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0" }),
+            &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0", "state": state }),
         )
-        .unwrap()["state"]
-        .clone();
-    assert_eq!(state["waiting"][0]["id"], json!("oa"));
-    assert_eq!(
-        state["waiting"][0]["reason"],
-        json!("error:massmail.bad_answer")
-    );
+        .unwrap()
+    };
+    // one mailing per section: the first keeps its error, the next section goes on with the other
+    let r = call(&Value::Null);
+    assert_eq!(r["more"], json!(true));
+    assert!(h.attrs("ob", MAILING).get("status").is_some());
+    let r = call(&r["state"]);
+    assert_eq!(r["more"], json!(true));
     assert_eq!(
         h.attrs("oa", MAILING)["upgradeWaiting"],
         json!("error:massmail.bad_answer")
