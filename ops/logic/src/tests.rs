@@ -433,6 +433,18 @@ fn no_package_and_no_generator_any_more() {
 // ---------- approving and handing over ----------
 
 #[test]
+fn only_a_person_starts_approve_and_no_module_code() {
+    let module =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../i3cm/module.ts"))
+            .unwrap();
+    let line = module
+        .lines()
+        .find(|l| l.contains("name: \"approve\""))
+        .unwrap();
+    assert!(line.contains("humanOnly: true"), "{line}");
+}
+
+#[test]
 fn approve_needs_a_person_the_count_and_four_eyes() {
     let h = Fake::new();
     let mut p = mailing_params();

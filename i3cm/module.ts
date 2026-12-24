@@ -42,7 +42,9 @@ export const profiles: Profile[] = [
     { sign: "+", art: ["write"], types: ["tasks:Task"], room: "massmail" } ] },
   /**
    * Approves mailings (`approve` creates a `massmail:Approval` in the approver's identity). Only
-   * accounts of persons approve (`massmail.human_required` for agents and drones). With
+   * accounts of persons approve: the operation is `humanOnly` (the kernel answers
+   * `operation.human_only` to agents, drones and module code), and the module checks it again
+   * (`massmail.human_required`). With
    * `fourEyes` on a mailing its author may not approve it, even with this profile. Stops, resumes
    * and ends mailings. The responsible role of the task `approve`.
    */
@@ -124,7 +126,7 @@ export const operations: OperationDef[] = [
   { name: "discard", impersonates: ["system"] },
   { name: "stepDiscard", impersonates: ["system"] },
   { name: "failStep", impersonates: ["system"] },
-  { name: "approve", impersonates: ["system"] },
+  { name: "approve", impersonates: ["system"], humanOnly: true },
   { name: "stepHandOver", impersonates: ["system"] },
   { name: "stop", impersonates: ["system"] },
   { name: "resume", impersonates: ["system"] },
