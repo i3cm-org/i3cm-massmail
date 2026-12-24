@@ -52,7 +52,11 @@ pub fn approve(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let input = mailing::input_fingerprint(host, &sys)?;
     let s = state::state(&sys.view, Some(&input));
     let refuse = |eid: &str, d: &str, hint: &str| {
-        error(eid, d, json!({ "id": m.id, "state": s.key(), "hint": hint }))
+        error(
+            eid,
+            d,
+            json!({ "id": m.id, "state": s.key(), "hint": hint }),
+        )
     };
     match s {
         State::Checked => {}
@@ -157,7 +161,9 @@ pub fn step_hand_over(host: &dyn Host, params: &Value) -> Result<Value, String> 
         return Ok(json!({ "more": false, "tx": "" }));
     };
     if crate::prepare::repeated(params, &h) {
-        return Ok(json!({ "more": true, "tx": "", "repeated": true, "portion": params["portion"], "progress": { "done": attr_u64(&h, "done") } }));
+        return Ok(
+            json!({ "more": true, "tx": "", "repeated": true, "portion": params["portion"], "progress": { "done": attr_u64(&h, "done") } }),
+        );
     }
     let n = crate::prepare::applied(params, &h);
     let version = version_of(&view);
@@ -210,7 +216,9 @@ pub fn step_hand_over(host: &dyn Host, params: &Value) -> Result<Value, String> 
     });
     ops.extend(progress_ops(host, &m, "handover", done, total)?);
     order_expecting(host, &m.id, &version, ops)?;
-    Ok(json!({ "more": more, "tx": "", "portion": n, "progress": { "done": done, "total": total } }))
+    Ok(
+        json!({ "more": more, "tx": "", "portion": n, "progress": { "done": done, "total": total } }),
+    )
 }
 
 /// `failStep {id, tx?, kind, error}`: the drone reports a step of discarding, handing over or

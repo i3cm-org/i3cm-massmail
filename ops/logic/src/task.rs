@@ -107,7 +107,9 @@ pub fn wanted(view: &Value, s: State) -> Option<Wanted> {
         }
         // a mailing of an older version, closed and frozen by the upgrade, wants no task
         State::Closed
-            if part(view, CLOSED).and_then(|a| a.get("migrated")).and_then(Value::as_bool)
+            if part(view, CLOSED)
+                .and_then(|a| a.get("migrated"))
+                .and_then(Value::as_bool)
                 == Some(true) =>
         {
             return None;

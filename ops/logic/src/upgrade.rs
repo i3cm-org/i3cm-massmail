@@ -75,7 +75,8 @@ fn finish(host: &dyn Host, view: &Value, a: &Map<String, Value>) -> Result<(), S
         .or_else(|| attr_str(a, "approvedAt"))
         .unwrap_or_else(|| stamp(host.now()));
     let mut ops = detach_old(view, &id);
-    ops.push(json!({ "op": "attach", "id": id, "type": CLOSED, "values": {
+    ops.push(
+        json!({ "op": "attach", "id": id, "type": CLOSED, "values": {
         "at": at,
         "reason": if status == "approved" { "sent" } else { "ended" },
         "mails": attr_u64(a, "rows"),
@@ -84,7 +85,8 @@ fn finish(host: &dyn Host, view: &Value, a: &Map<String, Value>) -> Result<(), S
         "skippedRows": attr_u64(a, "skipped"),
         "errorRows": attr_u64(a, "checkFailed"),
         "migrated": true,
-    } }));
+    } }),
+    );
     ops.push(json!({ "op": "freeze", "id": id }));
     host.order_as_system(&Value::Array(ops))?;
     Ok(())
@@ -121,10 +123,14 @@ fn draft(host: &dyn Host, view: &Value) -> Result<bool, String> {
             .and_then(Value::as_str)
             .unwrap_or("recipients.csv");
         let room = room_of(view).unwrap_or_else(|| ROOM.into());
-        ops.push(json!({ "op": "create", "ref": "list", "room": room, "types": { LIST: {
-            "name": filename, "mailingId": id, "options": opts.to_json() } } }));
-        ops.push(json!({ "op": "content", "id": "list", "ticket": ticket, "filename": filename,
-            "mediaType": c.get("mediaType").cloned().unwrap_or(json!("text/csv")) }));
+        ops.push(
+            json!({ "op": "create", "ref": "list", "room": room, "types": { LIST: {
+            "name": filename, "mailingId": id, "options": opts.to_json() } } }),
+        );
+        ops.push(
+            json!({ "op": "content", "id": "list", "ticket": ticket, "filename": filename,
+            "mediaType": c.get("mediaType").cloned().unwrap_or(json!("text/csv")) }),
+        );
         ops.push(json!({ "op": "link", "reference": LINK_LIST, "from": id, "to": "list" }));
     }
     let cleared: Map<String, Value> = LEGACY_ATTRS

@@ -150,7 +150,9 @@ fn back_end(reference: &str) -> String {
 pub(crate) fn declared_hooks() -> Vec<Hook> {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../i3cm");
     let module = std::fs::read_to_string(format!("{root}/module.ts")).unwrap();
-    let start = module.find("export const hooks").expect("hooks in module.ts");
+    let start = module
+        .find("export const hooks")
+        .expect("hooks in module.ts");
     let body = &module[start..];
     let body = &body[..body.find("];").unwrap()];
     let field = |line: &str, k: &str| -> Option<String> {
@@ -276,7 +278,8 @@ fn object_view(id: &str, o: &Obj) -> Value {
     let mut v = json!({ "id": id, "room": o.room, "rooms": [o.room], "parts": parts, "types": types,
         "references": o.refs, "_version": o.version, "created_by": o.created_by, "frozen": o.frozen });
     if let Some((c, mt, name)) = &o.content {
-        v["content"] = json!({ "size": c.len(), "mediaType": mt, "filename": name, "sha256": sha256_hex(c) });
+        v["content"] =
+            json!({ "size": c.len(), "mediaType": mt, "filename": name, "sha256": sha256_hex(c) });
     }
     v
 }
@@ -408,7 +411,14 @@ impl Fake {
             .objects
             .get(id)
             .map(|o| object_view(id, o))
-            .ok_or_else(|| kerr("object.not_found", 404, "no such object", json!({ "id": id })))
+            .ok_or_else(|| {
+                kerr(
+                    "object.not_found",
+                    404,
+                    "no such object",
+                    json!({ "id": id }),
+                )
+            })
     }
 
     pub fn attrs(&self, id: &str, t: &str) -> Map<String, Value> {
@@ -532,14 +542,18 @@ impl Fake {
                 .iter()
                 .filter(|(_, c)| c.types.contains(&t))
                 .filter(|(_, c)| h.on.is_empty() || h.on.iter().any(|k| c.kinds.contains(k)))
-                .map(|(id, c)| json!({ "id": id, "kinds": c.kinds, "deleted": c.deleted,
-                    "attached": c.attached, "detached": c.detached, "by": c.by }))
+                .map(|(id, c)| {
+                    json!({ "id": id, "kinds": c.kinds, "deleted": c.deleted,
+                    "attached": c.attached, "detached": c.detached, "by": c.by })
+                })
                 .collect();
             if list.is_empty() {
                 continue;
             }
             let params = json!({ "phase": "transaction", "type": t, "changed": list, "page": 0, "pages": 1 });
-            self.hook_runs.borrow_mut().push((h.op.clone(), params.clone()));
+            self.hook_runs
+                .borrow_mut()
+                .push((h.op.clone(), params.clone()));
             let f = crate::operation(&h.op).expect("hook op");
             *self.read_only.borrow_mut() += 1;
             let r = self.with_ident(CARRIER, || f(self, &params));
@@ -567,7 +581,14 @@ impl Fake {
     }
 
     /// Run the hooks of `phase` and event `on` for the types `types`.
-    fn fire(&self, phase: &str, on: &str, types: &[String], end: Option<&str>, base: &Value) -> Result<(), String> {
+    fn fire(
+        &self,
+        phase: &str,
+        on: &str,
+        types: &[String],
+        end: Option<&str>,
+        base: &Value,
+    ) -> Result<(), String> {
         let hooks: Vec<Hook> = self
             .hooks
             .iter()
@@ -578,7 +599,8 @@ impl Fake {
             .collect();
         let mut seen = BTreeSet::new();
         for h in hooks {
-            if self.muted.borrow().contains(&h.op) || !seen.insert((h.op.clone(), h.type_.clone())) {
+            if self.muted.borrow().contains(&h.op) || !seen.insert((h.op.clone(), h.type_.clone()))
+            {
                 continue;
             }
             if *self.depth.borrow() >= 16 {
@@ -588,7 +610,9 @@ impl Fake {
             params["phase"] = json!(phase);
             params["on"] = json!(on);
             params["type"] = json!(h.type_);
-            self.hook_runs.borrow_mut().push((h.op.clone(), params.clone()));
+            self.hook_runs
+                .borrow_mut()
+                .push((h.op.clone(), params.clone()));
             let f = crate::operation(&h.op).expect("hook op");
             *self.depth.borrow_mut() += 1;
             if phase == "before" {
@@ -614,18 +638,25 @@ impl Fake {
     }
 
     fn get_obj(&self, id: &str) -> Result<Obj, String> {
-        self.k
-            .borrow()
-            .objects
-            .get(id)
-            .cloned()
-            .ok_or_else(|| kerr("object.not_found", 404, "no such object", json!({ "id": id })))
+        self.k.borrow().objects.get(id).cloned().ok_or_else(|| {
+            kerr(
+                "object.not_found",
+                404,
+                "no such object",
+                json!({ "id": id }),
+            )
+        })
     }
 
     fn writable(&self, id: &str) -> Result<Obj, String> {
         let o = self.get_obj(id)?;
         if o.frozen {
-            return Err(kerr("object.frozen", 409, "the object is frozen", json!({ "id": id })));
+            return Err(kerr(
+                "object.frozen",
+                409,
+                "the object is frozen",
+                json!({ "id": id }),
+            ));
         }
         Ok(o)
     }
@@ -635,7 +666,12 @@ impl Fake {
         if self.allowed(&who, &format!("{art}@{t}")) {
             Ok(())
         } else {
-            Err(kerr("rights.denied", 403, "no right", json!({ "art": art, "type": t })))
+            Err(kerr(
+                "rights.denied",
+                403,
+                "no right",
+                json!({ "art": art, "type": t }),
+            ))
         }
     }
 
@@ -648,12 +684,20 @@ impl Fake {
     /// Apply an order in the identity on top.
     fn apply(&self, ops: &Value) -> Result<Value, String> {
         if *self.read_only.borrow() > 0 {
-            return Err(kerr("module.read_only", 409, "a hook that only reads", json!({ "reason": "hook" })));
+            return Err(kerr(
+                "module.read_only",
+                409,
+                "a hook that only reads",
+                json!({ "reason": "hook" }),
+            ));
         }
         let (list, expect) = match ops {
             Value::Array(a) => (a.clone(), None),
             Value::Object(o) => (
-                o.get("ops").and_then(Value::as_array).cloned().unwrap_or_default(),
+                o.get("ops")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
                 o.get("expectVersions").and_then(Value::as_object).cloned(),
             ),
             _ => (vec![], None),
@@ -662,7 +706,12 @@ impl Fake {
             for (id, v) in e {
                 let have = self.get_obj(&id)?.version;
                 if Some(have) != v.as_i64() {
-                    return Err(kerr("version.changed", 409, "the object changed", json!({ "id": id })));
+                    return Err(kerr(
+                        "version.changed",
+                        409,
+                        "the object changed",
+                        json!({ "id": id }),
+                    ));
                 }
             }
         }
@@ -693,7 +742,13 @@ impl Fake {
                     self.may_do("create", t)?;
                 }
                 let tnames: Vec<String> = types.keys().cloned().collect();
-                self.fire("before", "create", &tnames, None, &json!({ "id": null, "op": op }))?;
+                self.fire(
+                    "before",
+                    "create",
+                    &tnames,
+                    None,
+                    &json!({ "id": null, "op": op }),
+                )?;
                 let new = {
                     let mut k = self.k.borrow_mut();
                     k.next += 1;
@@ -717,7 +772,13 @@ impl Fake {
                 }
                 self.k.borrow_mut().objects.insert(new.clone(), o);
                 self.note(&new, "create", |_| {});
-                self.fire("after", "create", &tnames, None, &json!({ "id": new, "op": op }))?;
+                self.fire(
+                    "after",
+                    "create",
+                    &tnames,
+                    None,
+                    &json!({ "id": new, "op": op }),
+                )?;
                 Ok(op["ref"].as_str().map(|r| (r.to_string(), new)))
             }
             "update" => {
@@ -727,13 +788,24 @@ impl Fake {
                     self.may_do("write", t)?;
                 }
                 let tnames: Vec<String> = types.keys().cloned().collect();
-                self.fire("before", "update", &tnames, None, &json!({ "id": id, "op": op }))?;
+                self.fire(
+                    "before",
+                    "update",
+                    &tnames,
+                    None,
+                    &json!({ "id": id, "op": op }),
+                )?;
                 {
                     let mut k = self.k.borrow_mut();
                     let o = k.objects.get_mut(&id).unwrap();
                     for (t, v) in &types {
                         let Some(p) = o.parts.get_mut(t) else {
-                            return Err(kerr("type.not_attached", 409, "the object does not carry the type", json!({ "id": id, "type": t })));
+                            return Err(kerr(
+                                "type.not_attached",
+                                409,
+                                "the object does not carry the type",
+                                json!({ "id": id, "type": t }),
+                            ));
                         };
                         for (a, x) in v.as_object().cloned().unwrap_or_default() {
                             if x.is_null() {
@@ -746,7 +818,13 @@ impl Fake {
                     o.version += 1;
                 }
                 self.note(&id, "update", |_| {});
-                self.fire("after", "update", &tnames, None, &json!({ "id": id, "op": op }))?;
+                self.fire(
+                    "after",
+                    "update",
+                    &tnames,
+                    None,
+                    &json!({ "id": id, "op": op }),
+                )?;
                 Ok(None)
             }
             "delete" => {
@@ -755,7 +833,13 @@ impl Fake {
                 for t in &tnames {
                     self.may_do("delete", t)?;
                 }
-                self.fire("before", "delete", &tnames, None, &json!({ "id": id, "op": op }))?;
+                self.fire(
+                    "before",
+                    "delete",
+                    &tnames,
+                    None,
+                    &json!({ "id": id, "op": op }),
+                )?;
                 self.note(&id, "delete", |c| c.deleted = true);
                 {
                     let mut k = self.k.borrow_mut();
@@ -767,7 +851,13 @@ impl Fake {
                         other.refs.retain(|_, l| !l.is_empty());
                     }
                 }
-                self.fire("after", "delete", &tnames, None, &json!({ "id": id, "op": op }))?;
+                self.fire(
+                    "after",
+                    "delete",
+                    &tnames,
+                    None,
+                    &json!({ "id": id, "op": op }),
+                )?;
                 Ok(None)
             }
             "attach" => {
@@ -775,17 +865,39 @@ impl Fake {
                 let t = op["type"].as_str().unwrap_or_default().to_string();
                 self.may_do("create", &t)?;
                 if o.parts.contains_key(&t) {
-                    return Err(kerr("type.already_attached", 409, "the type is attached already", json!({ "id": id, "type": t })));
+                    return Err(kerr(
+                        "type.already_attached",
+                        409,
+                        "the type is attached already",
+                        json!({ "id": id, "type": t }),
+                    ));
                 }
                 if t == RECIPIENT && !o.parts.contains_key(MAIL) {
-                    return Err(kerr("type.requires_unmet", 409, "needs mail:Mail", json!({ "id": id })));
+                    return Err(kerr(
+                        "type.requires_unmet",
+                        409,
+                        "needs mail:Mail",
+                        json!({ "id": id }),
+                    ));
                 }
                 let values = op.get("values").cloned().unwrap_or(json!({}));
                 let hop = json!({ "op": "attach", "id": id, "types": { t.clone(): values } });
                 let mut all: Vec<String> = o.parts.keys().cloned().collect();
                 all.push(t.clone());
-                self.fire("before", "create", std::slice::from_ref(&t), None, &json!({ "id": id, "op": hop }))?;
-                self.fire("before", "attach", &all, None, &json!({ "id": id, "typeName": t, "op": op }))?;
+                self.fire(
+                    "before",
+                    "create",
+                    std::slice::from_ref(&t),
+                    None,
+                    &json!({ "id": id, "op": hop }),
+                )?;
+                self.fire(
+                    "before",
+                    "attach",
+                    &all,
+                    None,
+                    &json!({ "id": id, "typeName": t, "op": op }),
+                )?;
                 {
                     let mut k = self.k.borrow_mut();
                     let o = k.objects.get_mut(&id).unwrap();
@@ -802,8 +914,20 @@ impl Fake {
                 self.note(&id, "attach", |c| {
                     c.attached.insert(t.clone());
                 });
-                self.fire("after", "create", std::slice::from_ref(&t), None, &json!({ "id": id, "op": hop }))?;
-                self.fire("after", "attach", &all, None, &json!({ "id": id, "typeName": t, "op": op }))?;
+                self.fire(
+                    "after",
+                    "create",
+                    std::slice::from_ref(&t),
+                    None,
+                    &json!({ "id": id, "op": hop }),
+                )?;
+                self.fire(
+                    "after",
+                    "attach",
+                    &all,
+                    None,
+                    &json!({ "id": id, "typeName": t, "op": op }),
+                )?;
                 Ok(None)
             }
             "detach" => {
@@ -811,11 +935,28 @@ impl Fake {
                 let t = op["type"].as_str().unwrap_or_default().to_string();
                 self.may_do("delete", &t)?;
                 if !o.parts.contains_key(&t) {
-                    return Err(kerr("type.not_attached", 409, "the type is not attached", json!({ "id": id, "type": t })));
+                    return Err(kerr(
+                        "type.not_attached",
+                        409,
+                        "the type is not attached",
+                        json!({ "id": id, "type": t }),
+                    ));
                 }
                 let all: Vec<String> = o.parts.keys().cloned().collect();
-                self.fire("before", "delete", std::slice::from_ref(&t), None, &json!({ "id": id, "op": op }))?;
-                self.fire("before", "detach", &all, None, &json!({ "id": id, "typeName": t, "op": op }))?;
+                self.fire(
+                    "before",
+                    "delete",
+                    std::slice::from_ref(&t),
+                    None,
+                    &json!({ "id": id, "op": op }),
+                )?;
+                self.fire(
+                    "before",
+                    "detach",
+                    &all,
+                    None,
+                    &json!({ "id": id, "typeName": t, "op": op }),
+                )?;
                 self.note(&id, "detach", |c| {
                     c.detached.insert(t.clone());
                 });
@@ -825,8 +966,20 @@ impl Fake {
                     o.parts.remove(&t);
                     o.version += 1;
                 }
-                self.fire("after", "delete", std::slice::from_ref(&t), None, &json!({ "id": id, "op": op }))?;
-                self.fire("after", "detach", &all, None, &json!({ "id": id, "typeName": t, "op": op }))?;
+                self.fire(
+                    "after",
+                    "delete",
+                    std::slice::from_ref(&t),
+                    None,
+                    &json!({ "id": id, "op": op }),
+                )?;
+                self.fire(
+                    "after",
+                    "detach",
+                    &all,
+                    None,
+                    &json!({ "id": id, "typeName": t, "op": op }),
+                )?;
                 Ok(None)
             }
             "link" => {
@@ -846,7 +999,13 @@ impl Fake {
                 self.fire("before", "link", &ttypes, Some(&back), &rbase)?;
                 {
                     let mut k = self.k.borrow_mut();
-                    k.objects.get_mut(&from).unwrap().refs.entry(end.into()).or_default().push(to.clone());
+                    k.objects
+                        .get_mut(&from)
+                        .unwrap()
+                        .refs
+                        .entry(end.into())
+                        .or_default()
+                        .push(to.clone());
                     if let Some(o) = k.objects.get_mut(&to) {
                         o.refs.entry(back.clone()).or_default().push(from.clone());
                     }
@@ -862,7 +1021,8 @@ impl Fake {
                 let end = op["end"].as_str().unwrap_or_default().to_string();
                 let target = op.get("target").and_then(Value::as_str).map(String::from);
                 self.writable(&id)?;
-                let others: Vec<String> = self.get_obj(&id)?
+                let others: Vec<String> = self
+                    .get_obj(&id)?
                     .refs
                     .get(&end)
                     .cloned()
@@ -898,15 +1058,29 @@ impl Fake {
             "content" => {
                 self.writable(&id)?;
                 let ticket = op["ticket"].as_str().unwrap_or_default();
-                let bytes = self.k.borrow().uploads.get(ticket).cloned().ok_or_else(|| {
-                    kerr("upload.not_found", 404, "no such upload", json!({ "ticket": ticket }))
-                })?;
+                let bytes = self
+                    .k
+                    .borrow()
+                    .uploads
+                    .get(ticket)
+                    .cloned()
+                    .ok_or_else(|| {
+                        kerr(
+                            "upload.not_found",
+                            404,
+                            "no such upload",
+                            json!({ "ticket": ticket }),
+                        )
+                    })?;
                 {
                     let mut k = self.k.borrow_mut();
                     let o = k.objects.get_mut(&id).unwrap();
                     o.content = Some((
                         bytes,
-                        op["mediaType"].as_str().unwrap_or("application/octet-stream").into(),
+                        op["mediaType"]
+                            .as_str()
+                            .unwrap_or("application/octet-stream")
+                            .into(),
                         op["filename"].as_str().unwrap_or("file").into(),
                     ));
                     o.version += 1;
@@ -917,7 +1091,12 @@ impl Fake {
             "freeze" => {
                 let o = self.writable(&id)?;
                 if let Some(t) = NO_FREEZE.iter().find(|t| o.parts.contains_key(**t)) {
-                    return Err(kerr("object.no_freeze", 409, "a type of the object is never frozen", json!({ "id": id, "type": t })));
+                    return Err(kerr(
+                        "object.no_freeze",
+                        409,
+                        "a type of the object is never frozen",
+                        json!({ "id": id, "type": t }),
+                    ));
                 }
                 {
                     let mut k = self.k.borrow_mut();
@@ -928,7 +1107,12 @@ impl Fake {
                 self.note(&id, "freeze", |_| {});
                 Ok(None)
             }
-            _ => Err(kerr("order.bad", 400, "unknown operation", json!({ "op": kind }))),
+            _ => Err(kerr(
+                "order.bad",
+                400,
+                "unknown operation",
+                json!({ "op": kind }),
+            )),
         }
     }
 
@@ -1012,7 +1196,12 @@ impl Fake {
     fn compose(&self, p: &Value) -> Result<Value, String> {
         let mailbox = p["mailbox"].as_str().unwrap_or_default().to_string();
         let mb = self.get_obj(&mailbox).map_err(|_| {
-            kerr("mail.not_found", 404, "no such mailbox", json!({ "mailbox": mailbox }))
+            kerr(
+                "mail.not_found",
+                404,
+                "no such mailbox",
+                json!({ "mailbox": mailbox }),
+            )
         })?;
         if !mb.parts.contains_key(MAILBOX) {
             return Err(kerr("mail.not_found", 404, "not a mailbox", json!({})));
@@ -1021,17 +1210,27 @@ impl Fake {
         let key = p["campaignKey"].as_str().unwrap_or_default().to_string();
         let slot = format!("{campaign}|{key}");
         let taken = self.k.borrow().objects.values().any(|o| {
-            o.parts
-                .get(MAIL)
-                .is_some_and(|a| a.get("campaignSlot").and_then(Value::as_str) == Some(slot.as_str()))
+            o.parts.get(MAIL).is_some_and(|a| {
+                a.get("campaignSlot").and_then(Value::as_str) == Some(slot.as_str())
+            })
         });
         if taken {
-            return Err(kerr("value.not_unique", 409, "the campaign key is taken", json!({ "campaignKey": key })));
+            return Err(kerr(
+                "value.not_unique",
+                409,
+                "the campaign key is taken",
+                json!({ "campaignKey": key }),
+            ));
         }
         let c = match self.campaign_of(&mailbox, &campaign) {
             Some(c) => {
                 if self.attrs(&c, CAMPAIGN).get("cancelled") == Some(&json!(true)) {
-                    return Err(kerr("mail.campaign_cancelled", 409, "the campaign is cancelled", json!({ "campaign": campaign })));
+                    return Err(kerr(
+                        "mail.campaign_cancelled",
+                        409,
+                        "the campaign is cancelled",
+                        json!({ "campaign": campaign }),
+                    ));
                 }
                 c
             }
@@ -1060,7 +1259,12 @@ impl Fake {
             return Ok(json!({ k: v, "campaign": null }));
         };
         if self.attrs(&c, CAMPAIGN).get("cancelled") == Some(&json!(true)) && k == "paused" {
-            return Err(kerr("mail.campaign_cancelled", 409, "the campaign is cancelled", json!({ "campaign": campaign })));
+            return Err(kerr(
+                "mail.campaign_cancelled",
+                409,
+                "the campaign is cancelled",
+                json!({ "campaign": campaign }),
+            ));
         }
         self.mail_write(json!([{ "op": "update", "id": c, "types": { CAMPAIGN: { k: v } } }]))?;
         Ok(json!({ k: v, "campaign": c }))
@@ -1072,7 +1276,9 @@ impl Fake {
         let Some(c) = self.campaign_of(mailbox, campaign) else {
             return Ok(json!({ "cancelled": 0, "more": false }));
         };
-        self.mail_write(json!([{ "op": "update", "id": c, "types": { CAMPAIGN: { "cancelled": true } } }]))?;
+        self.mail_write(
+            json!([{ "op": "update", "id": c, "types": { CAMPAIGN: { "cancelled": true } } }]),
+        )?;
         let open: Vec<String> = self
             .mails_of(campaign)
             .into_iter()
@@ -1103,13 +1309,21 @@ impl Fake {
                 mails
                     .iter()
                     .filter(|m| {
-                        self.attrs(m, SEND_LOG).get("outcome").and_then(Value::as_str) == Some(o)
+                        self.attrs(m, SEND_LOG)
+                            .get("outcome")
+                            .and_then(Value::as_str)
+                            == Some(o)
                     })
                     .count()
             };
             let open = mails.iter().filter(|m| self.carries(m, SEND_ORDER)).count();
-            return Err(kerr("mail.campaign_in_use", 409, "the campaign still has mails", json!({
-                "open": open, "sent": count("sent"), "failed": count("failed"), "more": true, "until": null })));
+            return Err(kerr(
+                "mail.campaign_in_use",
+                409,
+                "the campaign still has mails",
+                json!({
+                "open": open, "sent": count("sent"), "failed": count("failed"), "more": true, "until": null }),
+            ));
         }
         self.mail_write(json!([{ "op": "delete", "id": c }]))?;
         Ok(json!({ "more": false }))
@@ -1122,20 +1336,28 @@ impl Fake {
         let mut n = 0;
         for m in open {
             let a = self.attrs(&m, MAIL);
-            let campaign = a.get("campaign").and_then(Value::as_str).unwrap_or_default().to_string();
-            let paused = self
-                .of_type(CAMPAIGN)
-                .iter()
-                .any(|c| {
-                    let ca = self.attrs(c, CAMPAIGN);
-                    ca.get("mailing").and_then(Value::as_str) == Some(campaign.as_str())
-                        && ca.get("paused") == Some(&json!(true))
-                });
+            let campaign = a
+                .get("campaign")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let paused = self.of_type(CAMPAIGN).iter().any(|c| {
+                let ca = self.attrs(c, CAMPAIGN);
+                ca.get("mailing").and_then(Value::as_str) == Some(campaign.as_str())
+                    && ca.get("paused") == Some(&json!(true))
+            });
             if paused {
                 continue;
             }
-            let key = a.get("campaignKey").and_then(Value::as_str).unwrap_or_default();
-            let outcome = if failing.contains(&key) { "failed" } else { "sent" };
+            let key = a
+                .get("campaignKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let outcome = if failing.contains(&key) {
+                "failed"
+            } else {
+                "sent"
+            };
             self.edit(&m, |o| {
                 o.parts.remove(SEND_ORDER);
                 let mut l = Map::new();
@@ -1152,7 +1374,12 @@ impl Fake {
 
     fn call_in(&self, op: &str, params: &Value) -> Result<Value, String> {
         self.calls.borrow_mut().push((op.into(), params.clone()));
-        if let Some(a) = self.answers.borrow_mut().get_mut(op).and_then(VecDeque::pop_front) {
+        if let Some(a) = self
+            .answers
+            .borrow_mut()
+            .get_mut(op)
+            .and_then(VecDeque::pop_front)
+        {
             return a.map_err(|e| self.fail(e));
         }
         let r = match op {
@@ -1161,7 +1388,12 @@ impl Fake {
             "mail:resumeCampaign" => self.set_campaign(params, "paused", false),
             "mail:cancelCampaign" => self.cancel_campaign(params),
             "mail:deleteCampaign" => self.delete_campaign(params),
-            _ => Err(kerr("module.unknown_operation", 404, "no such operation", json!({ "op": op }))),
+            _ => Err(kerr(
+                "module.unknown_operation",
+                404,
+                "no such operation",
+                json!({ "op": op }),
+            )),
         };
         r.map_err(|e| self.fail(e))
     }
@@ -1171,7 +1403,12 @@ impl Host for Fake {
     fn get(&self, id: &str) -> Result<Value, String> {
         let who = self.who();
         if who != CARRIER && self.hidden.borrow().contains(id) {
-            return Err(kerr("object.not_found", 404, "no such object", json!({ "id": id })));
+            return Err(kerr(
+                "object.not_found",
+                404,
+                "no such object",
+                json!({ "id": id }),
+            ));
         }
         let v = self.view(id)?;
         let mut v = v;
@@ -1199,7 +1436,8 @@ impl Host for Fake {
     }
 
     fn order_as_system(&self, ops: &Value) -> Result<Value, String> {
-        self.with_ident(CARRIER, || self.apply(ops)).map_err(|e| self.fail(e))
+        self.with_ident(CARRIER, || self.apply(ops))
+            .map_err(|e| self.fail(e))
     }
 
     fn get_as_system(&self, id: &str) -> Result<Value, String> {
@@ -1211,12 +1449,14 @@ impl Host for Fake {
     }
 
     fn upload(&self, ticket: &str) -> Result<Vec<u8>, String> {
-        self.k
-            .borrow()
-            .uploads
-            .get(ticket)
-            .cloned()
-            .ok_or_else(|| kerr("upload.not_found", 404, "no such upload", json!({ "ticket": ticket })))
+        self.k.borrow().uploads.get(ticket).cloned().ok_or_else(|| {
+            kerr(
+                "upload.not_found",
+                404,
+                "no such upload",
+                json!({ "ticket": ticket }),
+            )
+        })
     }
 
     fn put_upload_as_system(&self, bytes: &[u8]) -> Result<String, String> {

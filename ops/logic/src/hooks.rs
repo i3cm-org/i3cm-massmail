@@ -313,9 +313,8 @@ pub fn check_approval(host: &dyn Host, params: &Value) -> Result<Value, String> 
         }
         let a = host.get_as_system(&c.id)?;
         let fits = refs(&a, "mailing").into_iter().next().is_some_and(|m| {
-            host.get_as_system(&m).is_ok_and(|mv| {
-                has(&mv, APPROVED) && refs(&mv, "approval").contains(&c.id)
-            })
+            host.get_as_system(&m)
+                .is_ok_and(|mv| has(&mv, APPROVED) && refs(&mv, "approval").contains(&c.id))
         });
         if !fits {
             return Err(error(
@@ -366,7 +365,10 @@ pub fn on_stopping(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if has(&view, CLOSED) {
         return Ok(json!({}));
     }
-    let mailbox = refs(&view, "mailbox").into_iter().next().unwrap_or_default();
+    let mailbox = refs(&view, "mailbox")
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     let campaign = json!({ "mailbox": mailbox, "campaign": id });
     match op.as_str() {
         "attach" => {

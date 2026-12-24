@@ -31,7 +31,10 @@ fn not_stoppable(id: &str, s: State) -> String {
 /// identity, or sets `final` at one that hangs. Answers `{mailing, state}`.
 pub fn stop(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
-    let fin = params.get("final").and_then(Value::as_bool).unwrap_or(false);
+    let fin = params
+        .get("final")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let m = mailing::load(host, &id, false)?;
     let s = state::state(&m.view, None);
     if !s.approved() || s == State::Closed {
@@ -166,7 +169,10 @@ pub fn step_cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Ok(json!({ "more": false, "tx": "" }));
     }
     let mid = id_of(&view);
-    let mailbox = refs(&view, "mailbox").into_iter().next().unwrap_or_default();
+    let mailbox = refs(&view, "mailbox")
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     let r = host.call_as_system(
         "mail:cancelCampaign",
         &json!({ "mailbox": mailbox, "campaign": mid }),

@@ -47,7 +47,10 @@ fn new_mailing(h: &Fake, params: &Value) -> String {
 fn accept(h: &Fake, id: &str, csv: &str) -> Result<Value, String> {
     h.as_("acct-author");
     let up = h.upload(csv.as_bytes());
-    h.run("acceptList", &json!({ "id": id, "upload": up, "filename": "list.csv" }))
+    h.run(
+        "acceptList",
+        &json!({ "id": id, "upload": up, "filename": "list.csv" }),
+    )
 }
 
 /// The preparation worked through by the drone.
@@ -175,7 +178,10 @@ fn a_failed_portion_writes_nothing_and_is_repeated() {
     assert_eq!(h.attrs(&id, PREPARING)["done"], 25);
     assert_eq!(recipients_of(&h, &id).len(), 25);
     let r = h
-        .run("failPrepare", &json!({ "id": id, "kind": "retry", "error": e }))
+        .run(
+            "failPrepare",
+            &json!({ "id": id, "kind": "retry", "error": e }),
+        )
         .unwrap();
     assert_eq!(r["rolledBack"], json!(false));
     assert_eq!(task_of(&h, &id), None);
@@ -223,7 +229,12 @@ fn an_error_of_the_list_is_a_task_for_the_author() {
     h.as_("acct-drone");
     let r = h.run("stepPrepare", &json!({ "id": id })).unwrap();
     assert_eq!(r["more"], json!(false));
-    assert!(r["listError"].as_str().unwrap().starts_with("massmail.missing_columns"));
+    assert!(
+        r["listError"]
+            .as_str()
+            .unwrap()
+            .starts_with("massmail.missing_columns")
+    );
     assert!(recipients_of(&h, &id).is_empty());
     assert_eq!(state_of(&h, &id), "prepare_failed");
     assert_eq!(
@@ -248,7 +259,12 @@ fn a_list_too_large_is_split() {
     accept(&h, &id, &list_of(mailing::MAX_ROWS + 1)).unwrap();
     h.as_("acct-drone");
     let r = h.run("stepPrepare", &json!({ "id": id })).unwrap();
-    assert!(r["listError"].as_str().unwrap().starts_with("massmail.list_too_large"));
+    assert!(
+        r["listError"]
+            .as_str()
+            .unwrap()
+            .starts_with("massmail.list_too_large")
+    );
     assert_eq!(state_of(&h, &id), "prepare_failed");
 }
 
@@ -262,8 +278,10 @@ fn one_mail_per_line_is_checked_at_the_end_of_an_order() {
             "mail:compose",
             &json!({ "mailbox": "mb1", "campaign": "other", "campaignKey": "1" }),
         )?;
-        h.order_as_system(&json!([{ "op": "attach", "id": m["mail"], "type": RECIPIENT,
-            "values": { "mailingId": id, "line": 2 } }]))
+        h.order_as_system(
+            &json!([{ "op": "attach", "id": m["mail"], "type": RECIPIENT,
+            "values": { "mailingId": id, "line": 2 } }]),
+        )
     });
     assert_eq!(err_id(&r.unwrap_err()), "massmail.duplicate_line");
 }
@@ -311,7 +329,10 @@ fn every_row_becomes_a_finished_mail_at_mail() {
     let r = h.attrs(mail, RECIPIENT);
     assert_eq!(r["line"], 2);
     let values: Value = serde_json::from_str(r["values"].as_str().unwrap()).unwrap();
-    assert!(values.get("iban").is_none(), "only the columns the mail uses");
+    assert!(
+        values.get("iban").is_none(),
+        "only the columns the mail uses"
+    );
     assert_eq!(values["vorname"], json!("Anna"));
     assert!(r["partsHash"].as_str().is_some());
     let original = String::from_utf8(h.content_as_system(mail).unwrap()).unwrap();
@@ -356,7 +377,12 @@ fn the_size_rule_makes_a_row_error() {
     let id = prepared(&h, &p, &list_of(3));
     assert_eq!(h.attrs(&id, PREPARED)["errorRows"], 3);
     let r = h.attrs(&recipients_of(&h, &id)[0], RECIPIENT);
-    assert!(r["error"].as_str().unwrap().starts_with("massmail.too_large"));
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("massmail.too_large")
+    );
 }
 
 #[test]
@@ -374,12 +400,18 @@ fn nobody_hands_over_or_deposits_a_mail_but_the_module() {
     }
     // the carrier neither before the approval
     let e = h
-        .job(|| h.order_as_system(&json!([{ "op": "attach", "id": mail, "type": SEND_ORDER, "values": {} }])))
+        .job(|| {
+            h.order_as_system(
+                &json!([{ "op": "attach", "id": mail, "type": SEND_ORDER, "values": {} }]),
+            )
+        })
         .unwrap_err();
     assert_eq!(err_id(&e), "massmail.module_only");
     // the part of the row is the module's
     let e = h
-        .client_order(json!([{ "op": "update", "id": mail, "types": { RECIPIENT: { "values": "{}" } } }]))
+        .client_order(
+            json!([{ "op": "update", "id": mail, "types": { RECIPIENT: { "values": "{}" } } }]),
+        )
         .unwrap_err();
     assert_eq!(err_id(&e), "massmail.module_only");
 }
@@ -408,11 +440,15 @@ fn approve_needs_a_person_the_count_and_four_eyes() {
     let id = prepared(&h, &p, &list_of(5));
     for acct in ["acct-drone", "acct-agent"] {
         h.as_(acct);
-        let e = h.run("approve", &json!({ "id": id, "count": 5 })).unwrap_err();
+        let e = h
+            .run("approve", &json!({ "id": id, "count": 5 }))
+            .unwrap_err();
         assert_eq!(err_id(&e), "massmail.human_required");
     }
     h.as_("acct-author");
-    let e = h.run("approve", &json!({ "id": id, "count": 5 })).unwrap_err();
+    let e = h
+        .run("approve", &json!({ "id": id, "count": 5 }))
+        .unwrap_err();
     assert_eq!(err_id(&e), "massmail.four_eyes");
     let e = approve(&h, &id, 4).unwrap_err();
     assert_eq!(err_id(&e), "massmail.count_mismatch");
@@ -448,7 +484,11 @@ fn the_hand_over_gives_every_valid_mail_the_order_to_send() {
     hand_over_all(&h, &id);
     let ordered = h.of_type(SEND_ORDER);
     assert_eq!(ordered.len(), 108);
-    assert!(ordered.iter().all(|m| h.attrs(m, RECIPIENT).get("skipped").is_none()));
+    assert!(
+        ordered
+            .iter()
+            .all(|m| h.attrs(m, RECIPIENT).get("skipped").is_none())
+    );
     assert!(!h.carries(&id, HANDOVER));
     assert_eq!(state_of(&h, &id), "sending");
     assert_eq!(task_of(&h, &id), None);
@@ -510,19 +550,75 @@ fn the_state_follows_from_the_subtypes() {
     let cases: Vec<Case> = vec![
         (vec![], None, State::Draft),
         (vec![(PREPARING, json!({}))], None, State::Preparing),
-        (vec![(PREPARING, json!({ "listError": "x: y" }))], None, State::PrepareFailed),
-        (vec![(PREPARING, json!({})), (PREPARING_FAILURE, json!({}))], None, State::PrepareFailed),
-        (vec![(PREPARED, json!({ "input": "i" }))], Some("i"), State::Checked),
-        (vec![(PREPARED, json!({ "input": "i", "errorRows": 1 }))], Some("i"), State::CheckedWithErrors),
-        (vec![(PREPARED, json!({ "input": "i" }))], Some("j"), State::Changed),
-        (vec![(PREPARED, json!({})), (DISCARDING, json!({}))], None, State::Discarding),
-        (vec![(DISCARDING, json!({})), (DISCARDING_FAILURE, json!({}))], None, State::DiscardFailed),
-        (vec![(PREPARED, json!({})), (APPROVED, json!({})), (HANDOVER, json!({}))], None, State::HandingOver),
-        (vec![(APPROVED, json!({})), (HANDOVER, json!({})), (HANDOVER_FAILURE, json!({}))], None, State::HandOverFailed),
+        (
+            vec![(PREPARING, json!({ "listError": "x: y" }))],
+            None,
+            State::PrepareFailed,
+        ),
+        (
+            vec![(PREPARING, json!({})), (PREPARING_FAILURE, json!({}))],
+            None,
+            State::PrepareFailed,
+        ),
+        (
+            vec![(PREPARED, json!({ "input": "i" }))],
+            Some("i"),
+            State::Checked,
+        ),
+        (
+            vec![(PREPARED, json!({ "input": "i", "errorRows": 1 }))],
+            Some("i"),
+            State::CheckedWithErrors,
+        ),
+        (
+            vec![(PREPARED, json!({ "input": "i" }))],
+            Some("j"),
+            State::Changed,
+        ),
+        (
+            vec![(PREPARED, json!({})), (DISCARDING, json!({}))],
+            None,
+            State::Discarding,
+        ),
+        (
+            vec![(DISCARDING, json!({})), (DISCARDING_FAILURE, json!({}))],
+            None,
+            State::DiscardFailed,
+        ),
+        (
+            vec![
+                (PREPARED, json!({})),
+                (APPROVED, json!({})),
+                (HANDOVER, json!({})),
+            ],
+            None,
+            State::HandingOver,
+        ),
+        (
+            vec![
+                (APPROVED, json!({})),
+                (HANDOVER, json!({})),
+                (HANDOVER_FAILURE, json!({})),
+            ],
+            None,
+            State::HandOverFailed,
+        ),
         (vec![(APPROVED, json!({}))], None, State::Sending),
-        (vec![(APPROVED, json!({})), (STOPPING, json!({}))], None, State::Stopped),
-        (vec![(APPROVED, json!({})), (STOPPING, json!({ "final": true }))], None, State::Ending),
-        (vec![(APPROVED, json!({})), (CLOSED, json!({}))], None, State::Closed),
+        (
+            vec![(APPROVED, json!({})), (STOPPING, json!({}))],
+            None,
+            State::Stopped,
+        ),
+        (
+            vec![(APPROVED, json!({})), (STOPPING, json!({ "final": true }))],
+            None,
+            State::Ending,
+        ),
+        (
+            vec![(APPROVED, json!({})), (CLOSED, json!({}))],
+            None,
+            State::Closed,
+        ),
     ];
     for (types, input, want) in cases {
         assert_eq!(state::state(&view_with(&types), input), want, "{types:?}");
@@ -533,7 +629,11 @@ fn the_state_follows_from_the_subtypes() {
 fn the_state_is_no_field_any_more() {
     let h = Fake::new();
     let id = new_mailing(&h, &mailing_params());
-    for (k, v) in [("status", json!("approved")), ("checkedSeq", json!(3)), ("generator", json!("g"))] {
+    for (k, v) in [
+        ("status", json!("approved")),
+        ("checkedSeq", json!(3)),
+        ("generator", json!("g")),
+    ] {
         let e = h
             .client_order(json!([{ "op": "update", "id": id, "types": { MAILING: { k: v } } }]))
             .unwrap_err();
@@ -559,7 +659,8 @@ fn a_change_of_the_template_wants_a_new_preparation() {
     let e = approve(&h, &id, 3).unwrap_err();
     assert_eq!(err_id(&e), "massmail.changed");
     // discard and prepare anew
-    h.run("discard", &json!({ "id": id, "then": "prepare" })).unwrap();
+    h.run("discard", &json!({ "id": id, "then": "prepare" }))
+        .unwrap();
     h.as_("acct-drone");
     while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
     prepare_all(&h, &id);
@@ -589,10 +690,14 @@ fn an_approved_mailing_does_not_change() {
     let id = prepared(&h, &mailing_params(), &list_of(3));
     approve(&h, &id, 3).unwrap();
     let e = h
-        .client_order(json!([{ "op": "update", "id": id, "types": { MAILING: { "subject": "x" } } }]))
+        .client_order(
+            json!([{ "op": "update", "id": id, "types": { MAILING: { "subject": "x" } } }]),
+        )
         .unwrap_err();
     assert_eq!(err_id(&e), "massmail.mailing_fixed");
-    let e = h.client_order(json!([{ "op": "delete", "id": id }])).unwrap_err();
+    let e = h
+        .client_order(json!([{ "op": "delete", "id": id }]))
+        .unwrap_err();
     assert_eq!(err_id(&e), "massmail.mailing_fixed");
     let e = h
         .run("discard", &json!({ "id": id, "then": "draft" }))
@@ -608,7 +713,9 @@ fn the_filters_find_the_work() {
     let b = prepared(&h, &mailing_params(), &list_of(3));
     approve(&h, &b, 3).unwrap();
     let found = |f: &str| -> Vec<String> {
-        let r = h.query_as_system("", &json!({ "where": format!("@massmail:{f}") })).unwrap();
+        let r = h
+            .query_as_system("", &json!({ "where": format!("@massmail:{f}") }))
+            .unwrap();
         items(&r).0.iter().map(id_of).collect()
     };
     assert_eq!(found("readyToPrepare"), vec![a.clone()]);
@@ -642,8 +749,10 @@ fn a_mailing_whose_mails_are_out_is_closed_and_frozen_after_its_task() {
     );
     h.run_as_system("watch", &json!({})).unwrap();
     assert!(h.view(&id).unwrap()["frozen"] == json!(false));
-    h.client_order(json!([{ "op": "update", "id": id, "types": { task::TASK: { "status": "done" } } }]))
-        .unwrap();
+    h.client_order(
+        json!([{ "op": "update", "id": id, "types": { task::TASK: { "status": "done" } } }]),
+    )
+    .unwrap();
     let r = h.run_as_system("watch", &json!({})).unwrap();
     assert_eq!(r["frozen"], 1);
     assert!(h.view(&id).unwrap()["frozen"] == json!(true));
@@ -692,7 +801,10 @@ fn ending_withdraws_in_sections_and_closes() {
     }
     assert!(steps >= 2, "in sections");
     // repeating does no harm
-    assert_eq!(h.run("stepCancel", &json!({ "id": id })).unwrap()["more"], json!(false));
+    assert_eq!(
+        h.run("stepCancel", &json!({ "id": id })).unwrap()["more"],
+        json!(false)
+    );
     let c = h.attrs(&id, CLOSED);
     assert_eq!(c["reason"], json!("ended"));
     assert_eq!(c["cancelled"], 5);
@@ -802,9 +914,12 @@ fn transaction_hooks_only_read() {
 fn discarding_with_delete_takes_list_progress_and_campaign() {
     let h = Fake::new();
     let id = prepared(&h, &mailing_params(), &list_of(30));
-    let e = h.client_order(json!([{ "op": "delete", "id": id }])).unwrap_err();
+    let e = h
+        .client_order(json!([{ "op": "delete", "id": id }]))
+        .unwrap_err();
     assert_eq!(err_id(&e), "massmail.has_deliveries");
-    h.run("discard", &json!({ "id": id, "then": "delete" })).unwrap();
+    h.run("discard", &json!({ "id": id, "then": "delete" }))
+        .unwrap();
     h.as_("acct-drone");
     while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
     assert!(!h.exists(&id));
@@ -821,7 +936,12 @@ fn a_campaign_in_use_is_not_deleted() {
     let id = prepared(&h, &mailing_params(), &csv);
     h.as_("acct-drone");
     let e = h
-        .job(|| h.call_as_system("mail:deleteCampaign", &json!({ "mailbox": "mb1", "campaign": id })))
+        .job(|| {
+            h.call_as_system(
+                "mail:deleteCampaign",
+                &json!({ "mailbox": "mb1", "campaign": id }),
+            )
+        })
         .unwrap_err();
     assert_eq!(err_id(&e), "mail.campaign_in_use");
     let p = err_params(&e);
@@ -867,11 +987,20 @@ fn the_upgrade_brings_older_mailings_into_the_new_form() {
         json!({ "name": "draft", "subject": "s", "body": "b", "status": "draft", "rows": 2, "toColumns": ["to"], "listOptions": "{\"format\":\"csv\"}" }),
     );
     h.edit("old2", |o| {
-        o.content = Some((b"to\na@example.org\n".to_vec(), "text/csv".into(), "list.csv".into()));
+        o.content = Some((
+            b"to\na@example.org\n".to_vec(),
+            "text/csv".into(),
+            "list.csv".into(),
+        ));
         o.refs.insert("mailbox".into(), vec!["mb1".into()]);
     });
     for i in 0..2 {
-        h.put(&format!("d{i}"), MODULE_ROOM, DELIVERY, json!({ "mailingId": "old2", "line": i + 2 }));
+        h.put(
+            &format!("d{i}"),
+            MODULE_ROOM,
+            DELIVERY,
+            json!({ "mailingId": "old2", "line": i + 2 }),
+        );
     }
     let mut more = true;
     let mut state = Value::Null;
@@ -920,12 +1049,16 @@ fn a_portion_the_drone_repeats_is_not_done_twice() {
     h.as_("acct-drone");
     let r = h.run("stepPrepare", &json!({ "id": id })).unwrap();
     assert_eq!(r["portion"], 1);
-    let r = h.run("stepPrepare", &json!({ "id": id, "tx": "", "portion": 2 })).unwrap();
+    let r = h
+        .run("stepPrepare", &json!({ "id": id, "tx": "", "portion": 2 }))
+        .unwrap();
     assert!(r.get("repeated").is_none());
     assert_eq!(r["portion"], 2);
     assert_eq!(recipients_of(&h, &id).len(), 50);
     // the answer of portion 2 was lost: the drone calls it again
-    let r = h.run("stepPrepare", &json!({ "id": id, "tx": "", "portion": 2 })).unwrap();
+    let r = h
+        .run("stepPrepare", &json!({ "id": id, "tx": "", "portion": 2 }))
+        .unwrap();
     assert_eq!(r["repeated"], json!(true));
     assert_eq!(recipients_of(&h, &id).len(), 50);
     // after a break the drone starts a new run without tx: portion 1 again
@@ -935,7 +1068,10 @@ fn a_portion_the_drone_repeats_is_not_done_twice() {
     assert_eq!(recipients_of(&h, &id).len(), 60);
     // the cleanup op takes the error as the drone gives it
     let r = h
-        .run("failStep", &json!({ "id": id, "kind": "failed", "error": { "id": "x.y", "message": "m" } }))
+        .run(
+            "failStep",
+            &json!({ "id": id, "kind": "failed", "error": { "id": "x.y", "message": "m" } }),
+        )
         .unwrap();
     assert_eq!(r["rolledBack"], json!(false));
 }

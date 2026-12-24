@@ -32,8 +32,7 @@ use serde_json::{Map, Value, json};
 
 use crate::entry;
 use crate::mailing::{
-    self, ListError, ListOptions, ListRow, Loaded, load, order_expecting, progress_ops,
-    version_of,
+    self, ListError, ListOptions, ListRow, Loaded, load, order_expecting, progress_ops, version_of,
 };
 use crate::recipients;
 use crate::state::{self, State};
@@ -146,7 +145,8 @@ fn compose_row(
         .iter()
         .filter_map(|c| r.row.get(c).map(|v| (c.clone(), json!(v))))
         .collect();
-    let mut rec = json!({ "mailingId": m.id, "line": r.line, "values": Value::Object(values).to_string() });
+    let mut rec =
+        json!({ "mailingId": m.id, "line": r.line, "values": Value::Object(values).to_string() });
     let base = json!({ "mailbox": m.mailbox, "campaign": m.id, "campaignKey": key, "archive": false, "sentCopy": false });
     let mut params = base.clone();
     let (mut failed, mut hash, mut bytes) = (false, String::new(), 0usize);
@@ -228,7 +228,9 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
     let rows = match rows {
         Ok(r) => r,
         Err(e) => {
-            let mut ops = vec![json!({ "op": "update", "id": m.id, "types": { PREPARING: { "listError": e.text() } } })];
+            let mut ops = vec![
+                json!({ "op": "update", "id": m.id, "types": { PREPARING: { "listError": e.text() } } }),
+            ];
             ops.extend(progress_ops(host, &m, "prepare", 0, 0)?);
             order_expecting(host, &m.id, &version, ops)?;
             task::sync(host, &m.id)?;
@@ -266,7 +268,11 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
             "done": at, "total": total, "errorRows": errors, "skippedRows": skipped, "digest": digest, "portion": portion, "runBase": base, "tx": "" } } }));
     } else {
         let input = mailing::input_fingerprint(host, &m)?;
-        let fingerprint = sha256_hex(json!([input, total, skipped, digest]).to_string().as_bytes());
+        let fingerprint = sha256_hex(
+            json!([input, total, skipped, digest])
+                .to_string()
+                .as_bytes(),
+        );
         ops.push(json!({ "op": "attach", "id": m.id, "type": PREPARED, "values": {
             "at": stamp(host.now()), "total": total, "skippedRows": skipped, "errorRows": errors, "input": input, "fingerprint": fingerprint } }));
         ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
@@ -299,8 +305,10 @@ pub fn step_prepare(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     let a = part(&view, PREPARING).cloned().unwrap_or_default();
     if repeated(params, &a) {
-        return Ok(json!({ "more": true, "tx": "", "repeated": true, "portion": params["portion"],
-            "progress": { "done": attr_u64(&a, "done"), "total": attr_u64(&a, "total") } }));
+        return Ok(
+            json!({ "more": true, "tx": "", "repeated": true, "portion": params["portion"],
+            "progress": { "done": attr_u64(&a, "done"), "total": attr_u64(&a, "total") } }),
+        );
     }
     let n = applied(params, &a);
     let p = portion(host, view, params)?;
@@ -331,7 +339,11 @@ pub fn fail_prepare(_host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({ "rolledBack": false }))
 }
 
-fn options_of(params: &Value, filename: &Option<String>, media_type: &Option<String>) -> Result<ListOptions, String> {
+fn options_of(
+    params: &Value,
+    filename: &Option<String>,
+    media_type: &Option<String>,
+) -> Result<ListOptions, String> {
     let format = match str_param(params, "format") {
         Some(f) if ["csv", "xlsx", "xls", "ods", "json"].contains(&f.as_str()) => f,
         Some(_) => {
@@ -350,7 +362,13 @@ fn options_of(params: &Value, filename: &Option<String>, media_type: &Option<Str
     let delimiter = match str_param(params, "delimiter") {
         None => None,
         Some(d) if d.chars().count() == 1 => d.chars().next(),
-        Some(_) => return Err(bad("delimiter", "delimiter is one character", "give , ; or a tab")),
+        Some(_) => {
+            return Err(bad(
+                "delimiter",
+                "delimiter is one character",
+                "give , ; or a tab",
+            ));
+        }
     };
     Ok(ListOptions {
         format,
@@ -393,7 +411,13 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let ticket = str_param(params, "upload")
         .or_else(|| str_param(params, "ticket"))
-        .ok_or_else(|| bad("upload", "upload is required", "upload the list first and give its ticket"))?;
+        .ok_or_else(|| {
+            bad(
+                "upload",
+                "upload is required",
+                "upload the list first and give its ticket",
+            )
+        })?;
     let m = load(host, &id, false)?;
     if !host.may(&m.id, &format!("write@{MAILING}"))? {
         return Err(mailing::denied(&m.id));
@@ -423,7 +447,11 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     ops.push(json!({ "op": "link", "reference": LINK_LIST, "from": m.id, "to": "list" }));
     let made = host.order(&Value::Array(ops))?;
-    let list = made.get("list").and_then(Value::as_str).unwrap_or_default().to_string();
+    let list = made
+        .get("list")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let mut sys = Vec::new();
     if has(&m.view, PREPARING) {
         sys.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
@@ -439,7 +467,9 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let short = bytes.len() <= SHORT_BYTES && count_lines(&bytes, &opts) <= SHORT_ROWS;
     let prepared = short && short_way(host, &m.id)?;
     let view = host.get_as_system(&m.id)?;
-    Ok(json!({ "mailing": m.id, "list": list, "state": state::state(&view, None).key(), "prepared": prepared }))
+    Ok(
+        json!({ "mailing": m.id, "list": list, "state": state::state(&view, None).key(), "prepared": prepared }),
+    )
 }
 
 /// A cheap upper bound of the rows of a list for the short way: lines of a CSV, the whole list

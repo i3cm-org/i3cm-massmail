@@ -34,7 +34,11 @@ pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let then = str_param(params, "then").unwrap_or_else(|| "draft".into());
     if !THEN.contains(&then.as_str()) {
-        return Err(bad("then", "then is draft, prepare or delete", "give then draft, prepare or delete"));
+        return Err(bad(
+            "then",
+            "then is draft, prepare or delete",
+            "give then draft, prepare or delete",
+        ));
     }
     let m = mailing::load(host, &id, false)?;
     if !host.may(&m.id, &format!("write@{MAILING}"))? {
@@ -55,8 +59,10 @@ pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if has(&m.view, PREPARING) {
         ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
     }
-    ops.push(json!({ "op": "attach", "id": m.id, "type": DISCARDING, "values": {
-        "then": then, "since": stamp(host.now()), "phase": "cancel", "tx": "", "portion": 0 } }));
+    ops.push(
+        json!({ "op": "attach", "id": m.id, "type": DISCARDING, "values": {
+        "then": then, "since": stamp(host.now()), "phase": "cancel", "tx": "", "portion": 0 } }),
+    );
     host.order_as_system(&Value::Array(ops))?;
     Ok(json!({ "mailing": m.id, "state": State::Discarding.key() }))
 }
@@ -75,7 +81,9 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
         return Ok(json!({ "more": false, "tx": "" }));
     };
     if crate::prepare::repeated(params, &d) {
-        return Ok(json!({ "more": true, "tx": "", "repeated": true, "portion": params["portion"], "phase": attr_str(&d, "phase") }));
+        return Ok(
+            json!({ "more": true, "tx": "", "repeated": true, "portion": params["portion"], "phase": attr_str(&d, "phase") }),
+        );
     }
     let version = version_of(&view);
     let m = mailing::from_view(host, view, true)?;
@@ -84,9 +92,7 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let portion = attr_u64(&d, "portion") + 1;
     let base = crate::prepare::run_base(params, &d);
     let n = portion - base;
-    let set_phase = |phase: &str| {
-        json!({ "op": "update", "id": m.id, "types": { DISCARDING: { "phase": phase, "portion": portion, "runBase": base, "tx": "" } } })
-    };
+    let set_phase = |phase: &str| json!({ "op": "update", "id": m.id, "types": { DISCARDING: { "phase": phase, "portion": portion, "runBase": base, "tx": "" } } });
     if phase == "cancel" {
         let r = host.call_as_system("mail:cancelCampaign", &campaign)?;
         if r.get("more").and_then(Value::as_bool) == Some(true) {
@@ -129,7 +135,9 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     ops.push(json!({ "op": "detach", "id": m.id, "type": DISCARDING }));
     match then.as_str() {
         "prepare" if m.list.is_some() => {
-            ops.push(json!({ "op": "attach", "id": m.id, "type": PREPARING, "values": fresh(host) }));
+            ops.push(
+                json!({ "op": "attach", "id": m.id, "type": PREPARING, "values": fresh(host) }),
+            );
         }
         "delete" => ops = vec![json!({ "op": "delete", "id": m.id })],
         _ => {}
