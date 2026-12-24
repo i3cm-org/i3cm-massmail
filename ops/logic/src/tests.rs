@@ -903,6 +903,75 @@ fn the_task_check_refuses_a_task_that_does_not_fit() {
     assert!(h.of_type(LIST).is_empty(), "the whole order is undone");
 }
 
+/// `n` open mailings that are being handed over: watch lists them and leaves them as they are.
+fn handing_over(h: &Fake, n: usize) {
+    for i in 0..n {
+        let id = format!("ho{i:05}");
+        h.put(&id, "r1", MAILING, json!({ "name": "x" }));
+        h.edit(&id, |o| {
+            for (t, v) in [
+                (APPROVED, json!({ "at": "2026-01-01T00:00:00Z" })),
+                (HANDOVER, json!({ "since": "2026-01-01T00:00:00Z" })),
+            ] {
+                o.parts.insert(t.into(), v.as_object().cloned().unwrap());
+            }
+        });
+    }
+}
+
+#[test]
+fn watch_pages_through_more_mailings_than_one_page() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    h.edit(&id, |o| {
+        o.parts.remove(task::TASK);
+    });
+    handing_over(&h, 2100);
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["visited"], json!(2101));
+    assert_eq!(r["left"], json!(0));
+    assert_eq!(r["tasks"], json!(1));
+    assert_eq!(task_of(&h, &id).unwrap().0, "approve");
+}
+
+#[test]
+fn watch_works_the_oldest_first_and_leaves_frozen_ones_out() {
+    let h = Fake::new();
+    let ids: Vec<String> = (0..3)
+        .map(|_| prepared(&h, &mailing_params(), &list_of(2)))
+        .collect();
+    for (id, at) in ids.iter().zip(["2026-03-01", "2026-01-01", "2026-02-01"]) {
+        h.edit(id, |o| {
+            o.parts.remove(task::TASK);
+            o.parts
+                .get_mut(PREPARED)
+                .unwrap()
+                .insert("at".into(), json!(format!("{at}T00:00:00Z")));
+        });
+    }
+    h.edit(&ids[2], |o| o.frozen = true);
+    let r = h.run_as_system("watch", &json!({ "max": 1 })).unwrap();
+    assert_eq!(r["visited"], 1);
+    assert_eq!(r["left"], 1);
+    assert!(task_of(&h, &ids[1]).is_some());
+    assert!(task_of(&h, &ids[0]).is_none());
+    let r = h.run_as_system("watch", &json!({ "max": 1 })).unwrap();
+    assert_eq!(r["visited"], 2);
+    assert!(task_of(&h, &ids[0]).is_some());
+    assert!(task_of(&h, &ids[2]).is_none());
+}
+
+#[test]
+fn watch_stops_when_its_time_is_up() {
+    let h = Fake::new();
+    handing_over(&h, 50);
+    *h.tick.borrow_mut() = 1000;
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    let visited = r["visited"].as_u64().unwrap();
+    assert!(visited > 0 && visited < 10, "{r}");
+    assert_eq!(r["left"].as_u64().unwrap(), 50 - visited);
+}
+
 #[test]
 fn watch_repairs_a_missing_task_once() {
     let h = Fake::new();

@@ -105,6 +105,8 @@ pub(crate) struct Fake {
     /// Objects the caller cannot read.
     pub hidden: RefCell<BTreeSet<String>>,
     clock: RefCell<DateTime<Utc>>,
+    /// Milliseconds the clock moves on at every reading.
+    pub tick: RefCell<i64>,
     /// Every `call`: operation and parameters.
     pub calls: RefCell<Vec<(String, Value)>>,
     /// Every `generator` request.
@@ -292,6 +294,7 @@ impl Fake {
             denied: RefCell::new(BTreeMap::new()),
             hidden: RefCell::new(BTreeSet::new()),
             clock: RefCell::new(Utc.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap()),
+            tick: RefCell::new(0),
             calls: RefCell::new(vec![]),
             generator_requests: RefCell::new(vec![]),
             answers: RefCell::new(BTreeMap::new()),
@@ -1514,6 +1517,8 @@ impl Host for Fake {
     }
 
     fn now(&self) -> DateTime<Utc> {
-        *self.clock.borrow()
+        let mut c = self.clock.borrow_mut();
+        *c += chrono::Duration::milliseconds(*self.tick.borrow());
+        *c
     }
 }
