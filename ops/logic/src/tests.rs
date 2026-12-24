@@ -1661,3 +1661,20 @@ fn a_failed_short_way_still_takes_the_list_in() {
     assert_eq!(h.of_type(LIST).len(), 1);
     assert!(recipients_of(&h, &id).is_empty());
 }
+
+#[test]
+fn a_list_linked_directly_is_prepared() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    let up = h.upload(list_of(3).as_bytes());
+    h.client_order(json!([
+        { "op": "create", "ref": "l", "room": "r1", "types": { LIST: { "name": "list.csv", "mailingId": id } } },
+        { "op": "content", "id": "l", "ticket": up, "mediaType": "text/csv", "filename": "list.csv" },
+        { "op": "link", "reference": LINK_LIST, "from": id, "to": "l" }
+    ]))
+    .unwrap();
+    assert!(h.carries(&id, PREPARING));
+    prepare_all(&h, &id);
+    assert_eq!(state_of(&h, &id), "checked");
+    assert_eq!(recipients_of(&h, &id).len(), 3);
+}

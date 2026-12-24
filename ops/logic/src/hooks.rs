@@ -24,7 +24,8 @@
 //!   its mailbox, letterhead or list, or a type attached or detached. When a writer detaches
 //!   `Preparing` from a mailing with mails already made, it attaches `Discarding` with `then:
 //!   "draft"`. When a writer attaches `Discarding`, it detaches `Preparing` and sets the module's
-//!   attributes of `Discarding`.
+//!   attributes of `Discarding`. When a writer links a list to a draft directly (not through
+//!   `acceptList`), it attaches `Preparing`, as `acceptList` does.
 //! - `onStopping`: attaching `Stopping` pauses the campaign at `mail`, detaching it (by a person)
 //!   resumes it.
 //! - `onDeleted`: a deleted mailing takes its list and its progress object with it.
@@ -359,6 +360,26 @@ pub fn sync_task(host: &dyn Host, params: &Value) -> Result<Value, String> {
         host.order_as_system(&json!([{ "op": "attach", "id": id, "type": DISCARDING, "values": {
             "then": "draft", "since": stamp(host.now()), "phase": "cancel", "tx": "", "portion": 0 } }]))?;
         return Ok(json!({ "discarding": true }));
+    }
+    if on(params) == "link"
+        && str_param(params, "end").as_deref() == Some("list")
+        && !host.is_system()?
+        && matches!(
+            state::state(&view, None),
+            State::Draft | State::PrepareFailed
+        )
+        && !mails_exist(host, &id)?
+    {
+        // a list linked directly (a file put into the mailing's folder) is prepared as one taken
+        // in with acceptList
+        let mut ops = Vec::new();
+        if has(&view, PREPARING) {
+            ops.push(json!({ "op": "detach", "id": id, "type": PREPARING }));
+        }
+        ops.push(
+            json!({ "op": "attach", "id": id, "type": PREPARING, "values": crate::prepare::fresh(host) }),
+        );
+        host.order_as_system(&Value::Array(ops))?;
     }
     if on(params) == "attach" && attached == DISCARDING && !host.is_system()? {
         let mut ops = Vec::new();

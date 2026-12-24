@@ -483,7 +483,8 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
         .to_string();
     let now = host.get_as_system(&m.id)?;
     let s = state::state(&now, None);
-    if !matches!(s, State::Draft | State::PrepareFailed) {
+    // the link of the list attached `Preparing` already (hook `syncTask`)
+    if !matches!(s, State::Draft | State::PrepareFailed | State::Preparing) {
         return Err(error(
             "massmail.not_draft",
             "the mailing changed its state while the list was taken in",
