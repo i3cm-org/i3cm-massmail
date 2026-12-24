@@ -97,6 +97,17 @@ Against earlier states of this unreleased version:
   within the call; an error of the template or the sender there no longer fails the call: the
   list is taken in and the drone does the work. A list linked to a draft directly attaches
   `Preparing` as `acceptList` does.
+- **`watch`** skips a confirmed mailing that cannot be frozen (a failure or open work of another
+  module on it) and counts it as `unfreezable`; it visits only mailings whose listed form shows
+  work. New filter `freezable`.
+- **The campaign** is deleted only when no mail of it from the mailbox is still open; otherwise
+  `stepDiscard` answers `massmail.campaign_open` (409) and the drone tries again later.
+- **Tasks** are detached also when the carrier cannot read all their ends.
+- **A mailbox unlinked** from a prepared mailing makes it `changed`, also in `progress`.
+- **`stepCancel`** answers `portion`.
+- **`acceptList`** fails on errors of the kernel or `mail` on the short way; only errors of the
+  module's own leave the work to the drone. Attaching `Discarding` with `then: "delete"` needs the
+  right to delete the mailing.
 - **Names.** The state types, their values and the row of a mail have names in English and
   German (`i3cm/i18n`).
 - **Documented limit.** Four eyes compares the approver only with the account that created the
