@@ -83,7 +83,7 @@ Nothing is fetched from the network when a mail is built. Every file a template 
 - A reference to `http://` or `https://` is an error, unless the mailing has `images: "link"`.
 - Scripts and other active content are removed from the HTML; `warnings` of `preview` and of the
   row say what was removed or looks wrong (a missing `alt` text, an HTML part above 102 KB).
-- SVG images are refused: the row fails (`massmail.render_failed` at its placeholder mail).
+- SVG images are refused: the row fails (`massmail.render_failed` at its `massmail:Row`).
 - The assets of role `asset` and `attachment` of a mailing and its letterhead hold at most 8 MiB
   together (`massmail.too_many_parts`): every call that builds mails reads them all. A file of
   role `file` larger than a mail can be is not read, and the rows naming it fail.
@@ -116,10 +116,10 @@ a longer one in portions of 25 rows ([preparing](operations.md#preparing)).
 - An error of the list as a whole (not readable, a column missing, no row, too large) stops the
   preparation; `progress` names it in `preparing.listError`. Take a corrected list in.
 - A row that cannot become a mail (a bad address, no To address, a mail that is too large) does
-  not stop the list: it gets a placeholder mail with its error, and the mailing is
-  `checked_with_errors`. It cannot be approved like that. Fix the rows or mark them in the skip
-  column, discard the prepared mails (`discard` with `then: "draft"`) and take the corrected list
-  in.
+  not stop the list: it becomes a `massmail:Row` with its error, and the mailing is
+  `checked_with_errors`. It cannot be approved like that. Leave the rows out (`skip`), or fix them
+  in the list, discard the prepared mails (`discard` with `then: "draft"`) and take the corrected
+  list in.
 
 ## Changes against earlier versions
 

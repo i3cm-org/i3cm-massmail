@@ -10,12 +10,12 @@ profiles an account holds the kernel lists with `GET /v1/assignments`.
 
 | Profile | For | May |
 |---|---|---|
-| `massmail:reader` | persons who should see mailings | Read mailings, their lists, letterheads, assets, approvals, the state of a mailing (its subtypes and their failures), the progress and the tasks of mailings |
-| `massmail:author` | persons who prepare mailings | Everything of `reader`; create, change and delete mailings, letterheads, assets and lists; take lists in, preview, ask for a preparation, stop a preparation, discard; stop, resume and end approved mailings; work on the task of a mailing. **Not** approve. The responsible role of the tasks `fix_list`, `fix_rows`, `prepare_again` and `closed` |
+| `massmail:reader` | persons who should see mailings | Read mailings, their lists, letterheads, assets, approvals, the state of a mailing (its subtypes and their failures), the rows that became no mail (`massmail:Row`), the progress and the tasks of mailings |
+| `massmail:author` | persons who prepare mailings | Everything of `reader`; create, change and delete mailings, letterheads, assets and lists; take lists in, preview, ask for a preparation, stop a preparation, leave rows out and take them in again (`skip`, `unskip`), discard; stop, resume and end approved mailings; work on the task of a mailing. **Not** approve. The responsible role of the tasks `fix_list`, `fix_rows`, `prepare_again` and `closed` |
 | `massmail:approver` | persons who release mailings | Everything of `reader`; approve; stop, resume and end approved mailings; work on the task of a mailing. The responsible role of the task `approve` |
 | `massmail:preparer` | the account of the operations drone that prepares and discards | Read and write `massmail:Preparing` and `massmail:Discarding` and nothing else: it finds and locks the mailings with that work and calls `stepPrepare` and `stepDiscard`. It cannot read a mailing, a list or a mail; the module does the work as its carrier |
 | `massmail:handover` | the account of the operations drone that hands over and ends | Read and write `massmail:HandOver` and `massmail:Stopping` and nothing else: it calls `stepHandOver` and `stepCancel` |
-| `massmail:keeper` | nobody | Held by the module's carrier `system` only. In the room `massmail` it writes the state of mailings, the lists, the progress and the tasks, and reads the failures of the work (the four failure types). In the room `root` it writes the part `massmail:Recipient` of the mails and their order to send, makes mails through `mail:compose`, and reads mailboxes, campaigns, send logs, accounts of persons and carriers |
+| `massmail:keeper` | nobody | Held by the module's carrier `system` only. In the room `massmail` it writes the state of mailings, the lists, the rows without a mail, the progress and the tasks, and reads the failures of the work (the four failure types). In the room `root` it writes the part `massmail:Recipient` of the mails and their order to send, makes mails through `mail:compose`, holds the marker `mail:CampaignWrite` (so that `mail` lets it write the unsent mails of its campaigns), and reads mailboxes, campaigns, send logs, accounts of persons and carriers |
 
 Each profile says whom it is for (`assign`): `reader`, `author` and `approver` are given to
 persons, `preparer` and `handover` to an account, `keeper` to the carrier.
@@ -110,7 +110,8 @@ The author of a mailing and every holder of `approver` may stop an approved mail
   with prepared mails with `discard {id, then: "delete"}`, which removes its mails at `mail` as
   well and needs the right to delete the mailing.
 - The mails themselves belong to `mail` and follow its rules. The module asks that they are kept
-  out of the archive and get no copy in the sent folder.
+  out of the archive and get no copy in the sent folder. A prepared mail lies in no folder of the
+  mailbox; only sending puts it into the sent folder.
 
 ## Preparing a list
 
@@ -126,9 +127,14 @@ draft directly (a file put into the mailing's folder) is prepared in the same wa
   names the error in `preparing.listError`, by column name and line number, never with a value of
   the list. Take a corrected list in.
 - **A row that cannot become a mail** (a bad address, no To address, a mail that is too large)
-  does not stop the list. It gets a placeholder mail with its error, the mailing is
-  `checked_with_errors`, and the author gets the task `fix_rows`. `preview` with the line of a row
-  tells why it fails. Correct the list, `discard` the prepared mails, and take the list in again.
+  does not stop the list. It becomes no mail but a row with its error (`massmail:Row`, listed by
+  `progress`), the mailing is `checked_with_errors`, and the author gets the task `fix_rows`.
+  `preview` with the line of a row tells why it fails. Leave the row out (`skip {id, line}`), or
+  correct the list, `discard` the prepared mails, and take the list in again.
+- **Leaving a row out.** While the mailing is prepared and not approved, the author leaves single
+  rows out (`skip`, with a reason) or takes them in again (`unskip`, also a row the skip column
+  left out). A row left out becomes no mail; the number to approve and the fingerprint of the
+  prepared mails change.
 - **Any other failure** (a broken template, a mailbox without a sender address, an asset that
   cannot be read) is failed work: see [the operations drone](#the-operations-drone). `acceptList`
   itself does not fail with it; the list is taken in.

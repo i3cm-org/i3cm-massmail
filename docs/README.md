@@ -32,12 +32,13 @@ What is built:
 - mailings, letterheads and assets; the recipient list as an object of its own;
 - the state of a mailing as subtypes attached to it, shown by `progress`;
 - the preparation in portions by the operations drone: one finished mail per row at `mail`,
-  placeholder mails for rows that are skipped or cannot be built, an error of the whole list as a
+  rows that are skipped or cannot be built recorded as `massmail:Row` (no mail), `skip` and
+  `unskip` for single rows, an error of the whole list as a
   task for the author;
 - previews; discarding prepared mails again;
 - the approval by a person, bound to the fingerprint of the prepared mails, with four eyes where
   asked for;
-- the hand-over in portions: the order to send on every valid mail; `mail` sends;
+- the hand-over in portions: the order to send on every mail; `mail` sends;
 - stopping, resuming and ending through a subtype and the campaign operations of `mail`;
 - closing a mailing whose mails are all out, with its numbers, and freezing it once its author
   confirmed the closing task (`confirmClose`);

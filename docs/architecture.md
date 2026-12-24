@@ -2,7 +2,7 @@
 
 The module is a thin layer over the `mail` module. It keeps the mailing and its recipient list,
 prepares one finished mail per row in the mailbox of the mailing, lets a person approve them, and
-gives every valid mail the order to send. `mail` queues, sends and keeps the mails. The module
+gives every mail the order to send. `mail` queues, sends and keeps the mails. The module
 sends nothing and holds no credentials. What comes later is in
 [Later milestones](#later-milestones).
 
@@ -66,8 +66,9 @@ createMailing ──► draft
 3. **Prepare.** The operations drone calls `stepPrepare` portion by portion. Every row becomes one
    mail of `mail`: the module builds the finished message and creates the mail with `mail:compose`
    in the mailbox of the mailing, with the mailing as campaign and the line as campaign key, and
-   attaches `massmail:Recipient` to it. A row that is skipped or cannot be built gets a
-   placeholder mail without recipients. An error of the list as a whole is kept at the
+   attaches `massmail:Recipient` to it. A row that is skipped or cannot be built becomes no mail
+   (`mail` stores none without a finished message) but a `massmail:Row` of the mailing; the author
+   may leave further rows out (`skip`) or take them in again (`unskip`). An error of the list as a whole is kept at the
    preparation and gives the author a task. The last portion attaches `massmail:Prepared` with
    the numbers and two fingerprints: of the inputs as they were when the preparation started, and
    of the prepared mails.
@@ -82,7 +83,7 @@ createMailing ──► draft
    module attaches `massmail:Approved` and `massmail:HandOver` and freezes the list. With
    `fourEyes` the author may not approve.
 7. **Hand over.** The drone calls `stepHandOver` portion by portion: it checks that the approval
-   still fits the preparation and attaches `mail:SendOrder` to every valid mail. From then on
+   still fits the preparation and attaches `mail:SendOrder` to every mail. From then on
    sending belongs to `mail`.
 8. **Stop, resume, end.** Attaching `massmail:Stopping` (by `stop` or directly) pauses the
    campaign at `mail`; detaching it resumes. With `final` the drone cancels the campaign in
@@ -143,7 +144,8 @@ ending is work of the drone ([0029](decisions/0029-stopping-is-a-subtype.md)).
 
 - The approval names the fingerprint of the prepared mails (`Prepared.fingerprint`), which covers
   the fingerprint of the inputs, the number of rows, the rows skipped and a running digest of the
-  parts of every mail in the order of the list.
+  parts of every mail in the order of the list; leaving a row out or taking it in later writes it
+  anew.
 - Between preparation and approval, a change of the template, the mailbox, the letterhead, the
   list or an asset makes the mailing `changed`, and `approve` refuses.
 - After the approval nothing of the mailing changes, its list is frozen, and nobody but the

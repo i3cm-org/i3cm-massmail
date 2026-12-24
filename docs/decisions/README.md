@@ -36,8 +36,9 @@ New records start from [the template](0000-template.md).
 | [0024](0024-a-list-is-taken-in-not-checked-at-the-door.md) | A list is taken in, not checked at the door | accepted; since [0027](0027-prepared-mails-live-at-mail.md) the list is an object of its own and a list is replaced after discarding (points 2, 3 and 6) |
 | [0025](0025-the-status-rendering-is-no-longer-written.md) | The status `rendering` is no longer written | superseded by [0026](0026-the-state-follows-from-subtypes.md) |
 | [0026](0026-the-state-follows-from-subtypes.md) | The state of a mailing follows from its subtypes | accepted |
-| [0027](0027-prepared-mails-live-at-mail.md) | Prepared mails live at mail and are handed over by an order on each mail | accepted |
+| [0027](0027-prepared-mails-live-at-mail.md) | Prepared mails live at mail and are handed over by an order on each mail | accepted; since [0032](0032-rows-without-a-mail-are-rows-of-the-mailing.md) a row without a mail is a `massmail:Row` (point 3) |
 | [0028](0028-tasks-from-an-object-hook-checked-by-a-transaction-hook.md) | Tasks are written by an object hook and checked by a transaction hook | accepted |
 | [0029](0029-stopping-is-a-subtype.md) | Stopping is a subtype and the campaign operations of mail | accepted |
 | [0030](0030-a-closed-mailing-is-frozen.md) | A closed mailing is frozen | accepted |
 | [0031](0031-the-kernel-counts-failed-work.md) | The kernel counts failed work; the module keeps only errors of the list | accepted |
+| [0032](0032-rows-without-a-mail-are-rows-of-the-mailing.md) | Rows without a mail are rows of the mailing | accepted |

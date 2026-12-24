@@ -29,9 +29,10 @@ kernel's mail merge (`i3cm-text`, feature `merge`) and has no sending queue of i
 `acceptList` takes a recipient list in as an object of its own. The operations drone of
 [i3cm-drones](https://github.com/i3cm-org/i3cm-drones) prepares it in portions of 25 rows (a list
 of at most 25 rows is prepared within the call): every row becomes one mail in the mailbox of the
-mailing, made with `mail:compose`; a row that is skipped or cannot be built gets a placeholder
-mail that is never sent. A person approves the prepared mails with their number. The drone then
-gives every valid mail the order to send (`mail:SendOrder`), portion by portion, and `mail` sends
+mailing, made with `mail:compose`; a row that is skipped or cannot be built becomes no
+mail but a row of the mailing (`massmail:Row`), and the author may leave rows out or take them in
+again. A person approves the prepared mails with their number. The drone then
+gives every mail the order to send (`mail:SendOrder`), portion by portion, and `mail` sends
 them. A mailing is stopped and resumed by pausing its campaign at `mail`, and ended by
 withdrawing the mails not yet sent. Prepared mails are removed again with `discard`. The state of
 a mailing is no attribute: it follows from the subtypes attached to it, and `progress` shows it

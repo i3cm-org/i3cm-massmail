@@ -4,9 +4,10 @@
 
 The module prepares finished mails at the module `mail` and hands them over by an order on each
 mail; the state of a mailing is no attribute any more but the subtypes attached to it. Requires
-kernel 0.13.0 (pre-releases of 0.13.0 count), `mail` with `compose` of a finished message,
-`mail:SendOrder` and the campaign operations (`pauseCampaign`, `resumeCampaign`,
-`cancelCampaign`, `deleteCampaign`), `tasks`, and the operations drone of
+kernel 0.13.0 (pre-releases of 0.13.0 count), `mail` with `compose` of a finished message
+(`original: {ticket, sha256}`, `key`), the marker `mail:CampaignWrite`, `mail:SendOrder` and the
+campaign operations (`pauseCampaign`, `resumeCampaign`, `cancelCampaign`, `deleteCampaign` with
+`probe`), `tasks`, and the operations drone of
 [i3cm-drones](https://github.com/i3cm-org/i3cm-drones) for every list of more than 25 rows and
 for every hand-over. The details are in
 [the breaking changes](docs/developer/operations.md#breaking-changes-against-030).
@@ -16,8 +17,9 @@ for every hand-over. The details are in
 1. The recipient list is an object of its own, `massmail:RecipientList`, linked from the mailing
    (`list`). `acceptList` takes it in (`loadRecipients` stays as another name for it) and answers
    `{mailing, list, state, prepared}`.
-2. The preparation makes one mail per row at `mail` (`mail:compose` with the finished message,
-   `campaign` the mailing, `campaignKey` the line), carrying the subtype `massmail:Recipient`.
+2. The preparation makes one mail per row at `mail` (`mail:compose` with the finished message as
+   `original`, `campaign` the mailing, `key` the line), carrying the subtype `massmail:Recipient`.
+   A row that is skipped or cannot be built becomes no mail but a `massmail:Row` of the mailing.
    `massmail:Delivery` is no longer written; it stays for frozen mailings of older versions.
 3. The state of a mailing follows from its subtypes `massmail:Preparing`, `Prepared`,
    `Discarding`, `Approved`, `HandOver`, `Stopping` and `Closed`. `status`, `rows`,
@@ -48,7 +50,9 @@ for every hand-over. The details are in
 ### Added
 
 - `progress` shows `state`, the subtypes with their numbers, the progress of the last work
-  (`massmail:Progress`) and the task.
+  (`massmail:Progress`), the rows without a mail (`rows`) and the task.
+- `skip {id, line, reason?}` and `unskip {id, line}` leave a row of a prepared mailing out or take
+  it in again.
 - The schedule `watch` closes mailings whose mails are all out, freezes closed ones once their
   closing task was confirmed, and brings tasks in step after changes no hook sees (a new version
   of the letterhead).
@@ -108,8 +112,28 @@ Against earlier states of this unreleased version:
 - **`acceptList`** fails on errors of the kernel or `mail` on the short way; only errors of the
   module's own leave the work to the drone. Attaching `Discarding` with `then: "delete"` needs the
   right to delete the mailing.
-- **Names.** The state types, their values and the row of a mail have names in English and
-  German (`i3cm/i18n`).
+- **Names.** The state types, their values, the row of a mail and the row without a mail have
+  names in English and German (`i3cm/i18n`).
+- **No mail without an original.** `mail:compose` is called with `original: {ticket, sha256}` and
+  `key` (was `campaignKey`); `mail` checks From (the mailbox's sender address), To and Cc of the
+  message and refuses a Bcc header (`mail.header_mismatch`). Rows that are skipped or cannot be
+  built no longer get a placeholder mail but a `massmail:Row` (new type, part of the mailing,
+  `line`, `values`, `skipped` or `error`); `massmail:Recipient` loses `skipped` and `error`.
+  `checkDeliveries` counts mails and rows together against `Prepared.total`, each line once.
+  Counts, `progress`, discarding and the hand-over follow. A key `mail` already holds fails the
+  portion (`massmail.key_taken`, 409).
+- **`skip` and `unskip`** (new) leave single rows out or take them in again while the mailing is
+  checked; both write `Prepared` and its fingerprint anew (`massmail.not_checked`, 409, in any
+  other state).
+- **`dispatcher`** names the module's carrier: every preparation writes it, since `mail` stores
+  the mails of a campaign only for the dispatcher the mailing names.
+- **Discarding asks `mail` first** with `mail:deleteCampaign {probe: true}` (replaces the module's
+  own query); cancelled mails in the send window are released only while the call cannot run
+  into other open mails, else the other mails are deleted first. `massmail.campaign_open` names
+  `open`, `sent` and `failed`.
+- **The carrier profile `keeper`** holds the marker `create@mail:CampaignWrite` in the room
+  `root`, so that `mail` lets it write the unsent mails of its campaigns. A prepared mail lies in
+  no folder at `mail` until it is sent.
 - **Documented limit.** Four eyes compares the approver only with the account that created the
   mailing.
 

@@ -186,6 +186,7 @@ op progress "{\"id\": \"$MAILING\"}"
  "discarding": null, "approved": null, "handOver": null, "stopping": null, "closed": null,
  "progress": {"mailingId": "<mailing id>", "job": "prepare", "done": 2, "total": 2,
               "at": "2026-12-24T10:00:02Z"},
+ "rows": [], "rowsMore": false,
  "task": {"kind": "approve", "role": "massmail:approver", "status": "open",
           "subject": "approve · 2", "assignees": []}}
 ```
@@ -195,8 +196,13 @@ op progress "{\"id\": \"$MAILING\"}"
 `prepared.skippedRows`.
 
 - With rows that could not be built the state is `checked_with_errors`, `prepared.errorRows`
-  counts them, and the author has the task `fix_rows`. Nothing can be approved then. Discard the
-  prepared mails and take a corrected list in (step 9).
+  counts them, `rows` lists them with their error, and the author has the task `fix_rows`.
+  Nothing can be approved then. Leave them out with `skip` (below), or discard the prepared mails
+  and take a corrected list in (step 9).
+- A row the author does not want to send to is left out with
+  `POST /v1/modules/massmail/ops/skip` and `{"id": "<mailing id>", "line": 3, "reason": "by post"}`:
+  its mail is deleted, `rows` shows it with `skipped`, and `prepared.skippedRows` counts it. `unskip`
+  with the same `id` and `line` builds its mail again. Both change `prepared.fingerprint`.
 - A change of the template, the mailbox, the letterhead, the list or an asset after the
   preparation makes the state `changed`, with the task `prepare_again` for the author: discard
   with `then: "prepare"` (step 9).
@@ -270,9 +276,9 @@ steps stepHandOver
 {"more": false, "tx": "", "portion": 1, "progress": {"done": 2, "total": 2}}
 ```
 
-Each valid mail now carries `mail:SendOrder`, and `mail` sends it. A placeholder mail (a skipped
-row) gets no order. The mails are the `mail:Mail` objects in the mailbox with `campaign` the id of
-the mailing and `campaignKey` the line of the row. `progress` now shows:
+Each mail now carries `mail:SendOrder`, and `mail` sends it; a row left out has no mail. The mails
+are the `mail:Mail` objects in the mailbox with `campaign` the id of the mailing and `campaignKey`
+the line of the row. `progress` now shows:
 
 ```json
 {"mailing": "<mailing id>", "state": "sending", …,
