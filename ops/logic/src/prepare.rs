@@ -17,7 +17,9 @@
 //! column, and a row whose mail cannot be built (`error`), get a placeholder mail without
 //! recipients and content that is never handed over. The last portion attaches
 //! `massmail:Prepared` (`total`, `skippedRows`, `errorRows`, `input`, `fingerprint`) and detaches
-//! `Preparing`.
+//! `Preparing`. The fingerprint of the inputs is taken with the first portion and kept at
+//! `Preparing.input`; `Prepared.input` gets that value, so a letterhead, asset or list changed
+//! during the preparation makes the prepared mailing "changed" (prepare it again).
 //!
 //! An error of the list as a whole (it cannot be read, a column is missing, more than
 //! [`MAX_ROWS`](crate::mailing::MAX_ROWS) rows, no row) is no failure of the work: the module keeps it at
@@ -247,6 +249,12 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
     let sender = mailing::sender(host, &m, true)?;
     let inp = entry::inputs(host, &m, true)?;
     let cols = used_columns(&m)?;
+    // The inputs as they were when the preparation started: a change during it makes the
+    // prepared mailing "changed".
+    let input = match attr_str(&p, "input").filter(|s| !s.is_empty()) {
+        Some(i) => i,
+        None => mailing::input_fingerprint(host, &m)?,
+    };
     let mut ops = Vec::new();
     let (mut errors, mut skipped) = (attr_u64(&p, "errorRows"), attr_u64(&p, "skippedRows"));
     let mut digest = attr_str(&p, "digest").unwrap_or_default();
@@ -265,9 +273,8 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
     let base = run_base(params, &p);
     if at < total {
         ops.push(json!({ "op": "update", "id": m.id, "types": { PREPARING: {
-            "done": at, "total": total, "errorRows": errors, "skippedRows": skipped, "digest": digest, "portion": portion, "runBase": base, "tx": "" } } }));
+            "done": at, "total": total, "errorRows": errors, "skippedRows": skipped, "digest": digest, "portion": portion, "runBase": base, "tx": "", "input": input } } }));
     } else {
-        let input = mailing::input_fingerprint(host, &m)?;
         let fingerprint = sha256_hex(
             json!([input, total, skipped, digest])
                 .to_string()
@@ -383,7 +390,7 @@ fn options_of(
 /// comes back.
 pub(crate) fn fresh(host: &dyn Host) -> Value {
     json!({ "since": stamp(host.now()), "done": 0, "total": null, "errorRows": 0, "skippedRows": 0,
-        "digest": null, "portion": 0, "runBase": 0, "tx": "", "listError": null })
+        "digest": null, "portion": 0, "runBase": 0, "tx": "", "listError": null, "input": null })
 }
 
 /// Run the preparation of a small list within the call, portion by portion.

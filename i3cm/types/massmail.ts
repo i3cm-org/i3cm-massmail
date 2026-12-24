@@ -168,6 +168,7 @@ export class Preparing {
   runBase?: Int;
   tx?: string;
   listError?: string;
+  input?: string;
 }
 
 /**

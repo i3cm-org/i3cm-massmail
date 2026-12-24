@@ -669,6 +669,32 @@ fn a_change_of_the_template_wants_a_new_preparation() {
 }
 
 #[test]
+fn a_change_of_the_inputs_during_the_preparation_makes_it_changed() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(60)).unwrap();
+    h.as_("acct-drone");
+    h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    let kept = h.attrs(&id, PREPARING)["input"].clone();
+    assert!(kept.as_str().is_some_and(|s| !s.is_empty()));
+    h.edit("lh1", |o| {
+        o.parts
+            .get_mut(LETTERHEAD)
+            .unwrap()
+            .insert("description".into(), json!("new"));
+    });
+    h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    assert_eq!(h.attrs(&id, PREPARING)["input"], kept);
+    prepare_all(&h, &id);
+    assert_eq!(h.attrs(&id, PREPARED)["input"], kept);
+    assert_eq!(state_of(&h, &id), "changed");
+    assert_eq!(
+        err_id(&approve(&h, &id, 60).unwrap_err()),
+        "massmail.changed"
+    );
+}
+
+#[test]
 fn a_change_of_the_letterhead_shows_at_the_next_watch() {
     let h = Fake::new();
     let id = prepared(&h, &mailing_params(), &list_of(3));
@@ -978,7 +1004,7 @@ fn a_prepared_mailing_has_as_many_mails_as_rows() {
                 "values": { "mailingId": id, "line": 99 } }]))
         })
         .unwrap_err();
-    assert_eq!(err_id(&e), "massmail.count_mismatch");
+    assert_eq!(err_id(&e), "massmail.mails_mismatch");
     assert_eq!(err_params(&e)["mails"], json!(4));
 }
 

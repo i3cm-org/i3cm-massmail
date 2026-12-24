@@ -33,7 +33,7 @@
 //! - `checkTask`: the task of a mailing fits its state (`massmail.task_mismatch`).
 //! - `checkDeliveries`: no mailing has two mails for one line of its list
 //!   (`massmail.duplicate_line`), and a prepared mailing has as many mails as it has rows
-//!   (`massmail.count_mismatch`).
+//!   (`massmail.mails_mismatch`).
 //! - `checkApproval` (`create`): a new approval stands only together with the `Approved` of its
 //!   mailing that links to it (`massmail.approval_mismatch`).
 
@@ -531,7 +531,7 @@ pub fn check_deliveries(host: &dyn Host, params: &Value) -> Result<Value, String
             && all.len() as u64 != attr_u64(p, "total")
         {
             return Err(error(
-                "massmail.count_mismatch",
+                "massmail.mails_mismatch",
                 "the mailing has another number of mails than it has rows prepared",
                 json!({ "id": m, "mails": all.len(), "total": attr_u64(p, "total"), "hint": "discard the mailing and prepare it again" }),
             ));

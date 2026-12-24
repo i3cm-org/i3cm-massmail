@@ -202,6 +202,7 @@ pub fn status(id: &str) -> u16 {
         | "massmail.has_deliveries"
         | "massmail.task_mismatch"
         | "massmail.duplicate_line"
+        | "massmail.mails_mismatch"
         | "massmail.not_stoppable"
         | "massmail.approval_mismatch"
         | "massmail.upgrade_pending" => 409,
