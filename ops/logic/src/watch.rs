@@ -129,11 +129,7 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 }
             }
             // prepared mailings not approved, and errors of the list
-            s if !s.approved() => {
-                if task::sync(host, id)? {
-                    tasks += 1;
-                }
-            }
+            s if !s.approved() && task::sync(host, id)? => tasks += 1,
             _ => {}
         }
     }

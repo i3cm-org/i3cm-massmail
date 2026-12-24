@@ -38,9 +38,10 @@ pub const PORTION: usize = 25;
 
 const THEN: [&str; 3] = ["draft", "prepare", "delete"];
 
-/// `discard {id, then?}`: by a writer of the mailing (with `then: "delete"` one who may delete it as well); `then` is `draft` (default), `prepare` or
-/// `delete`. Stops a running preparation. Refused for an approved mailing (`massmail.approved`);
-/// a mailing already being discarded answers as it is. Answers `{mailing, state}`.
+/// `discard {id, then?}`: by a writer of the mailing (with `then: "delete"`, one who may delete it
+/// as well); `then` is `draft` (default), `prepare` or `delete`. Stops a running preparation.
+/// Refused for an approved mailing (`massmail.approved`); a mailing already being discarded
+/// answers as it is. Answers `{mailing, state}`.
 pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let then = str_param(params, "then").unwrap_or_else(|| "draft".into());
