@@ -1762,3 +1762,16 @@ fn the_short_way_passes_on_errors_that_are_not_the_modules() {
     assert_eq!(err_id(&e), "mail.campaign_busy");
     assert!(h.of_type(LIST).is_empty());
 }
+
+#[test]
+fn the_task_goes_also_with_ends_the_carrier_cannot_read() {
+    let h = Fake::new();
+    let id = closed_mailing(&h);
+    h.put("grp1", "r-other", "base:Group", json!({ "name": "g" }));
+    h.edit(&id, |o| {
+        o.refs.insert("escalateTo".into(), vec!["grp1".into()]);
+    });
+    h.unreadable.borrow_mut().insert("grp1".into());
+    h.run("confirmClose", &json!({ "id": id })).unwrap();
+    assert!(!h.carries(&id, task::TASK));
+}

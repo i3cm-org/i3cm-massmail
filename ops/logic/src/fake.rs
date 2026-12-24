@@ -26,13 +26,14 @@
 //!   `pauseCampaign`, `resumeCampaign`, `cancelCampaign` (in sections of [`Fake::cancel_section`]
 //!   mails: the order to send is withdrawn and the mail stays in the send window), `deleteCampaign`
 //!   (releases the withdrawn mails of the send window first, 50 per call, answering `more`; then
-//!   `mail.campaign_in_use` while open mails of it exist) and the errors `mail.campaign_cancelled`, `mail.campaign_busy`,
-//!   `mail.campaign_paused` (given with [`Fake::answer`]). [`Fake::send_all`] plays the sending
+//!   `mail.campaign_in_use` while open mails of it exist) and the errors
+//!   `mail.campaign_cancelled`, `mail.campaign_busy`, `mail.campaign_paused` (given with [`Fake::answer`]). [`Fake::send_all`] plays the sending
 //!   drone: every mail with `mail:SendOrder` whose campaign is not paused is sent.
 //! - **tasks:** one task per object (a second attach is `type.already_attached`), a status of
 //!   `open`, `done`, `cancelled`; a task with a `role` is never set `done` or `cancelled`
-//!   (`tasks.status_reserved`), and is not detached while `assignees` are linked
-//!   (`reference.type_lost`).
+//!   (`tasks.status_reserved`), and is not detached while an end of it is linked
+//!   (`reference.type_lost`). A view leaves out the references to objects in
+//!   [`Fake::unreadable`].
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -145,6 +146,9 @@ pub(crate) struct Fake {
     pub denied: RefCell<BTreeMap<String, BTreeSet<String>>>,
     /// Objects the caller cannot read.
     pub hidden: RefCell<BTreeSet<String>>,
+    /// Objects nobody of the module reads, the carrier included: references to them are left out
+    /// of every view.
+    pub unreadable: RefCell<BTreeSet<String>>,
     clock: RefCell<DateTime<Utc>>,
     /// Milliseconds the clock moves on at every reading.
     pub tick: RefCell<i64>,
@@ -334,6 +338,7 @@ impl Fake {
             ident: RefCell::new(vec!["acct-author".into()]),
             denied: RefCell::new(BTreeMap::new()),
             hidden: RefCell::new(BTreeSet::new()),
+            unreadable: RefCell::new(BTreeSet::new()),
             clock: RefCell::new(Utc.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap()),
             tick: RefCell::new(0),
             calls: RefCell::new(vec![]),
@@ -450,11 +455,20 @@ impl Fake {
     }
 
     pub fn view(&self, id: &str) -> Result<Value, String> {
+        let unreadable = self.unreadable.borrow().clone();
         self.k
             .borrow()
             .objects
             .get(id)
-            .map(|o| object_view(id, o))
+            .map(|o| {
+                // a reference to an object the reader cannot read is left out of the view
+                let mut o = o.clone();
+                for l in o.refs.values_mut() {
+                    l.retain(|x| !unreadable.contains(x));
+                }
+                o.refs.retain(|_, l| !l.is_empty());
+                object_view(id, &o)
+            })
             .ok_or_else(|| {
                 kerr(
                     "object.not_found",
@@ -1025,13 +1039,16 @@ impl Fake {
                         json!({ "id": id, "type": t }),
                     ));
                 }
-                if t == crate::task::TASK && o.refs.get("assignees").is_some_and(|l| !l.is_empty())
+                if t == crate::task::TASK
+                    && let Some(end) = ["assignees", "escalateTo", "concerns", "editor"]
+                        .into_iter()
+                        .find(|e| o.refs.get(*e).is_some_and(|l| !l.is_empty()))
                 {
                     return Err(kerr(
                         "reference.type_lost",
                         409,
                         "an end of the type is still linked",
-                        json!({ "id": id, "type": t, "end": "assignees" }),
+                        json!({ "id": id, "type": t, "end": end }),
                     ));
                 }
                 let all: Vec<String> = o.parts.keys().cloned().collect();

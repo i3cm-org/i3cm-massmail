@@ -156,12 +156,7 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     let version = crate::mailing::version_of(&view);
                     if task::held(&view).is_some_and(|(a, _)| task::is_own(&a)) {
                         // a task left over: detached first, frozen at the next run
-                        crate::mailing::order_expecting(
-                            host,
-                            id,
-                            &version,
-                            task::detach_ops(id, &view),
-                        )?;
+                        crate::mailing::order_expecting(host, id, &version, task::detach_ops(id))?;
                         tasks += 1;
                         continue;
                     }

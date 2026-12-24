@@ -56,7 +56,7 @@ fn detach_old(view: &Value, id: &str) -> Vec<Value> {
     if let Some((a, _)) = task::held(view)
         && task::is_own(&a)
     {
-        ops.extend(task::detach_ops(id, view));
+        ops.extend(task::detach_ops(id));
     }
     if has(view, PREPARING) {
         ops.push(json!({ "op": "detach", "id": id, "type": PREPARING }));

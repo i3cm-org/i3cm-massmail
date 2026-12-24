@@ -174,11 +174,13 @@ pub fn confirmed(view: &Value) -> bool {
 /// The ends of a task the module unlinks before it detaches the task.
 const TASK_ENDS: [&str; 4] = ["assignees", "escalateTo", "concerns", "editor"];
 
-/// The operations that detach the task of an object: every end of it unlinked first.
-pub(crate) fn detach_ops(id: &str, view: &Value) -> Vec<Value> {
+/// The operations that detach the task of an object: every end of it unlinked first. Each end is
+/// unlinked whether the view shows links there or not: the kernel leaves out of a view the links
+/// to objects the carrier cannot read, and unlinking an end without a target ends every link there
+/// (none is no error).
+pub(crate) fn detach_ops(id: &str) -> Vec<Value> {
     let mut ops: Vec<Value> = TASK_ENDS
         .iter()
-        .filter(|e| !refs(view, e).is_empty())
         .map(|e| json!({ "op": "unlink", "id": id, "end": e }))
         .collect();
     ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
@@ -221,7 +223,7 @@ pub fn confirm_close(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let at = stamp(host.now());
     let mut ops = Vec::new();
     if held(&sys).is_some_and(|(a, _)| is_own(&a)) {
-        ops.extend(detach_ops(&id, &sys));
+        ops.extend(detach_ops(&id));
     }
     ops.push(json!({ "op": "update", "id": id, "types": { CLOSED: { "closedAt": at, "closedBy": me } } }));
     crate::mailing::order_expecting(host, &id, &crate::mailing::version_of(&sys), ops)?;
@@ -247,7 +249,7 @@ pub fn plan(id: &str, view: &Value, w: Option<&Wanted>) -> Vec<Value> {
         }
         // someone else's task: never written, and none of the module's beside it
         (Some((a, _)), _) if !is_own(&a) => vec![],
-        (Some(_), None) => detach_ops(id, view),
+        (Some(_), None) => detach_ops(id),
         (Some((a, assignees)), Some(w)) => {
             let kind = kind_of(&a);
             let status = attr_str(&a, "status").unwrap_or_default();
