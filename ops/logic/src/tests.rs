@@ -4253,11 +4253,11 @@ fn watch_leaves_a_mailing_whose_campaign_it_does_not_see_while_mail_has_it() {
     assert_eq!(probes.len(), 2, "{probes:?}");
     assert!(probes.iter().all(|p| p["probe"] == json!(true)));
     assert_eq!(h.of_type(CAMPAIGN).len(), 2);
-    // whoever may not ask mail is not asked: nothing is decided
+    // without rights at mail, mail answers `allowed: false`: nothing is decided
     h.deny_at(CARRIER, MAIL_ROOM, &format!("create@{MAIL}"));
     let r = h.run_as_system("watch", &json!({})).unwrap();
     assert_eq!(r["unconfirmed"], 2, "{r}");
-    assert_eq!(h.calls_of("mail:deleteCampaign").len(), 2);
+    assert_eq!(h.calls_of("mail:deleteCampaign").len(), 4);
     assert_eq!(state_of(&h, &open), "sending");
     // its mails all out, the sending one closes by its mails alone, unasked
     h.denied_at.borrow_mut().clear();
@@ -4470,6 +4470,8 @@ fn only_the_answer_campaign_null_of_a_probe_ends_a_mailing() {
         json!({ "campaign": null }),
         json!({ "probe": true }),
         json!({ "probe": true, "campaign": 7 }),
+        json!({ "probe": true, "allowed": false, "reason": "mail.not_sender", "campaign": null }),
+        json!({ "probe": true, "allowed": "true", "campaign": null }),
     ] {
         h.answer("mail:deleteCampaign", Ok(answer.clone()));
         let r = h.run_as_system("watch", &json!({})).unwrap();
@@ -4477,9 +4479,26 @@ fn only_the_answer_campaign_null_of_a_probe_ends_a_mailing() {
         assert_eq!(r["unconfirmed"], 1, "{answer} {r}");
         assert_eq!(state_of(&h, &id), "sending", "{answer}");
     }
-    assert_eq!(h.calls_of("mail:deleteCampaign").len(), 4);
+    assert_eq!(h.calls_of("mail:deleteCampaign").len(), 6);
     let r = h.run_as_system("watch", &json!({})).unwrap();
     assert_eq!(r["ended"], 1, "{r}");
+    assert_eq!(state_of(&h, &id), "ending");
+}
+
+#[test]
+fn a_probe_answer_without_allowed_is_taken_as_before() {
+    // an older mail does not say `allowed`: its answer `campaign: null` ends the mailing
+    let h = Fake::new();
+    let id = sending(&h, 2);
+    drop_campaign(&h, &id);
+    h.answer(
+        "mail:deleteCampaign",
+        Ok(json!({ "probe": true, "campaign": null, "mailing": id, "mailbox": "mb1",
+            "releasable": 0, "open": 0, "sent": 0, "failed": 0, "more": false, "deletable": false })),
+    );
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["ended"], 1, "{r}");
+    assert_eq!(r["unconfirmed"], 0, "{r}");
     assert_eq!(state_of(&h, &id), "ending");
 }
 
@@ -4534,8 +4553,8 @@ fn mailings_never_confirmed_do_not_keep_a_deleted_campaign_from_being_confirmed(
         assert_eq!(state_of(&h, id), "sending");
     }
 
-    // four the carrier may not ask about (a deleted mailbox, a mailbox in a room where it holds
-    // no rights at `mail`) spend nothing: the deleted one is confirmed in the first run
+    // four mail answers `allowed: false` for (a mailbox in a room where the carrier holds no
+    // rights at `mail`) cost a call each as well: the deleted one is still confirmed in time
     let h = Fake::new();
     h.put(
         "mb-private",
@@ -4545,22 +4564,30 @@ fn mailings_never_confirmed_do_not_keep_a_deleted_campaign_from_being_confirmed(
     );
     h.deny_at(CARRIER, "r-private", &format!("create@{MAIL}"));
     let ids = sending_in_turn(&h, 5, 1);
-    for (i, id) in ids[..4].iter().enumerate() {
-        let mb = if i % 2 == 0 { "mb-gone" } else { "mb-private" };
+    for id in &ids[..4] {
         h.edit(id, |o| {
-            o.refs.insert("mailbox".into(), vec![mb.into()]);
+            o.refs.insert("mailbox".into(), vec!["mb-private".into()]);
         });
+        veil_campaign(&h, id);
     }
     drop_campaign(&h, &ids[4]);
-    let r = h.run_as_system("watch", &json!({})).unwrap();
-    assert_eq!(r["ended"], 1, "{r}");
-    assert_eq!(r["unconfirmed"], 4, "{r}");
-    assert_eq!(h.calls_of("mail:deleteCampaign").len(), 1);
-    assert_eq!(state_of(&h, &ids[4]), "ending");
+    let mut runs = 0;
+    while state_of(&h, &ids[4]) != "ending" {
+        assert!(runs < bound, "not confirmed within {bound} runs");
+        let before = h.calls_of("mail:deleteCampaign").len();
+        let r = h.run_as_system("watch", &json!({})).unwrap();
+        let made = h.calls_of("mail:deleteCampaign").len() - before;
+        assert!(made <= MAX_PROBES, "{r}");
+        runs += 1;
+        h.advance(3600);
+    }
+    for id in &ids[..4] {
+        assert_eq!(state_of(&h, id), "sending");
+    }
 }
 
 #[test]
-fn watch_asks_its_rights_at_the_room_the_mailbox_points_to() {
+fn a_probe_mail_answers_allowed_false_leaves_the_mailing_unconfirmed() {
     let mail_art = format!("create@{MAIL}");
     let setup = || {
         let h = Fake::new();
@@ -4572,28 +4599,41 @@ fn watch_asks_its_rights_at_the_room_the_mailbox_points_to() {
         drop_campaign(&h, &id);
         (h, id)
     };
-    // no rights where it lies, all where it points to: asked, and ended
+    // the probe is asked whatever the carrier's rights; mail answers, and says `allowed`
+    let refused = |h: &Fake, id: &str, reason: &str| {
+        let r = h.run_as_system("watch", &json!({})).unwrap();
+        assert_eq!(r["unconfirmed"], 1, "{r}");
+        assert_eq!(r["ended"], 0, "{r}");
+        assert_eq!(h.calls_of("mail:deleteCampaign").len(), 1);
+        let a = h
+            .call_as_system(
+                "mail:deleteCampaign",
+                &json!({ "mailbox": "mb1", "campaign": id, "probe": true }),
+            )
+            .unwrap();
+        assert_eq!(a["allowed"], json!(false), "{a}");
+        assert_eq!(a["reason"], json!(reason), "{a}");
+        assert_eq!(state_of(h, id), "sending");
+    };
+    // no rights where it lies, all where it points to: allowed, and ended
     let (h, id) = setup();
     h.deny_at(CARRIER, MAIL_ROOM, &mail_art);
     h.deny_at(CARRIER, MAIL_ROOM, CAMPAIGN_WRITE);
     let r = h.run_as_system("watch", &json!({})).unwrap();
     assert_eq!(r["ended"], 1, "{r}");
     assert_eq!(state_of(&h, &id), "ending");
-    // all rights where it lies, none where it points to: not asked (mail would refuse)
+    // all rights where it lies, none where it points to: refused as data
     let (h, id) = setup();
     h.deny_at(CARRIER, "r-home", &mail_art);
-    let r = h.run_as_system("watch", &json!({})).unwrap();
-    assert_eq!(r["unconfirmed"], 1, "{r}");
-    assert!(h.calls_of("mail:deleteCampaign").is_empty());
-    assert_eq!(state_of(&h, &id), "sending");
-    // without the marker there, the dispatcher of the mailing still asks, as mail lets it
+    refused(&h, &id, "mail.not_sender");
+    // without the marker there, the dispatcher of the mailing is still allowed
     let (h, id) = setup();
     h.deny_at(CARRIER, "r-home", CAMPAIGN_WRITE);
     h.deny_at(CARRIER, "r-home", "create@mail:SendRight");
     let r = h.run_as_system("watch", &json!({})).unwrap();
     assert_eq!(r["ended"], 1, "{r}");
     assert_eq!(state_of(&h, &id), "ending");
-    // neither marker, nor dispatcher, nor sender: not asked
+    // neither marker, nor dispatcher, nor sender: refused as data
     let (h, id) = setup();
     h.deny_at(CARRIER, "r-home", CAMPAIGN_WRITE);
     h.deny_at(CARRIER, "r-home", "create@mail:SendRight");
@@ -4603,11 +4643,8 @@ fn watch_asks_its_rights_at_the_room_the_mailbox_points_to() {
             .unwrap()
             .insert("dispatcher".into(), json!("acct-approver"));
     });
-    let r = h.run_as_system("watch", &json!({})).unwrap();
-    assert_eq!(r["unconfirmed"], 1, "{r}");
-    assert!(h.calls_of("mail:deleteCampaign").is_empty());
-    assert_eq!(state_of(&h, &id), "sending");
-    // the sender of the mailbox asks without being the dispatcher
+    refused(&h, &id, "mail.not_campaign_dispatcher");
+    // the sender of the mailbox is allowed without being the dispatcher
     let (h, id) = setup();
     h.deny_at(CARRIER, "r-home", CAMPAIGN_WRITE);
     h.edit(&id, |o| {

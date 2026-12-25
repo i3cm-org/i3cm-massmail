@@ -303,11 +303,12 @@ const MAILBOXES: usize = 20;
 pub const RELEASE_SECTION: u64 = 50;
 
 /// `mail:deleteCampaign {probe: true}` for the mailing's campaign: `{campaign, releasable, open,
-/// sent, failed, more, deletable}`; writes nothing.
+/// sent, failed, more, deletable}`; writes nothing. Missing rights (`allowed: false`) fail the step,
+/// as the call did with older versions of `mail`.
 fn probe(host: &dyn Host, campaign: &Value) -> Result<Value, String> {
     let mut p = campaign.clone();
     p["probe"] = json!(true);
-    host.call_as_system("mail:deleteCampaign", &p)
+    crate::probe_allowed(host.call_as_system("mail:deleteCampaign", &p)?)
 }
 
 fn attr_u64_v(v: &Value, k: &str) -> u64 {

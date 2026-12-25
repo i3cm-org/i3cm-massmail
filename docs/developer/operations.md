@@ -610,13 +610,16 @@ happen:
   not find is never taken as deleted on that read alone: it may lie in a room the carrier's rights
   do not reach (a private mailbox's room, say). The module then asks `mail` itself, with
   `mail:deleteCampaign` and `probe: true`, which only looks and reads the campaign as `mail`; only
-  the answer `campaign: null` ends the mailing. The module asks only where `mail` would grant the
-  call, checking the rights as `mail` does: the carrier reads the mailbox as a mailbox, and at the
-  room of the mailbox (the room it points to, its `room` reference; without one, every room it
-  lies in, since `mail` then takes the first that is not one of its work rooms) it may create
-  `mail:Mail` and either `mail:CampaignWrite`, or is the mailing's `dispatcher`, or may create
-  `mail:SendRight`. Otherwise, or while `mail` still finds the campaign, the mailing stays as it
-  is and is counted in `unconfirmed`. A read of the
+  the answer `campaign: null` ends the mailing. `mail` checks its own rights for the call; from
+  `mail` 0.16.1 on it reports missing rights as data (`allowed: false` with the error id as
+  `reason`) instead of failing the call, and the module then leaves the mailing as it is. The
+  module itself only checks that the call is well formed (the mailing names a mailbox, and both
+  ids are printable ASCII without quotes or backslashes, at most 200 characters); the mailing is
+  not asked about otherwise. Whenever `mail` does not confirm the campaign gone (it still finds
+  it, it answers `allowed: false`, or its answer is no probe), the mailing stays as it is and is
+  counted in `unconfirmed`. An answer without `allowed` (from an older `mail`) is taken as it
+  comes: `campaign: null` ends the mailing. With a `mail` older than 0.16.1 a probe the carrier
+  has no rights for fails, and with it the whole run, as every failing call does. A read of the
   campaign that fails decides nothing either. Two cases need no campaign and are not asked: a
   mailing with no mail at `mail` (all rows left out) never had one, and a sending mailing none of
   whose mails carries the order closes by its mails alone.
@@ -636,7 +639,7 @@ step. A confirmed mailing that cannot be frozen (a failure of the kernel or open
 module hangs on it; filter `freezable`) is skipped and counted, so that the others go on. A call
 that fails aborts the whole order, so `mail` is asked about a campaign only after the other work
 of a run, only in a run that wrote nothing else and before its 6 seconds are up, with at most
-three calls per run (a mailing the carrier may not ask about costs none), and no more once a
+three calls per run (every call counts, one answered with `allowed: false` too), and no more once a
 mailing was ended on its answer; the others are asked in a later run. The mailings to confirm are
 taken oldest first, but the list starts at another place every hour (three places on, counted
 round), so mailings that are never confirmed (their campaign lies where only `mail` sees it) do
@@ -815,6 +818,11 @@ deleted at `mail`. The next run of `watchUpgrade` then brings the mailing over.
   `mail:CampaignWrite`, and the campaign operations `pauseCampaign`, `resumeCampaign`,
   `cancelCampaign` and `deleteCampaign` (with `probe`). `requires` names the module, not a
   version, so the kernel does not check it; with a `mail` that lacks them the preparation fails.
+  The hourly check needs `mail` 0.16.1 or later, whose probe reports missing rights as
+  `allowed: false`: with an older `mail` a probe for a mailbox the carrier has no rights for
+  fails the whole run, so no run that asks it ever completes. `discard` and the upgrade of old
+  mailings treat `allowed: false` as the refusal it was before (the step fails with the
+  `reason`).
 - **The closing task is ended by `confirmClose` only.** The module `tasks` refuses `done` and
   `cancelled` for a task with a role (`tasks.status_reserved`). A closed mailing nobody confirms
   stays closed and is not frozen.

@@ -314,10 +314,11 @@ pub(crate) fn settled(
         }
     }
     let probe = |mb: &str| -> Result<Value, String> {
-        let p = host.call_as_system(
+        // missing rights (`allowed: false`) fail as the call did with older versions of `mail`
+        let p = crate::probe_allowed(host.call_as_system(
             "mail:deleteCampaign",
             &json!({ "mailbox": mb, "campaign": id, "probe": true }),
-        )?;
+        )?)?;
         if p.get("deletable").and_then(Value::as_bool).is_none() {
             return Err(error(
                 "massmail.bad_answer",

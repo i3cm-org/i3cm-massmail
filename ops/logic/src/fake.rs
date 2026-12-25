@@ -44,13 +44,14 @@
 //!   (releases the cancelled mails of older versions still in the
 //!   send window, `inWindow`, first, 50 per call, answering `more` while some are left; then
 //!   `mail.campaign_in_use` while open mails of it exist; with `probe: true` it only answers
-//!   `{releasable, open, sent, failed, more, deletable}`) and the errors
+//!   `{allowed, releasable, open, sent, failed, more, deletable}`) and the errors
 //!   `mail.campaign_cancelled`, `mail.campaign_busy`, `mail.campaign_paused` (given with [`Fake::answer`]). `cancelCampaign` and `deleteCampaign`
 //!   are asked at the room of the mailbox (its `room` reference, else where it lies): who may not
 //!   create mails there gets `mail.not_sender`; then they take the mailing's `dispatcher`, a
 //!   mailing with `status` `cancelled`, the marker `create@mail:CampaignWrite` there, and for
-//!   `deleteCampaign` also `create@mail:SendRight` there (`mail.not_campaign_dispatcher`); every
-//!   call for a campaign in
+//!   `deleteCampaign` also `create@mail:SendRight` there (`mail.not_campaign_dispatcher`); the
+//!   probe answers missing rights as data instead (`{probe: true, allowed: false, reason, mailing,
+//!   mailbox}`, else `allowed: true`), as `mail` 0.16.1 does; every call for a campaign in
 //!   [`Fake::failing_campaigns`] fails. [`Fake::send_all`] plays the sending
 //!   drone: every mail with `mail:SendOrder` whose campaign is not paused is sent, written as
 //!   `mail`'s carrier through the hooks.
@@ -1852,7 +1853,7 @@ impl Fake {
         let Some(c) = self.campaign_of(mailbox, campaign) else {
             if probe {
                 return Ok(
-                    json!({ "probe": true, "campaign": null, "mailing": campaign, "mailbox": mailbox,
+                    json!({ "probe": true, "allowed": true, "campaign": null, "mailing": campaign, "mailbox": mailbox,
                     "releasable": 0, "open": 0, "sent": 0, "failed": 0, "more": false, "until": null, "deletable": false }),
                 );
             }
@@ -1894,7 +1895,7 @@ impl Fake {
             let o = open(&mails);
             let read = &o[..o.len().min(OPEN_READ)];
             return Ok(
-                json!({ "probe": true, "campaign": c, "mailing": campaign, "mailbox": mailbox,
+                json!({ "probe": true, "allowed": true, "campaign": c, "mailing": campaign, "mailbox": mailbox,
                 "releasable": held.len().min(OPEN_READ), "open": read.len(), "sent": count(read, "sent"),
                 "failed": count(read, "failed"), "more": o.len() > OPEN_READ, "until": null,
                 "deletable": held.is_empty() && o.is_empty() }),
@@ -2007,8 +2008,16 @@ impl Fake {
                 json!({ "campaign": c }),
             )));
         }
-        if matches!(op, "mail:cancelCampaign" | "mail:deleteCampaign") {
-            self.campaign_right(op, params).map_err(|e| self.fail(e))?;
+        if matches!(op, "mail:cancelCampaign" | "mail:deleteCampaign")
+            && let Err(e) = self.campaign_right(op, params)
+        {
+            // as mail (0.16.1): the probe reports missing rights as data
+            if op == "mail:deleteCampaign" && params.get("probe") == Some(&json!(true)) {
+                return Ok(json!({ "probe": true, "allowed": false,
+                    "reason": crate::error_id_of(&e).unwrap_or_default(),
+                    "mailing": params["campaign"], "mailbox": params["mailbox"] }));
+            }
+            return Err(self.fail(e));
         }
         let r = match op {
             "mail:compose" => {

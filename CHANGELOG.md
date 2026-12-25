@@ -2,6 +2,10 @@
 
 ## 0.4.1 (unreleased)
 
+Requires `mail` 0.16.1 or later: its `deleteCampaign` with `probe: true` reports missing rights
+as data (`allowed: false`, `reason`). With an older `mail`, a probe of `watch` for a mailbox the
+carrier has no rights for fails, and with it the whole run, as in 0.4.0.
+
 ### Fixed
 
 - **A campaign cancelled or deleted at `mail` past the module** no longer leaves the mailing
@@ -12,19 +16,19 @@
 - **`watch` never ends a mailing on a campaign it merely does not find.** The carrier's read of a
   campaign comes back empty also where its rights do not reach (a private mailbox's room); a
   campaign not found is confirmed with `mail` itself (`mail:deleteCampaign` with `probe: true`,
-  `campaign: null`), asked only where the carrier may ask, after the other work of a run and only
+  `campaign: null`), after the other work of a run and only
   in a run that wrote nothing else (a failing call aborts the whole order), with at most three
   calls per run. Unconfirmed, the mailing stays as it is; `watch` counts it in `unconfirmed`. A failing
   read of a campaign decides nothing. A mailing with no mail at `mail` is never ended for want of
   a campaign.
-- **Every missing campaign is confirmed in time.** Only calls actually made count against the
-  three per run: a mailing the carrier may not ask about (a private or deleted mailbox) costs
-  none. The list of mailings to confirm starts three places further on every hour, so mailings
-  that are never confirmed no longer keep a deleted campaign behind them from being asked. The
-  rights are checked as `mail` checks them for `deleteCampaign`: at the room the mailbox points
-  to (else every room it lies in), `create` of `mail:Mail` and the marker `mail:CampaignWrite`,
-  the mailing's dispatcher or `mail:SendRight`, so a call the module makes is not refused for
-  rights. Documented limit: a run that writes anything else asks nothing, so an installation whose
+- **Every missing campaign is confirmed in time.** The list of mailings to confirm starts three
+  places further on every hour, so mailings that are never confirmed no longer keep a deleted
+  campaign behind them from being asked. `watch` does not check the rights for the probe itself
+  (it cannot see them as `mail` does); it checks only that the call is well formed and leaves
+  the rights to `mail`: an answer `allowed: false` leaves the mailing as it is (`unconfirmed`)
+  and, like every probe, counts against the three per run. An answer without `allowed` is taken
+  as before. `discard` and the upgrade of old mailings fail their step on `allowed: false`, as
+  they did on the refused call. Documented limit: a run that writes anything else asks nothing, so an installation whose
   `watch` writes in every run never confirms.
 - **The reason of a close follows from the mails alone:** `ended` when a mail was withdrawn (or a
   hand-over stopped half-way left mails without the order), else `sent`, the same for a cancelled
@@ -57,8 +61,12 @@
   does. New tests: at most three calls per run; a failing call aborts the run and decides
   nothing; no further call once one ended a mailing; only `campaign: null` in a probe ends one;
   a mailing stopped half-way through its hand-over closes as `ended`; four mailings never
-  confirmed do not keep a deleted campaign from being confirmed; the rights are asked at the room
-  the mailbox points to.
+  confirmed do not keep a deleted campaign from being confirmed.
+- The test double answers `deleteCampaign` with `probe: true` as `mail` 0.16.1 does: missing
+  rights as `{probe: true, allowed: false, reason, mailing, mailbox}`, else with `allowed: true`.
+  New tests: a probe without rights at `mail` leaves the mailing unconfirmed and costs a call;
+  an answer without `allowed` is taken as before; `allowed: false` (or not a boolean) with
+  `campaign: null` ends nothing.
 
 ## 0.4.0 (2026-12-25)
 

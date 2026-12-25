@@ -32,9 +32,10 @@
 //! view). A confirmed mailing that cannot be frozen (a failure or open work of another module on
 //! it, filter `freezable`) is skipped and counted as `unfreezable`. A call that fails aborts the
 //! whole order, so `mail` is asked about a campaign only after the other work, only in a run
-//! that wrote nothing else and within [`BUDGET_MS`], only where `mail`'s rights for the call hold
-//! ([`may_probe`], asked as `mail` asks them), at most [`MAX_PROBES`] calls and no more once one
-//! mailing was ended on its answer; the others wait for the next run. The list of mailings to
+//! that wrote nothing else and within [`BUDGET_MS`], at most [`MAX_PROBES`] calls and no more once
+//! one mailing was ended on its answer; the others wait for the next run. `mail` 0.16.1 and later
+//! answers a probe the carrier has no rights for with `allowed: false` (the mailing stays as it
+//! is, counted in `unconfirmed`); an older `mail` fails such a call, and with it the run. The list of mailings to
 //! confirm starts at another place every hour ([`probe_start`]), so that mailings that are never
 //! confirmed do not block the others. A run that writes something else asks nothing: an
 //! installation whose watch writes in every run never confirms a missing campaign. A read of a
@@ -59,8 +60,6 @@ pub const BUDGET_MS: i64 = 6000;
 pub const MAX_LISTED: usize = 20000;
 /// The most campaigns one run asks `mail` about (`mail:deleteCampaign` with `probe`).
 pub const MAX_PROBES: usize = 3;
-/// The marker of sending from a mailbox at `mail` (profile `sender`).
-const SEND_RIGHT: &str = "create@mail:SendRight";
 
 /// Where in the list of `len` mailings to confirm a run starts asking: [`MAX_PROBES`] places on
 /// every hour (`(hours since the epoch × MAX_PROBES) mod len`), so that with a run every hour each
@@ -159,84 +158,31 @@ fn literal_ok(v: &str) -> bool {
             .all(|c| c.is_ascii_graphic() && c != '\'' && c != '\\')
 }
 
-/// The rooms at which `mail` may ask its rights for the mailbox `mbv` (read as the carrier): the
-/// room the mailbox points to (`references.room`), as `mail` asks there first; else the rooms the
-/// mailbox lies in. Without a room link `mail` takes the first of them that is none of its work
-/// rooms, which the module does not know: then the rights must hold at every one of them.
-fn mailbox_rooms(mbv: &Value) -> Vec<String> {
-    if let Some(r) = refs(mbv, "room").into_iter().next() {
-        return vec![r];
-    }
-    let listed: Vec<String> = mbv
-        .get("rooms")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    if listed.is_empty() {
-        return room_of(mbv).into_iter().collect();
-    }
-    listed
-}
-
-/// Whether the carrier may call `mail:deleteCampaign` for the mailing `view` from the mailbox
-/// `mb`, asked as `mail` asks it: the mailbox reads as a mailbox, both ids stand in a filter, and
-/// at the room of the mailbox ([`mailbox_rooms`]) the carrier may create mails and either writes
-/// for the mailing module (`create@mail:CampaignWrite`, the mailing reading as a mailing), is the
-/// mailing's dispatcher, or may send from the mailbox (`create@mail:SendRight`).
-fn may_probe(host: &dyn Host, view: &Value, mb: &str) -> Result<bool, String> {
-    let id = id_of(view);
-    if !literal_ok(mb) || !literal_ok(id.trim()) {
-        return Ok(false);
-    }
-    let Ok(mbv) = host.get_as_system(mb) else {
-        return Ok(false);
-    };
-    if !has(&mbv, MAILBOX) {
-        return Ok(false);
-    }
-    let rooms = mailbox_rooms(&mbv);
-    if rooms.is_empty() {
-        return Ok(false);
-    }
-    let me = host.carrier()?;
-    let dispatcher = part(view, MAILING)
-        .and_then(|a| a.get("dispatcher"))
-        .and_then(Value::as_str)
-        == Some(me.as_str());
-    for room in &rooms {
-        if !host.may(room, &format!("create@{MAIL}"))? {
-            return Ok(false);
-        }
-        let writer = host.may(room, CAMPAIGN_WRITE)? && has(view, MAILING);
-        if !writer && !dispatcher && !host.may(room, SEND_RIGHT)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// Whether `mail` itself says the campaign of the mailing `view` is gone: `mail:deleteCampaign`
-/// with `probe: true` (it only looks, writes nothing and reads the campaign as `mail`'s carrier)
-/// answers `campaign: null`. `None` when the carrier may not ask ([`may_probe`]: a call that fails
-/// aborts the whole order, so it is asked only where `mail`'s rights hold) or the answer is no
-/// probe; `Some` once the call was made.
+/// with `probe: true` (it only looks, writes nothing and reads the campaign as `mail`'s carrier).
+/// `mail` (0.16.1 and later) reports missing rights as data, `allowed: false` with the `reason`:
+/// then nothing is confirmed. With `allowed: true`, or from an older `mail` that does not say
+/// (where missing rights fail the call and with it the run), only `campaign: null` confirms the
+/// campaign gone. `None` when no call is made: the mailing names no mailbox, or an id does not
+/// stand in a filter (which `mail` would refuse as a bad parameter); `Some` once it was made.
 fn gone_at_mail(host: &dyn Host, view: &Value) -> Result<Option<bool>, String> {
     let Some(mb) = refs(view, "mailbox").into_iter().next() else {
         return Ok(None);
     };
-    if !may_probe(host, view, &mb)? {
+    let id = id_of(view);
+    if !literal_ok(&mb) || !literal_ok(id.trim()) {
         return Ok(None);
     }
     let p = host.call_as_system(
         "mail:deleteCampaign",
-        &json!({ "mailbox": mb, "campaign": id_of(view).trim(), "probe": true }),
+        &json!({ "mailbox": mb, "campaign": id.trim(), "probe": true }),
     )?;
-    let answered = p.get("probe") == Some(&json!(true))
+    let allowed = match p.get("allowed") {
+        None => true,
+        Some(a) => a.as_bool() == Some(true),
+    };
+    let answered = allowed
+        && p.get("probe") == Some(&json!(true))
         && p.get("campaign")
             .is_some_and(|c| c.is_null() || c.is_string());
     Ok(Some(answered && p["campaign"].is_null()))
@@ -447,7 +393,7 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
             continue;
         }
         let gone = gone_at_mail(host, view)?;
-        // only a call made counts: one the carrier may not make spends nothing
+        // every call made counts, also one `mail` answers with `allowed: false`
         probes += usize::from(gone.is_some());
         if gone != Some(true) {
             unconfirmed += 1;

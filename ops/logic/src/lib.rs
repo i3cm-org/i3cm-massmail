@@ -264,6 +264,23 @@ pub(crate) fn bad(param: &str, description: &str, hint: &str) -> String {
     )
 }
 
+/// A probe of `mail:deleteCampaign` that `mail` (0.16.1 and later) answered with `allowed: false`,
+/// as the error `mail` raised for it before (its `reason`, status 403); the probe itself otherwise.
+pub(crate) fn probe_allowed(p: Value) -> Result<Value, String> {
+    if p.get("allowed") != Some(&json!(false)) {
+        return Ok(p);
+    }
+    let id = p
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("rights.denied");
+    Err(
+        json!({ "error_id": id, "description": "mail refused the call for missing rights",
+        "params": { "mailing": p["mailing"], "mailbox": p["mailbox"] }, "status": 403 })
+        .to_string(),
+    )
+}
+
 /// The error id of an error as the kernel or a module passes it on.
 pub(crate) fn error_id_of(e: &str) -> Option<String> {
     serde_json::from_str::<Value>(e)
