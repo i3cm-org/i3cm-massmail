@@ -171,8 +171,17 @@ pub fn confirmed(view: &Value) -> bool {
     part(view, CLOSED).is_some_and(|a| attr_str(a, "closedAt").is_some_and(|s| !s.is_empty()))
 }
 
-/// The ends of a task the module unlinks before it detaches the task.
-const TASK_ENDS: [&str; 4] = ["assignees", "escalateTo", "concerns", "editor"];
+/// The ends of a task the module unlinks before it detaches the task: every end `tasks:Task`
+/// declares (a task of someone else may hold `parent`, `series` or `current` too).
+const TASK_ENDS: [&str; 7] = [
+    "assignees",
+    "escalateTo",
+    "concerns",
+    "editor",
+    "parent",
+    "series",
+    "current",
+];
 
 /// The operations that detach the task of an object: every end of it unlinked first. Each end is
 /// unlinked whether the view shows links there or not: the kernel leaves out of a view the links
@@ -228,6 +237,21 @@ pub fn confirm_close(host: &dyn Host, params: &Value) -> Result<Value, String> {
     ops.push(json!({ "op": "update", "id": id, "types": { CLOSED: { "closedAt": at, "closedBy": me } } }));
     crate::mailing::order_expecting(host, &id, &crate::mailing::version_of(&sys), ops)?;
     Ok(json!({ "mailing": id, "closedAt": at, "closedBy": me }))
+}
+
+/// The operations that delete an object as the carrier, from its view read as the carrier: when
+/// it carries a task (the module's or anyone else's), every end of the task unlinked and the task
+/// detached first, in the same order. The kernel asks `delete` on every type an object carries,
+/// the marker `tasks:Open` (and the record `tasks:Escalation`) included, on which the carrier holds
+/// no rights; detaching `tasks:Task` takes them off as the account of `tasks`.
+pub(crate) fn delete_ops(view: &Value) -> Vec<Value> {
+    let id = id_of(view);
+    let mut ops = Vec::new();
+    if has(view, TASK) {
+        ops.extend(detach_ops(&id));
+    }
+    ops.push(json!({ "op": "delete", "id": id }));
+    ops
 }
 
 fn link_ops(id: &str, accounts: &[String]) -> Vec<Value> {

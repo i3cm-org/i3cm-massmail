@@ -4794,3 +4794,241 @@ fn the_upgrade_on_a_probe_not_allowed_leaves_the_mailing_waiting_with_the_reason
         assert!(h.attrs("oa", MAILING).get("status").is_none(), "{answer}");
     }
 }
+
+// ---------- deleting objects that carry a task ----------
+
+/// A task of someone else on `id`, as another module attaches it: assigned to `acct-other`, with
+/// an escalation target and a record of an escalation.
+fn foreign_task(h: &Fake, id: &str) {
+    h.edit(id, |o| {
+        let a = json!({ "subject": "call the printer", "role": "other:clerk", "status": "open" });
+        o.parts
+            .insert(task::TASK.into(), a.as_object().cloned().unwrap());
+        let e = json!({ "escalationAt": "2026-12-20T00:00:00Z", "escalationReason": "overdue" });
+        o.parts
+            .insert(TASK_ESCALATION.into(), e.as_object().cloned().unwrap());
+        o.refs.insert("assignees".into(), vec!["acct-other".into()]);
+        o.refs
+            .insert("escalateTo".into(), vec!["acct-approver".into()]);
+    });
+    h.edit("acct-other", |o| {
+        o.refs
+            .entry("assignedTasks".into())
+            .or_default()
+            .push(id.into());
+    });
+    assert!(h.carries(id, TASK_OPEN));
+}
+
+#[test]
+fn the_carrier_deletes_an_object_with_a_task_only_after_detaching_it() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    foreign_task(&h, &id);
+    // the kernel asks `delete` on the marker too, on which the carrier holds no right
+    let e = h
+        .job(|| h.order_as_system(&json!([{ "op": "delete", "id": id }])))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "rights.denied");
+    let refused = err_params(&e)["type"].as_str().unwrap().to_string();
+    assert!(
+        [TASK_OPEN, TASK_ESCALATION].contains(&refused.as_str()),
+        "{refused}"
+    );
+    // a task whose ends are still linked is not detached
+    let e = h
+        .job(|| h.order_as_system(&json!([{ "op": "detach", "id": id, "type": task::TASK }])))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "reference.type_lost");
+    assert!(h.exists(&id));
+    // without a task, the operations are the delete alone
+    let plain = h.view("lh1").unwrap();
+    assert_eq!(
+        task::delete_ops(&plain),
+        vec![json!({ "op": "delete", "id": "lh1" })]
+    );
+    // with it, the ends are unlinked and the task detached first, in the same order
+    let ops = task::delete_ops(&h.get_as_system(&id).unwrap());
+    assert_eq!(ops.last(), Some(&json!({ "op": "delete", "id": id })));
+    assert_eq!(
+        ops[ops.len() - 2],
+        json!({ "op": "detach", "id": id, "type": task::TASK })
+    );
+    h.job(|| h.order_as_system(&Value::Array(ops.clone())))
+        .unwrap();
+    assert!(!h.exists(&id));
+    assert!(
+        h.view("acct-other").unwrap()["references"]
+            .get("assignedTasks")
+            .is_none()
+    );
+}
+
+#[test]
+fn detaching_the_task_takes_the_marker_and_the_escalation_with_it() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    foreign_task(&h, &id);
+    h.edit(&id, |o| {
+        o.parts.remove(task::TASK);
+        o.parts.insert(
+            task::TASK.into(),
+            json!({ "subject": "x", "status": "open" })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        o.refs.clear();
+    });
+    h.job(|| h.order_as_system(&json!([{ "op": "detach", "id": id, "type": task::TASK }])))
+        .unwrap();
+    assert!(!h.carries(&id, TASK_OPEN));
+    assert!(!h.carries(&id, TASK_ESCALATION));
+    assert!(h.exists(&id));
+}
+
+#[test]
+fn discarding_with_delete_takes_a_foreign_task_with_the_mailing() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    h.edit(&id, |o| {
+        o.parts.remove(task::TASK);
+        o.refs.remove("assignees");
+    });
+    foreign_task(&h, &id);
+    // the list and the progress object carry a task of someone else too
+    let list = h.of_type(LIST)[0].clone();
+    foreign_task(&h, &list);
+    h.run("discard", &json!({ "id": id, "then": "delete" }))
+        .unwrap();
+    h.as_("acct-drone");
+    loop {
+        for p in h.of_type(PROGRESS) {
+            if !h.carries(&p, task::TASK) {
+                foreign_task(&h, &p);
+            }
+        }
+        if h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] != json!(true) {
+            break;
+        }
+    }
+    assert!(!h.exists(&id));
+    assert!(h.of_type(LIST).is_empty());
+    assert!(h.of_type(PROGRESS).is_empty());
+    assert!(h.of_type(MAIL).is_empty());
+    assert!(h.of_type(task::TASK).is_empty());
+    assert!(h.of_type(TASK_OPEN).is_empty());
+    // the letterhead and the mailbox stay as they were
+    assert!(h.exists("lh1") && h.exists("mb1"));
+    assert!(h.carries("lh1", LETTERHEAD));
+}
+
+#[test]
+fn discarding_with_delete_takes_an_own_task_left_by_timing() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(5));
+    h.run("discard", &json!({ "id": id, "then": "delete" }))
+        .unwrap();
+    assert_eq!(task_of(&h, &id), None);
+    h.as_("acct-drone");
+    loop {
+        // the module's own task, still there (as a hook that came late would leave it) before
+        // every step: the last one deletes the mailing with it
+        if h.exists(&id) && !h.carries(&id, task::TASK) {
+            h.edit(&id, |o| {
+                let a = json!({ "subject": "approve · 5", "role": task::ROLE_APPROVER, "status": "open", "origin": task::ORIGIN });
+                o.parts
+                    .insert(task::TASK.into(), a.as_object().cloned().unwrap());
+                o.refs.insert("assignees".into(), vec!["acct-approver".into()]);
+            });
+        }
+        if h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] != json!(true) {
+            break;
+        }
+    }
+    assert!(!h.exists(&id));
+    assert!(h.of_type(LIST).is_empty());
+    assert!(h.of_type(PROGRESS).is_empty());
+    assert!(h.of_type(task::TASK).is_empty());
+}
+
+#[test]
+fn deleting_a_draft_takes_its_lists_with_their_tasks() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    let csv = "to;vorname\na@example.org;A\n".to_string();
+    let mut long = csv.clone();
+    for i in 0..30 {
+        long.push_str(&format!("x{i}@example.org;X\n"));
+    }
+    accept(&h, &id, &long).unwrap();
+    h.as_("acct-drone");
+    h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    assert_eq!(state_of(&h, &id), "prepare_failed");
+    // the old list carries a task: taking another list in deletes it all the same
+    let old = h.of_type(LIST)[0].clone();
+    foreign_task(&h, &old);
+    accept(&h, &id, &list_of(30)).unwrap();
+    assert!(!h.exists(&old));
+    assert_eq!(h.of_type(LIST).len(), 1);
+    // the author deletes the mailing (no mails made yet): its list goes with it, task and all
+    let list = h.of_type(LIST)[0].clone();
+    foreign_task(&h, &list);
+    h.as_("acct-author");
+    h.client_order(json!([{ "op": "delete", "id": id }]))
+        .unwrap();
+    assert!(!h.exists(&id));
+    assert!(!h.exists(&list));
+}
+
+#[test]
+fn unskip_deletes_a_row_that_carries_a_task() {
+    let h = Fake::new();
+    let id = prepared(&h, &skip_params(), SKIP_LIST);
+    h.run("skip", &json!({ "id": id, "line": 2 })).unwrap();
+    let row = rows_of(&h, &id)
+        .into_iter()
+        .find(|r| h.attrs(r, ROW)["line"] == json!(2))
+        .unwrap();
+    foreign_task(&h, &row);
+    h.run("unskip", &json!({ "id": id, "line": 2 })).unwrap();
+    assert!(!h.exists(&row));
+    assert_eq!(recipients_of(&h, &id).len(), 1);
+}
+
+#[test]
+fn the_upgrade_deletes_old_rows_that_carry_a_task() {
+    let h = Fake::new();
+    h.put(
+        "old2",
+        MODULE_ROOM,
+        MAILING,
+        json!({ "name": "draft", "subject": "s", "body": "b", "status": "draft", "rows": 1, "toColumns": ["to"], "listOptions": "{\"format\":\"csv\"}" }),
+    );
+    h.edit("old2", |o| {
+        o.content = Some((
+            b"to\na@example.org\n".to_vec(),
+            "text/csv".into(),
+            "list.csv".into(),
+        ));
+        o.refs.insert("mailbox".into(), vec!["mb1".into()]);
+    });
+    h.put(
+        "d0",
+        MODULE_ROOM,
+        DELIVERY,
+        json!({ "mailingId": "old2", "line": 2 }),
+    );
+    foreign_task(&h, "d0");
+    let mut more = true;
+    let mut state = Value::Null;
+    while more {
+        let r = h
+            .run_as_system("upgradeStock", &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0", "state": state }))
+            .unwrap();
+        more = r["more"] == json!(true);
+        state = r["state"].clone();
+    }
+    assert!(h.of_type(DELIVERY).is_empty());
+    assert!(h.carries("old2", PREPARING));
+}

@@ -117,10 +117,7 @@ fn draft(host: &dyn Host, view: &Value) -> Result<bool, String> {
     )?;
     let (rows, _) = items(&rows);
     if !rows.is_empty() {
-        let ops: Vec<Value> = rows
-            .iter()
-            .map(|r| json!({ "op": "delete", "id": id_of(r) }))
-            .collect();
+        let ops: Vec<Value> = rows.iter().flat_map(task::delete_ops).collect();
         host.order_as_system(&Value::Array(ops))?;
         return Ok(false);
     }

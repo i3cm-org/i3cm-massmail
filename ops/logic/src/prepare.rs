@@ -659,7 +659,7 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
         && let Ok(v) = host.get_as_system(old)
         && refs(&v, "mailings").iter().all(|x| *x == m.id)
     {
-        sys.push(json!({ "op": "delete", "id": old }));
+        sys.extend(crate::task::delete_ops(&v));
     }
     order_expecting(host, &m.id, &version_of(&now), sys)?;
     let short = bytes.len() <= SHORT_BYTES && count_lines(&bytes, &opts) <= SHORT_ROWS;

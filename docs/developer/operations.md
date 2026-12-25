@@ -317,7 +317,9 @@ refuses (`massmail.too_many_mailboxes`) before anything is written.
 5. Then `Prepared`, a `Preparing` that still hangs, and `Discarding` are detached, and `then` is
    done: `draft` leaves a draft, `prepare` attaches a new `Preparing` (when the mailing has a
    list), `delete` deletes the mailing; its list and its progress object go with it (hook
-   `onDeleted`).
+   `onDeleted`). A task the mailing still carries (someone else's, or the module's own when it
+   was not yet taken off) is detached in the same order first, see
+   [deleting objects that carry a task](#deleting-objects-that-carry-a-task).
 
 An error of `mail` in a step (`lock.held` or `version.changed` while the drone of `mail` holds the
 mails, say) is passed on. The step then wrote nothing, and the drone tries again later from the
@@ -579,13 +581,30 @@ task of the module that does not fit its state, or without the task its state wa
 `done` or `cancelled` (`tasks.status_reserved`). The caller of `confirmClose` is one of the task's
 `assignees`, or whoever may write the mailing; anyone else gets `rights.denied`. A mailing that is
 not closed answers `massmail.not_closed`. The module unlinks the ends of the task (`assignees`,
-`escalateTo`, `concerns`, `editor`; every end, also one whose links the carrier cannot read),
+`escalateTo`, `concerns`, `editor`, `parent`, `series`, `current`; every end, also one whose
+links the carrier cannot read),
 detaches it, and writes `Closed.closedAt` and
 `Closed.closedBy` (the caller's account). It answers `{mailing, closedAt, closedBy}`; a repeated
 call answers the same values and writes nothing. A confirmed mailing wants no task any more, and
 the next hourly check freezes it.
 
 The task is a notice, never a condition: no operation asks whether a task hangs.
+
+**Deleting objects that carry a task.** The module `tasks` hangs the marker `tasks:Open` (and,
+once escalated, `tasks:Escalation`) at every object with an open task, and the kernel asks
+`delete` on every type of an object it deletes, the marker included. The carrier holds no rights
+on these types. So whenever the module deletes, as the carrier, an object in its room that
+carries a `tasks:Task` (its own or anyone else's), it unlinks every end of the task and detaches
+it in the same order, before the `delete`; `tasks` then takes the marker and the record off
+itself. This holds for a mailing deleted by `discard` with `then: "delete"`, for the list and the
+progress object that go with a deleted mailing, for a list replaced by a new one, for a
+`massmail:Row` deleted by `unskip`, and for the rows of an older version deleted by the upgrade.
+Mails at `mail` lie in the rooms of their mailboxes, where the carrier writes no tasks; they are
+deleted as they are.
+
+An account that deletes a mailing itself (with an order `delete`) needs `delete` on the marker
+too while the mailing carries an open task, or detaches the task first; the module's profiles
+give no rights on the marker.
 
 ### The hourly check (`watch`)
 

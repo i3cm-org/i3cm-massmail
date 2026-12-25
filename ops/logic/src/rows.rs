@@ -241,7 +241,7 @@ pub fn unskip(host: &dyn Host, params: &Value) -> Result<Value, String> {
         errors += 1;
     } else {
         ops.extend(done.ops);
-        ops.push(json!({ "op": "delete", "id": id_of(&row) }));
+        ops.extend(crate::task::delete_ops(&row));
     }
     ops.extend(prepared_ops(
         &t,

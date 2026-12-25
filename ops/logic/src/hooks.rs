@@ -494,7 +494,7 @@ pub fn on_deleted(host: &dyn Host, params: &Value) -> Result<Value, String> {
         for v in all_as_system(host, t, &w, 100)?.unwrap_or_default() {
             let frozen = v.get("frozen").and_then(Value::as_bool) == Some(true);
             if !frozen && refs(&v, "mailings").is_empty() {
-                ops.push(json!({ "op": "delete", "id": id_of(&v) }));
+                ops.extend(task::delete_ops(&v));
             }
         }
     }

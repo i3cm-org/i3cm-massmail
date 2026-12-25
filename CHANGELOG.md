@@ -38,6 +38,15 @@ this version) fails for a mailbox the carrier has no rights for, and with it the
   hand-over stopped half-way left mails without the order), else `sent`, the same for a cancelled
   and a deleted campaign, sending or stopped. A campaign cancelled after all its mails went out
   closes the mailing as `sent`.
+- **Deleting an object that carries a task no longer fails.** With `tasks` 0.8, every object with
+  an open task carries the marker `tasks:Open`, and the kernel asks `delete` on it as well; the
+  carrier holds no rights on it, so the last step of `discard` with `then: "delete"` failed for
+  a mailing that still carried a task (someone else's, or the module's own not yet taken off),
+  and so did deleting its list and progress object. The module now unlinks every end of the task
+  and detaches it in the same order, before the `delete`; `tasks` takes the marker off itself.
+  The same holds for a list replaced by a new one, a row deleted by `unskip` and the rows of an
+  older version deleted by the upgrade. The task's ends unlinked now include `parent`, `series`
+  and `current` as well. The profiles stay as they were (no rights on `tasks:Open`).
 
 ### Changed
 
@@ -49,6 +58,14 @@ this version) fails for a mailbox the carrier has no rights for, and with it the
 
 ### Tests
 
+- The test double of the kernel keeps the marker `tasks:Open` as `tasks` does (attached while a
+  task is open or has a role, taken off with the task, `tasks:Escalation` too), gives the carrier
+  no rights on either, and refuses to detach a task while any of its seven ends is linked. New
+  tests: deleting an object with a task as the carrier fails, and succeeds with the task
+  detached first; `discard` with `then: "delete"` of a mailing with someone else's task (with
+  assignees, an escalation target and a record of an escalation) and with the module's own task
+  left by timing, its list and progress object carrying tasks too; a replaced list, a row taken in
+  again and an old row of the upgrade carrying a task.
 - The test double of `mail` follows `mail` in `cancelCampaign`: a mail placed with an order
   keeps `sendStatus` `draft` (only its order goes and its send log says `withdrawn`), the orders
   are taken back also without a campaign, a cancelled campaign holds its mails back and may still

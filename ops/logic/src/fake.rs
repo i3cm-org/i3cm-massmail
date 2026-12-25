@@ -58,8 +58,12 @@
 //! - **tasks:** one task per object (a second attach is `type.already_attached`), a status of
 //!   `open`, `done`, `cancelled`; a task with a `role` is never set `done` or `cancelled`
 //!   (`tasks.status_reserved`), and is not detached while an end of it is linked
-//!   (`reference.type_lost`). A view leaves out the references to objects in
-//!   [`Fake::unreadable`].
+//!   (`reference.type_lost`). A task that is open or has a role carries the marker `tasks:Open`
+//!   ([`TASK_OPEN`]), kept after every order and every [`Fake::edit`] as `tasks` keeps it (without
+//!   hooks, the version unchanged); detaching `tasks:Task` takes the marker and the record
+//!   `tasks:Escalation` with it. The carrier holds no right on either (the profiles name none), so
+//!   it cannot delete an object that carries a task: it detaches the task first. A view leaves out
+//!   the references to objects in [`Fake::unreadable`].
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -83,6 +87,20 @@ pub(crate) fn ex(name: &str) -> Vec<u8> {
 pub(crate) const CARRIER: &str = "massmail:system";
 /// The carrier of the module `mail`.
 pub(crate) const MAIL_CARRIER: &str = "mail:system";
+/// The marker `tasks` attaches to an object while its task is open or has a role.
+pub(crate) const TASK_OPEN: &str = "tasks:Open";
+/// The record of an escalation, which `tasks` attaches to an escalated task.
+pub(crate) const TASK_ESCALATION: &str = "tasks:Escalation";
+/// The ends `tasks:Task` declares.
+const TASK_DECLARED_ENDS: [&str; 7] = [
+    "assignees",
+    "escalateTo",
+    "concerns",
+    "editor",
+    "parent",
+    "series",
+    "current",
+];
 /// The room of the mailbox and its mails.
 pub(crate) const MAIL_ROOM: &str = "r-mail";
 /// The module room.
@@ -471,10 +489,35 @@ impl Fake {
 
     /// Change an object directly, without hooks.
     pub fn edit(&self, id: &str, f: impl FnOnce(&mut Obj)) {
+        {
+            let mut k = self.k.borrow_mut();
+            let o = k.objects.get_mut(id).expect("object");
+            f(o);
+            o.version += 1;
+        }
+        self.keep_marker(id);
+    }
+
+    /// The marker of an open task, as `tasks` keeps it: attached while `tasks:Task` is open
+    /// (`open`, `in_progress`, `waiting`, or no status) or has a role, detached otherwise; with
+    /// `tasks:Task` gone, `tasks:Escalation` goes too.
+    fn keep_marker(&self, id: &str) {
         let mut k = self.k.borrow_mut();
-        let o = k.objects.get_mut(id).expect("object");
-        f(o);
-        o.version += 1;
+        let Some(o) = k.objects.get_mut(id) else {
+            return;
+        };
+        let open = o.parts.get(crate::task::TASK).is_some_and(|a| {
+            let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or_default();
+            !s("role").is_empty() || !["done", "cancelled"].contains(&s("status"))
+        });
+        if open {
+            o.parts.entry(TASK_OPEN.into()).or_default();
+        } else {
+            o.parts.remove(TASK_OPEN);
+        }
+        if !o.parts.contains_key(crate::task::TASK) {
+            o.parts.remove(TASK_ESCALATION);
+        }
     }
 
     /// The caller from now on.
@@ -614,7 +657,12 @@ impl Fake {
         }
         let d = self.denied.borrow();
         if account == CARRIER {
-            // the carrier holds every right but those a test takes away by name
+            // the carrier holds every right but those a test takes away by name, and none on
+            // the marker and the record `tasks` keeps (no profile of the module names them)
+            let t = art.split_once('@').map(|(_, t)| t).unwrap_or_default();
+            if t == TASK_OPEN || t == TASK_ESCALATION {
+                return false;
+            }
             return !d.get(account).is_some_and(|set| set.contains(art));
         }
         let Some(set) = d.get(account) else {
@@ -924,7 +972,12 @@ impl Fake {
                     op[k] = id.clone();
                 }
             }
-            if let Some((r, id)) = self.apply_op(&op)? {
+            let applied = self.apply_op(&op)?;
+            if let Some(id) = op.get("id").and_then(Value::as_str) {
+                self.keep_marker(id);
+            }
+            if let Some((r, id)) = applied {
+                self.keep_marker(&id);
                 refs.insert(r, json!(id));
             }
         }
@@ -1202,7 +1255,7 @@ impl Fake {
                     ));
                 }
                 if t == crate::task::TASK
-                    && let Some(end) = ["assignees", "escalateTo", "concerns", "editor"]
+                    && let Some(end) = TASK_DECLARED_ENDS
                         .into_iter()
                         .find(|e| o.refs.get(*e).is_some_and(|l| !l.is_empty()))
                 {
@@ -1239,6 +1292,10 @@ impl Fake {
                     let o = k.objects.get_mut(&id).unwrap();
                     o.parts.remove(&t);
                     o.version += 1;
+                }
+                // `tasks` takes its marker and record off with the task, as its own account
+                if t == crate::task::TASK {
+                    self.keep_marker(&id);
                 }
                 self.fire(
                     "after",
