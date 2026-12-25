@@ -255,6 +255,45 @@ fn wants_visit(view: &Value) -> bool {
     }
 }
 
+/// The types an object carries itself, from its view: `types` (names, or `{type, implied}` with
+/// the types other types require marked `implied`), else the types of its parts.
+pub(crate) fn explicit_types(view: &Value) -> Vec<String> {
+    let listed: Vec<String> = view
+        .get("types")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| match t {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(o) if o.get("implied") != Some(&json!(true)) => {
+                o.get("type").and_then(Value::as_str).map(String::from)
+            }
+            _ => None,
+        })
+        .collect();
+    if !listed.is_empty() || view.get("types").is_some() {
+        return listed;
+    }
+    view.get("parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.get("type").and_then(Value::as_str).map(String::from))
+        .collect()
+}
+
+/// Whether the carrier may freeze an object: the kernel asks `freeze` on every type it carries
+/// itself.
+fn may_freeze(host: &dyn Host, view: &Value) -> Result<bool, String> {
+    let id = id_of(view);
+    for t in explicit_types(view) {
+        if !host.may(&id, &format!("freeze@{t}"))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The confirmed closed mailings nothing keeps from freezing (filter `freezable`).
 fn freezable(host: &dyn Host) -> Result<std::collections::BTreeSet<String>, String> {
     let mut out = std::collections::BTreeSet::new();
@@ -353,7 +392,11 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     }
                     // something of another kind on it (a failure, open work of another module)
                     // keeps it from freezing: skipped, so that the others go on
-                    if !can_freeze.as_ref().is_some_and(|f| f.contains(id)) {
+                    // and so does a type the carrier may not freeze: a failing freeze would abort the
+                    // whole run, so the rights are asked first
+                    if !can_freeze.as_ref().is_some_and(|f| f.contains(id))
+                        || !may_freeze(host, &view)?
+                    {
                         unfreezable += 1;
                         continue;
                     }

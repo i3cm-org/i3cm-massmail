@@ -81,13 +81,17 @@ export const profiles: Profile[] = [
    * write: the module changes neither the document nor the attachments of a mail. Holds the
    * marker `create@mail:CampaignWrite` where the mails lie, so that `mail` lets it write the
    * unsent mails of its campaigns. Reads mailboxes, campaigns, send logs, accounts of persons
-   * and carriers in the room `root`, and makes mails through `mail:compose`.
+   * and carriers in the room `root`, and makes mails through `mail:compose`. Freezes mailings
+   * and lists: the kernel asks `freeze` on every type an object carries itself (not on the
+   * types a type requires, nor on its parts), so the profile names the types a closed mailing
+   * still carries (`Prepared`, `Approved`, `Closed`) beside `Mailing` and `RecipientList`.
    */
   { name: "keeper", assign: "account",
     selfService: "only the carrier system holds this profile; module code writes with it after its own checks", rights: [
     { sign: "+", art: ["read", "write", "delete", "freeze"], types: ["massmail:Mailing", "massmail:RecipientList"], room: "massmail" },
     { sign: "+", art: ["read"], types: ["massmail:Letterhead", "massmail:Asset", "massmail:Approval", "massmail:PreparingFailure", "massmail:DiscardingFailure", "massmail:HandOverFailure", "massmail:StoppingFailure"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Progress", "massmail:Delivery", "massmail:Row", "massmail:Preparing", "massmail:Prepared", "massmail:Discarding", "massmail:Approved", "massmail:HandOver", "massmail:Stopping", "massmail:Closed"], room: "massmail" },
+    { sign: "+", art: ["freeze"], types: ["massmail:Prepared", "massmail:Approved", "massmail:Closed"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["tasks:Task"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Recipient", "mail:Mail", "mail:SendOrder"], room: "root" },
     { sign: "+", art: ["read", "create", "delete"], types: ["dms:Document", "mail:MailAttachment"], room: "root" },

@@ -10,7 +10,10 @@
 //!   them; transaction hooks as the carrier.
 //! - **Rights:** everything is allowed except what [`Fake::deny`] names for an account (`art@type`
 //!   or `*`), and what [`Fake::deny_at`] refuses at one room only; writes of the caller are
-//!   checked as `create@T` (create, attach), `write@T` (update, link, unlink, content) and `delete@T` (delete, detach). Objects in [`Fake::veiled`] are
+//!   checked as `create@T` (create, attach), `write@T` (update, link, unlink, content) and `delete@T` (delete, detach).
+//!   A freeze asks `freeze@T` on every type the object carries (its parts take the right of the
+//!   whole), as the kernel does; the carrier holds `freeze` only on the types the profile
+//!   `keeper` of `i3cm/module.ts` names. Objects in [`Fake::veiled`] are
 //!   found by no query of the module, the carrier's included (as in a room its rights do not
 //!   reach), while `mail` finds them; a query of a type in [`Fake::failing_queries`] fails.
 //! - **Hooks** are read from `i3cm/module.ts` and run through [`crate::operation`]: `before`
@@ -265,6 +268,35 @@ fn back_end(reference: &str) -> String {
         _ => "back",
     }
     .to_string()
+}
+
+/// The types the profile `keeper` of `i3cm/module.ts` gives `freeze` on.
+fn keeper_freezes() -> &'static BTreeSet<String> {
+    static TYPES: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    TYPES.get_or_init(|| {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../i3cm");
+        let module = std::fs::read_to_string(format!("{root}/module.ts")).unwrap();
+        let p = &module[module.find("name: \"keeper\"").expect("keeper")..];
+        let p = &p[..p.find("] },").unwrap()];
+        let mut out = BTreeSet::new();
+        for l in p.lines().filter(|l| l.contains("sign: \"+\"")) {
+            let list = |key: &str| -> Vec<String> {
+                let Some(i) = l.find(&format!("{key}: [")) else {
+                    return Vec::new();
+                };
+                let tail = &l[i + key.len() + 3..];
+                tail[..tail.find(']').unwrap()]
+                    .split(',')
+                    .map(|x| x.trim().trim_matches('"').to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            };
+            if list("art").iter().any(|a| a == "freeze") {
+                out.extend(list("types"));
+            }
+        }
+        out
+    })
 }
 
 /// The hooks `i3cm/module.ts` declares, one per line in `export const hooks`.
@@ -662,6 +694,10 @@ impl Fake {
             // the marker and the record `tasks` keeps (no profile of the module names them)
             let t = art.split_once('@').map(|(_, t)| t).unwrap_or_default();
             if t == TASK_OPEN || t == TASK_ESCALATION {
+                return false;
+            }
+            // `freeze` only where the profile `keeper` gives it
+            if art.starts_with("freeze@") && !keeper_freezes().contains(t) {
                 return false;
             }
             return !d.get(account).is_some_and(|set| set.contains(art));
@@ -1460,6 +1496,11 @@ impl Fake {
             }
             "freeze" => {
                 let o = self.writable(&id)?;
+                // as the kernel: `freeze` on every type the object carries itself (its parts
+                // take the right of the whole)
+                for t in o.parts.keys() {
+                    self.may_do("freeze", t)?;
+                }
                 if let Some(t) = o.parts.keys().find(|t| no_freeze(t)) {
                     return Err(kerr(
                         "object.no_freeze",

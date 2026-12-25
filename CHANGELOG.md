@@ -52,6 +52,16 @@ this version) fails for a mailbox the carrier has no rights for, and with it the
   with a deadline (`tasks:Deadline` stays behind), and an unsent mail carrying an open task; the
   delete still fails for those.
 
+- **The hourly check `watch` no longer fails once a mailing is confirmed closed.** The kernel
+  asks `freeze` on every type an object carries itself, and a closed mailing still carries
+  `massmail:Prepared`, `massmail:Approved` and `massmail:Closed`, on which the carrier's profile
+  `keeper` gave no `freeze`: every run after the first `confirmClose` was refused as a whole. The
+  profile now gives `freeze` on these three types in the module's room (beside
+  `massmail:Mailing` and `massmail:RecipientList`), which also lets the upgrade freeze the
+  finished mailings of an older version it closes. Before it freezes a mailing, `watch` now asks
+  the kernel whether the carrier may freeze each of its types; a mailing it may not freeze is
+  counted in `unfreezable` and tried again in the next run, and the others go on.
+
 ### Changed
 
 - The carrier's profile `keeper` no longer writes `dms:Document` and `mail:MailAttachment`; it
@@ -62,6 +72,11 @@ this version) fails for a mailbox the carrier has no rights for, and with it the
 
 ### Tests
 
+- The test double of the kernel asks `freeze` on every type of an object it freezes, and gives
+  the carrier `freeze` only on the types the profile `keeper` names. New tests: the carrier may
+  freeze every type a closed mailing carries; a mailing with a type the carrier may not freeze
+  is skipped and the others are frozen; the upgrade freezes a finished mailing of an older
+  version; the list is frozen at the approval.
 - The test double of the kernel keeps the marker `tasks:Open` as `tasks` does (attached while a
   task is open or has a role, taken off with the task, `tasks:Escalation` too), gives the carrier
   no rights on either, refuses to detach a task while any of its seven ends is linked, and lets

@@ -5106,3 +5106,109 @@ fn the_ends_of_a_task_are_unlinked_by_their_reference() {
         }
     }
 }
+
+// ---------- freezing asks `freeze` on every type ----------
+
+#[test]
+fn the_carrier_may_freeze_every_type_a_closed_mailing_carries() {
+    let h = Fake::new();
+    let id = closed_mailing(&h);
+    h.run("confirmClose", &json!({ "id": id })).unwrap();
+    let types = crate::watch::explicit_types(&h.view(&id).unwrap());
+    for t in [MAILING, PREPARED, APPROVED, CLOSED] {
+        assert!(types.iter().any(|x| x == t), "{t}: {types:?}");
+    }
+    // the profile `keeper` gives `freeze` on each of them, so the kernel freezes the mailing
+    let rights = profile_rights("keeper");
+    for t in &types {
+        assert!(
+            rights
+                .iter()
+                .any(|(arts, ts)| arts.iter().any(|a| a == "freeze") && ts.iter().any(|x| x == t)),
+            "no freeze on {t}"
+        );
+    }
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["frozen"], 1);
+    assert!(h.view(&id).unwrap()["frozen"] == json!(true));
+}
+
+#[test]
+fn a_freeze_the_carrier_may_not_make_leaves_the_others_to_watch() {
+    let h = Fake::new();
+    let stuck = closed_mailing(&h);
+    let fine = closed_mailing(&h);
+    for id in [&stuck, &fine] {
+        h.run("confirmClose", &json!({ "id": id })).unwrap();
+    }
+    // a type on one mailing the carrier may not freeze
+    h.edit(&stuck, |o| {
+        o.parts.insert("other:Note".into(), Map::new());
+    });
+    let e = h
+        .job(|| h.order_as_system(&json!([{ "op": "freeze", "id": stuck }])))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "rights.denied");
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["frozen"], 1);
+    assert_eq!(r["unfreezable"], 1);
+    assert!(h.view(&fine).unwrap()["frozen"] == json!(true));
+    assert!(h.view(&stuck).unwrap()["frozen"] == json!(false));
+    // retried in the next run once the type is gone
+    h.edit(&stuck, |o| {
+        o.parts.remove("other:Note");
+    });
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["frozen"], 1);
+    assert!(h.view(&stuck).unwrap()["frozen"] == json!(true));
+}
+
+#[test]
+fn the_upgrade_freezes_a_finished_mailing_of_an_older_version() {
+    let h = Fake::new();
+    h.put(
+        "old1",
+        MODULE_ROOM,
+        MAILING,
+        json!({ "name": "old", "subject": "s", "body": "b", "status": "approved", "rows": 1, "handedSeq": 1, "handedAt": "2026-12-01T00:00:00Z" }),
+    );
+    h.put(
+        "d0",
+        MODULE_ROOM,
+        DELIVERY,
+        json!({ "mailingId": "old1", "line": 2 }),
+    );
+    h.edit("d0", |o| {
+        o.refs.insert("mailing".into(), vec!["old1".into()]);
+    });
+    let mut more = true;
+    let mut state = Value::Null;
+    while more {
+        let r = h
+            .run_as_system("upgradeStock", &json!({ "on": "upgrade", "module": "massmail", "from": "0.3.0", "to": "0.4.0", "state": state }))
+            .unwrap();
+        more = r["more"] == json!(true);
+        state = r["state"].clone();
+    }
+    assert!(h.carries("old1", CLOSED));
+    assert!(h.view("old1").unwrap()["frozen"] == json!(true));
+    // without `freeze` on `Closed` the kernel refuses it
+    assert!(
+        profile_rights("keeper")
+            .iter()
+            .any(|(arts, ts)| arts.iter().any(|a| a == "freeze") && ts.iter().any(|x| x == CLOSED))
+    );
+}
+
+#[test]
+fn the_list_is_frozen_at_the_approval() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    let list = h.view(&id).unwrap()["references"]["list"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    approve(&h, &id, 2).unwrap();
+    assert!(h.view(&list).unwrap()["frozen"] == json!(true));
+    assert!(h.carries(&id, APPROVED));
+}
