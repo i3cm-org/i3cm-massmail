@@ -14,8 +14,16 @@ the one whose `deleteCampaign` unlinks the campaign from the mails left before i
 campaign (an older `mail` leaves cancelled mails pointing to it, and the kernel then refuses to
 delete the campaign). Nothing of existing data is changed.
 
+This state also declares how its objects are cloned, and needs a kernel with both the protection
+of referenced objects and cloning (the decorators `@noClone` and `@notClonable`); the CI pin and
+`minKernel` are not moved yet.
+
 ### Changed
 
+- **A clone of a mailing is a draft.** It takes over the template and the settings, the
+  mailbox, the letterhead and the assets; not the list, the state, the link to an approval, the
+  rows or the attributes of an older version. Lists, the progress object, approvals and mails
+  carrying `massmail:Recipient` cannot be cloned.
 - **Discarding deletes nothing that a live reference from outside points to.** `discard` asks
   for everything it would delete (the mails of the campaign that are neither frozen nor sent, the
   rows without a mail, and with `then: "delete"` the mailing); `stepDiscard` asks again in its

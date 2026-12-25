@@ -134,6 +134,7 @@ export class Mailing {
  */
 @ns("massmail")
 @hasContent()
+@notClonable
 export class RecipientList {
   name!: string;
   @indexed mailingId!: string;
@@ -145,6 +146,7 @@ export class RecipientList {
  * the mailing: `job` (`prepare`, `discard`, `handover`), `done` of `total`, `at`.
  */
 @ns("massmail")
+@notClonable
 export class Progress {
   @indexed mailingId!: string;
   job!: Enum<"prepare" | "discard" | "handover">;
@@ -302,7 +304,7 @@ export class Closed {
  */
 @ns("massmail")
 @requires(Mail)
-@noClone
+@notClonable
 export class Recipient {
   @indexed mailingId!: string;
   @indexed line!: Int;
@@ -373,6 +375,7 @@ export class Delivery {
  * and it stays as a record when its mailing is deleted (`mailingId`).
  */
 @ns("massmail")
+@notClonable
 export class Approval {
   @indexed mailingId!: string;
   count!: Int;

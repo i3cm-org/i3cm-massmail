@@ -809,6 +809,20 @@ are written for this: a hook on a type lets an update pass that does not write t
 The first four are the work of the operations drone, one per kind of work. When the drone locks
 from them, the kernel leaves out objects that wait for a retry or failed for good.
 
+## Cloning
+
+With a kernel that clones objects (`{"op": "clone"}` of the kernel), a clone of a mailing is a
+draft: it has the template and the settings, the mailbox, the letterhead and the assets of its
+source, and its link `clonedFrom` to the source; it has no list, no state (no subtype of the
+state, so no approval and nothing prepared), no rows and none of the attributes of version 0.3.0
+and earlier. Take a list in for it (`acceptList`) to prepare it. Lists, the progress object,
+approvals and mails carrying `massmail:Recipient` cannot be cloned (`object.no_clone`). The create
+hook of the mailing refuses a clone that carries a type of the state or an attribute of an older
+version anyway (`massmail.module_only`), the module's carrier too.
+
+An open clone keeps its source: deleting the source waits until the clone's `clonedFrom` is
+unlinked at the clone ([references](#references-protect-what-is-deleted)).
+
 ## Errors
 
 Every error is JSON with `error_id`, `description`, `params`, a `hint` that names the next step,
