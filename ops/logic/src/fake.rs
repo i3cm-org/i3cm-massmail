@@ -42,6 +42,16 @@
 //!   A mail of a campaign, unsent and not frozen, is written (update, content, link, unlink) only
 //!   with the marker `create@mail:CampaignWrite`, which the carrier holds unless a test takes it.
 //!   Objects of `massmail:Row` are part of their mailing: deleted and frozen with it.
+//! - **References protect their target** (as the kernel that protects referenced objects): a
+//!   delete leaves the references pointing to what it deleted; at the end of a job, a live
+//!   reference from an object that is not frozen to anything the job deleted refuses the whole job
+//!   (`object.referenced`, `{blockers: [{object, type, field, target}], total, more_hidden}`, at
+//!   most 100 named; a reference from an object in [`Fake::unreadable`] only sets `more_hidden`).
+//!   Then the references to deleted objects are dropped. The parts of a whole (`massmail:Row`,
+//!   `massmail:Delivery`, `massmail:Asset` of a mailing) go with it. [`Host::blockers_as_system`]
+//!   answers the same for objects as if they were deleted now (with their parts), read only and
+//!   without hooks ([`Fake::blind_blockers`] makes it see nothing). When `mail`
+//!   deletes a campaign it first drops the link of its unfrozen mails to it (its own reference).
 //! - **mail, campaigns:** `pauseCampaign`, `resumeCampaign` (also of a cancelled campaign),
 //!   `cancelCampaign` (marks the campaign `cancelled`, created when there is none, then in
 //!   sections of [`Fake::cancel_section`] mails: the order to send is detached and the send log
@@ -252,6 +262,17 @@ pub(crate) struct Fake {
     /// Campaigns (mailing ids) every call of `mail` for which fails (`lock.held`), as when the
     /// mailbox the mails name is gone.
     pub failing_campaigns: RefCell<BTreeSet<String>>,
+    /// Objects deleted in the running job.
+    deleted: RefCell<BTreeSet<String>>,
+    /// Jobs running (0 or 1).
+    in_job: RefCell<usize>,
+    /// Every question `blockers`: its ids.
+    pub blocker_questions: RefCell<Vec<Vec<String>>>,
+    /// `blockers` answers that nothing holds anything (as when a reference is made between the
+    /// question and the delete).
+    pub blind_blockers: RefCell<bool>,
+    /// `blockers` answers this error (a delete refused for another reason).
+    pub blockers_error: RefCell<Option<String>>,
 }
 
 pub(crate) fn kerr(id: &str, status: u16, description: &str, params: Value) -> String {
@@ -270,6 +291,7 @@ fn back_end(reference: &str) -> String {
         "tasks:Task.assignees" => "assignedTasks",
         "mail:Mail.campaignRef" => "mails",
         "massmail:Row.mailing" => "rowsWithoutMail",
+        "base:clonedFrom" => "clones",
         _ => "back",
     }
     .to_string()
@@ -303,6 +325,21 @@ fn keeper_freezes() -> &'static BTreeSet<String> {
         out
     })
 }
+
+/// The ends that only show who points to an object (the other side of a reference); every other
+/// end is the reference itself and protects its target.
+const BACK_ENDS: [&str; 10] = [
+    "massmailMailings",
+    "mailings",
+    "approvals",
+    "approved",
+    "assets",
+    "assignedTasks",
+    "mails",
+    "rowsWithoutMail",
+    "clones",
+    "back",
+];
 
 /// The hooks `i3cm/module.ts` declares, one per line in `export const hooks`.
 pub(crate) fn declared_hooks() -> Vec<Hook> {
@@ -470,6 +507,11 @@ impl Fake {
             order_fails: RefCell::new(0),
             failing_campaigns: RefCell::new(BTreeSet::new()),
             composed: RefCell::new(false),
+            deleted: RefCell::new(BTreeSet::new()),
+            in_job: RefCell::new(0),
+            blocker_questions: RefCell::new(vec![]),
+            blind_blockers: RefCell::new(false),
+            blockers_error: RefCell::new(None),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -774,6 +816,8 @@ impl Fake {
         let before = self.k.borrow().clone();
         *self.failure.borrow_mut() = None;
         self.changes.borrow_mut().clear();
+        self.deleted.borrow_mut().clear();
+        *self.in_job.borrow_mut() += 1;
         let mut r = f();
         if r.is_ok()
             && let Some(e) = self.failure.borrow().clone()
@@ -781,14 +825,91 @@ impl Fake {
             r = Err(e);
         }
         if r.is_ok() {
+            // as the kernel: at the end of the order, after the hooks
+            let deleted = self.deleted.borrow().clone();
+            r = self.referenced(&deleted).and(r);
+        }
+        if r.is_ok() {
             r = self.transaction_hooks().and(r);
         }
         if r.is_err() {
             *self.k.borrow_mut() = before;
+        } else {
+            self.drop_dangling();
         }
+        *self.in_job.borrow_mut() -= 1;
         *self.failure.borrow_mut() = None;
         self.changes.borrow_mut().clear();
+        self.deleted.borrow_mut().clear();
         r
+    }
+
+    /// The references from live objects that are not frozen and not in `set` to anything in
+    /// `set`: `{blockers: [{object, type, field, target}], total, more_hidden}` (at most 100; a
+    /// holder in [`Fake::unreadable`] only sets `more_hidden`).
+    fn holders(&self, set: &BTreeSet<String>) -> Value {
+        let unreadable = self.unreadable.borrow();
+        let k = self.k.borrow();
+        let (mut shown, mut hidden) = (Vec::new(), false);
+        for (holder, o) in &k.objects {
+            if o.frozen || set.contains(holder) {
+                continue;
+            }
+            let t = o.parts.keys().next().cloned().unwrap_or_default();
+            for (end, l) in &o.refs {
+                if BACK_ENDS.contains(&end.as_str()) {
+                    continue;
+                }
+                for x in l.iter().filter(|x| set.contains(*x)) {
+                    if unreadable.contains(holder) {
+                        hidden = true;
+                    } else {
+                        shown.push(
+                            json!({ "object": holder, "type": t, "field": end, "target": x }),
+                        );
+                    }
+                }
+            }
+        }
+        let total = shown.len();
+        shown.truncate(100);
+        json!({ "blockers": shown, "total": total, "more_hidden": hidden })
+    }
+
+    /// `object.referenced` when a live reference from an object that is not frozen points to one
+    /// of `targets` (deleted, so no longer there).
+    fn referenced(&self, targets: &BTreeSet<String>) -> Result<(), String> {
+        let gone: BTreeSet<String> = targets
+            .iter()
+            .filter(|t| !self.exists(t))
+            .cloned()
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let b = self.holders(&gone);
+        if b["total"] == json!(0) && b["more_hidden"] != json!(true) {
+            return Ok(());
+        }
+        Err(kerr(
+            "object.referenced",
+            409,
+            "live references point to what would be deleted",
+            b,
+        ))
+    }
+
+    /// The references to the objects deleted (and no longer there) are dropped.
+    fn drop_dangling(&self) {
+        let gone = self.deleted.borrow().clone();
+        let mut k = self.k.borrow_mut();
+        let ids: BTreeSet<String> = k.objects.keys().cloned().collect();
+        for o in k.objects.values_mut() {
+            for l in o.refs.values_mut() {
+                l.retain(|x| ids.contains(x) || !gone.contains(x));
+            }
+            o.refs.retain(|_, l| !l.is_empty());
+        }
     }
 
     fn transaction_hooks(&self) -> Result<(), String> {
@@ -984,6 +1105,31 @@ impl Fake {
             .collect()
     }
 
+    /// The objects deleted with a whole (`@partOf`): the rows, old rows and assets of a mailing,
+    /// the assets of a letterhead.
+    fn whole_parts(&self, id: &str) -> Vec<String> {
+        self.k
+            .borrow()
+            .objects
+            .iter()
+            .filter(|(_, o)| {
+                let end = if o.parts.contains_key(ROW) || o.parts.contains_key(DELIVERY) {
+                    "mailing"
+                } else if o.parts.contains_key(ASSET) {
+                    if o.refs.contains_key("mailing") {
+                        "mailing"
+                    } else {
+                        "letterhead"
+                    }
+                } else {
+                    return false;
+                };
+                o.refs.get(end).is_some_and(|l| l.iter().any(|x| x == id))
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     fn bump(&self, id: &str) {
         if let Some(o) = self.k.borrow_mut().objects.get_mut(id) {
             o.version += 1;
@@ -1042,6 +1188,11 @@ impl Fake {
                 self.keep_marker(&id);
                 refs.insert(r, json!(id));
             }
+        }
+        if *self.in_job.borrow() == 0 {
+            // outside a job (a test setting the scene) the references to what was deleted go at once
+            self.drop_dangling();
+            self.deleted.borrow_mut().clear();
         }
         Ok(Value::Object(refs))
     }
@@ -1196,10 +1347,11 @@ impl Fake {
                     None,
                     &json!({ "id": id, "op": op }),
                 )?;
-                // the parts of an object (`@partOf`, here `massmail:Row`) go with it, as in the
-                // kernel without hooks of their own and without an entry for transaction hooks
+                // the parts of an object (`@partOf`: rows, old rows and assets of a mailing) go
+                // with it, as in the kernel without hooks of their own and without an entry for
+                // transaction hooks
                 let gone: Vec<String> = std::iter::once(id.clone())
-                    .chain(self.parts_of(&id))
+                    .chain(self.whole_parts(&id))
                     .collect();
                 self.note(&id, "delete", |c| c.deleted = true);
                 {
@@ -1207,13 +1359,19 @@ impl Fake {
                     for g in &gone {
                         k.objects.remove(g);
                     }
+                    // the references that point to what is deleted stay until the end of the job
+                    // (they refuse it unless they are resolved or their holder goes as well); the
+                    // other sides go at once
                     for other in k.objects.values_mut() {
-                        for l in other.refs.values_mut() {
-                            l.retain(|x| !gone.contains(x));
+                        for (end, l) in other.refs.iter_mut() {
+                            if BACK_ENDS.contains(&end.as_str()) {
+                                l.retain(|x| !gone.contains(x));
+                            }
                         }
                         other.refs.retain(|_, l| !l.is_empty());
                     }
                 }
+                self.deleted.borrow_mut().extend(gone.iter().cloned());
                 self.fire(
                     "after",
                     "delete",
@@ -2068,6 +2226,16 @@ impl Fake {
                 "open": read.len(), "sent": count(read, "sent"), "failed": count(read, "failed"), "more": o.len() > OPEN_READ, "until": null }),
             ));
         }
+        // as mail: its own link from the mails left (cancelled, or frozen) to the campaign goes
+        // first; a frozen mail keeps it, and it holds nothing
+        for o in self.k.borrow_mut().objects.values_mut() {
+            if !o.frozen
+                && let Some(l) = o.refs.get_mut("campaignRef")
+            {
+                l.retain(|x| *x != c);
+            }
+            o.refs.retain(|_, l| !l.is_empty());
+        }
         self.mail_write(json!([{ "op": "delete", "id": c }]))?;
         Ok(json!({ "deleted": true, "released": released, "more": false }))
     }
@@ -2232,6 +2400,21 @@ impl Host for Fake {
         }
         self.with_ident(CARRIER, || self.apply(ops))
             .map_err(|e| self.fail(e))
+    }
+
+    fn blockers_as_system(&self, ids: &[String]) -> Result<Value, String> {
+        self.blocker_questions.borrow_mut().push(ids.to_vec());
+        if let Some(e) = self.blockers_error.borrow().clone() {
+            return Err(e);
+        }
+        if *self.blind_blockers.borrow() {
+            return Ok(json!({ "blockers": [], "total": 0, "more_hidden": false }));
+        }
+        let mut set: BTreeSet<String> = ids.iter().cloned().collect();
+        for id in ids {
+            set.extend(self.whole_parts(id));
+        }
+        Ok(self.holders(&set))
     }
 
     fn get_as_system(&self, id: &str) -> Result<Value, String> {

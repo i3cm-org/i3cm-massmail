@@ -26,7 +26,9 @@
 //!    once its author confirmed the closing (`confirmClose`), and brings tasks in step with changes it alone sees.
 //!
 //! `massmail:Discarding` (by `discard` or directly) removes the prepared mails again and leads
-//! back to a draft, to a new preparation, or to deleting the mailing.
+//! back to a draft, to a new preparation, or to deleting the mailing. Nothing is deleted while a
+//! live reference from outside points to it: the module asks the kernel first, as the carrier
+//! ([`references`]).
 //!
 //! Tasks for people (`tasks:Task`) are written by the object hook `syncTask` as the module's
 //! carrier whenever a subtype is attached or detached or the template changes, and by the
@@ -43,6 +45,7 @@ pub mod hooks;
 pub mod mailing;
 pub mod prepare;
 pub mod recipients;
+pub mod references;
 pub mod rows;
 pub mod state;
 pub mod stop;
@@ -158,6 +161,10 @@ pub trait Host {
     fn order(&self, ops: &Value) -> Result<Value, String>;
     /// Apply operations in the open order as the carrier `system`.
     fn order_as_system(&self, ops: &Value) -> Result<Value, String>;
+    /// What would hold the objects `ids` if they were deleted now, read as the carrier `system`
+    /// (its rights; read only, no hooks, the open order untouched): `{blockers: [{object, type,
+    /// field, target}], total, more_hidden, transaction?}` (see [`references`]).
+    fn blockers_as_system(&self, ids: &[String]) -> Result<Value, String>;
     /// `get` as the carrier `system`.
     fn get_as_system(&self, id: &str) -> Result<Value, String>;
     /// `query` as the carrier `system`.
@@ -221,6 +228,7 @@ pub fn status(id: &str) -> u16 {
         | "massmail.too_many_open"
         | "massmail.not_closed"
         | "massmail.campaign_open"
+        | "massmail.referenced"
         | "massmail.too_many_mailboxes"
         | "massmail.key_taken"
         | "massmail.fingerprint_mismatch"

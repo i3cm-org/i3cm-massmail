@@ -30,6 +30,17 @@
 //! is passed on: the step writes nothing, and the drone tries it again later from the phase
 //! written.
 //!
+//! **Nothing is deleted while a live reference from outside points to it** (a link from a
+//! document to one of the mails, say, or a clone of the mailing). The module asks the kernel
+//! first, as the carrier ([`crate::references`]): `discard` for everything it would delete (the mails
+//! of the campaign that are neither frozen nor sent, the rows without a mail, and with `then:
+//! "delete"` the mailing), the first step (`cancel`) once more for all of it, every step of
+//! `mails` for its portion, and the step that deletes the mailing for that. With references in
+//! the way it writes nothing and answers `massmail.referenced` with them; they are resolved
+//! (unlinked, or what holds them deleted), and then it is tried again. References from frozen
+//! objects hold nothing. With `then: "draft"` and `"prepare"` the mailing stays, and references
+//! to it do not matter.
+//!
 //! An approved mailing is never discarded (`massmail.approved`). Every write of the module is
 //! bound to the version of the mailing it read, so an approval in between makes it fail; a step
 //! that finds the mailing approved only detaches `Discarding` and touches neither mails nor
@@ -47,13 +58,27 @@ pub const PORTION: usize = 25;
 
 const THEN: [&str; 3] = ["draft", "prepare", "delete"];
 
-/// `discard {id, then?}`: by a writer of the mailing (with `then: "delete"`, one who may delete it
-/// as well); `then` is `draft` (default), `prepare` or `delete`. Stops a running preparation.
-/// Refused for an approved mailing (`massmail.approved`); a mailing already being discarded
-/// answers as it is. Answers `{mailing, state}`.
+/// `discard {id, then?, probe?}`: by a writer of the mailing (with `then: "delete"`, one who may
+/// delete it as well); `then` is `draft` (default), `prepare` or `delete`. Stops a running
+/// preparation. Refused for an approved mailing (`massmail.approved`); a mailing already being
+/// discarded answers as it is. Refused with `massmail.referenced` while live references from
+/// outside point to what it would delete (only those the caller may read are named). Answers
+/// `{mailing, state}`; with `probe: true` it writes nothing and answers `{mailing, probe: true,
+/// allowed, references, total, moreHidden}`.
 pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let then = str_param(params, "then").unwrap_or_else(|| "draft".into());
+    let probe = match params.get("probe") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(bad(
+                "probe",
+                "probe is true or false",
+                "give probe true or false",
+            ));
+        }
+    };
     if !THEN.contains(&then.as_str()) {
         return Err(bad(
             "then",
@@ -95,11 +120,24 @@ pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
             json!({ "id": m.id, "hint": "stop it with stop and final true" }),
         ));
     }
-    if matches!(s, State::Discarding | State::DiscardFailed) {
+    if matches!(s, State::Discarding | State::DiscardFailed) && !probe {
         return Ok(json!({ "mailing": m.id, "state": s.key() }));
     }
     // refused before anything is written when its mails name too many mailboxes
     mailboxes(host, &m)?;
+    // and while live references from outside point to what it would delete: the caller sees those
+    // it may read
+    let blocked = blockers(host, &m, then == "delete")?.for_caller(host)?;
+    if probe {
+        let mut a = blocked.to_value();
+        a["mailing"] = json!(m.id);
+        a["probe"] = json!(true);
+        a["allowed"] = json!(blocked.is_empty());
+        return Ok(a);
+    }
+    if !blocked.is_empty() {
+        return Err(crate::references::referenced(&m.id, &blocked));
+    }
     let mut ops = Vec::new();
     if has(&m.view, PREPARING) {
         ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
@@ -160,7 +198,14 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let delete_campaign = |mb: &str| host.call_as_system("mail:deleteCampaign", &campaign(mb));
     let more = |r: &Value| r.get("more").and_then(Value::as_bool) == Some(true);
     let step = |phase: &str| json!({ "more": true, "tx": "", "portion": n, "phase": phase });
+    let then = attr_str(&d, "then").unwrap_or_else(|| "draft".into());
     if phase == "cancel" {
+        // the first step asks once more for everything it will delete, before anything is
+        // cancelled or deleted
+        let blocked = blockers(host, &m, then == "delete")?;
+        if !blocked.is_empty() {
+            return Err(crate::references::referenced(&m.id, &blocked));
+        }
         let mut again = false;
         for mb in &boxes {
             again |= more(&host.call_as_system("mail:cancelCampaign", &campaign(mb))?);
@@ -198,6 +243,12 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if phase == "mails" {
         let list = to_delete(host, &m, releasable > 0)?;
         if !list.is_empty() {
+            // nothing of the portion is deleted while a live reference points to it
+            let ids: Vec<String> = list.iter().map(id_of).collect();
+            let blocked = crate::references::probe_delete(host, &ids)?;
+            if !blocked.is_empty() {
+                return Err(crate::references::referenced(&m.id, &blocked));
+            }
             // a row that carries a task is deleted with the task detached first; a mail is
             // deleted as it is (the carrier writes no tasks in the rooms of the mailboxes)
             let mut ops: Vec<Value> = list
@@ -230,6 +281,13 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
         phase = "campaign".into();
     }
     if phase == "campaign" {
+        if then == "delete" {
+            // the mailing itself, before its campaign goes
+            let blocked = crate::references::probe_delete(host, std::slice::from_ref(&m.id))?;
+            if !blocked.is_empty() {
+                return Err(crate::references::referenced(&m.id, &blocked));
+            }
+        }
         let mut again = false;
         for (mb, p) in probes.iter().filter(|(_, p)| !p["campaign"].is_null()) {
             if p.get("deletable").and_then(Value::as_bool) != Some(true) {
@@ -242,7 +300,6 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
             return Ok(step("campaign"));
         }
     }
-    let then = attr_str(&d, "then").unwrap_or_else(|| "draft".into());
     let mut ops = Vec::new();
     if has(&m.view, PREPARED) {
         ops.push(json!({ "op": "detach", "id": m.id, "type": PREPARED }));
@@ -371,6 +428,47 @@ fn to_delete(host: &dyn Host, m: &Loaded, window: bool) -> Result<Vec<Value>, St
 
 /// Mails a step reads at most to find those to delete.
 const READ_MAX: usize = 2000;
+
+/// The references from outside in the way of discarding a mailing, as the carrier sees them: to
+/// the mails of its campaign that are neither frozen nor sent, to its rows without a mail, and
+/// with `mailing` to the mailing (its rows go with it then).
+fn blockers(
+    host: &dyn Host,
+    m: &Loaded,
+    mailing: bool,
+) -> Result<crate::references::Blocked, String> {
+    let w = format!("campaign = '{}' and _frozen = false", m.id);
+    let mails = all_as_system(host, MAIL, &w, DISCARD_MAX)?.ok_or_else(|| too_many(&m.id))?;
+    let mut ids: Vec<String> = mails
+        .iter()
+        .filter(|v| {
+            part(v, SEND_LOG)
+                .and_then(|l| attr_str(l, "outcome"))
+                .as_deref()
+                != Some("sent")
+        })
+        .map(id_of)
+        .collect();
+    if mailing {
+        ids.push(m.id.clone());
+    } else {
+        let w = format!("mailingId = '{}'", m.id);
+        let rows = all_as_system(host, ROW, &w, DISCARD_MAX)?.ok_or_else(|| too_many(&m.id))?;
+        ids.extend(rows.iter().map(id_of));
+    }
+    crate::references::probe_delete(host, &ids)
+}
+
+/// The most mails (and rows) of a mailing discarding asks about: twice the longest list.
+const DISCARD_MAX: usize = 2 * crate::mailing::MAX_ROWS;
+
+fn too_many(id: &str) -> String {
+    error(
+        "massmail.too_many_open",
+        "the campaign has more mails than discarding asks about",
+        json!({ "id": id, "max": DISCARD_MAX, "hint": "withdraw and delete the mails of the campaign at mail first" }),
+    )
+}
 
 fn progress_done(host: &dyn Host, id: &str) -> Result<u64, String> {
     Ok(mailing::progress_of(host, id)?

@@ -10,9 +10,10 @@ import type {
  * follows from the subtypes attached to it (`massmail:Preparing`, `Prepared`, `Discarding`,
  * `Approved`, `HandOver`, `Stopping`, `Closed`). Requires `mail` for the mailbox, `compose`, the
  * order to send and the campaign operations, and `tasks` for the task the module attaches to a
- * mailing while a person has to act on it. Kernel 0.13.0 or later.
+ * mailing while a person has to act on it. Kernel 0.13.0-beta.1 or later (it protects referenced
+ * objects and answers the host function `blockers`).
  */
-export const module = { name: "massmail", requires: ["base", "mail", "tasks"], version: "0.4.1", minKernel: "0.13.0" };
+export const module = { name: "massmail", requires: ["base", "mail", "tasks"], version: "0.4.1", minKernel: "0.13.0-beta.1" };
 export const rooms: string[] = ["massmail"];
 
 /**

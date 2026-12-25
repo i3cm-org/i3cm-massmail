@@ -5246,3 +5246,511 @@ fn a_type_the_carrier_cannot_read_keeps_the_mailing_unfrozen_and_watch_goes_on()
     assert!(h.view(&fine).unwrap()["frozen"] == json!(true));
     assert!(h.view(&stuck).unwrap()["frozen"] == json!(false));
 }
+
+// ---------- references protect what is deleted ----------
+
+/// A live document of another module that points to `target` through its field `source`.
+fn foreign_reference(h: &Fake, doc: &str, target: &str) {
+    h.put(doc, MODULE_ROOM, "dms:Document", json!({ "name": "note" }));
+    h.edit(doc, |o| {
+        o.refs.insert("source".into(), vec![target.into()]);
+    });
+}
+
+fn unlink_source(h: &Fake, doc: &str) {
+    h.as_("acct-author");
+    h.client_order(json!([{ "op": "unlink", "id": doc, "end": "source" }]))
+        .unwrap();
+}
+
+/// Runs `stepDiscard` once as the drone.
+fn discard_step(h: &Fake, id: &str) -> Result<Value, String> {
+    h.as_("acct-drone");
+    let r = h.run("stepDiscard", &json!({ "id": id }));
+    h.as_("acct-author");
+    r
+}
+
+#[test]
+fn discard_is_refused_while_a_live_reference_points_to_a_mail_and_writes_nothing() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(30));
+    let mails = recipients_of(&h, &id);
+    assert_eq!(mails.len(), 30);
+    // one of the last mails, which a later portion would delete
+    let held = mails[27].clone();
+    foreign_reference(&h, "doc1", &held);
+    h.calls.borrow_mut().clear();
+    // the probe names it and writes nothing
+    let p = h
+        .run(
+            "discard",
+            &json!({ "id": id, "then": "draft", "probe": true }),
+        )
+        .unwrap();
+    assert_eq!(p["probe"], json!(true));
+    assert_eq!(p["allowed"], json!(false));
+    assert_eq!(
+        p["blockers"],
+        json!([{ "object": "doc1", "type": "dms:Document", "field": "source", "target": held }])
+    );
+    assert_eq!(p["total"], json!(1));
+    assert_eq!(p["moreHidden"], json!(false));
+    assert!(!h.carries(&id, DISCARDING));
+    let e = h
+        .run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.referenced");
+    assert_eq!(err_params(&e)["blockers"][0]["target"], json!(held));
+    assert!(serde_json::from_str::<Value>(&e).unwrap()["status"] == json!(409));
+    // nothing written, nothing cancelled, nothing deleted
+    assert!(!h.carries(&id, DISCARDING));
+    assert_eq!(recipients_of(&h, &id), mails);
+    assert!(h.calls_of("mail:cancelCampaign").is_empty());
+    assert_eq!(state_of(&h, &id), "checked");
+    // a bad probe
+    let e = h
+        .run("discard", &json!({ "id": id, "probe": "yes" }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.bad_params");
+    // resolved, it goes through
+    unlink_source(&h, "doc1");
+    let p = h
+        .run(
+            "discard",
+            &json!({ "id": id, "then": "draft", "probe": true }),
+        )
+        .unwrap();
+    assert_eq!(p["allowed"], json!(true));
+    assert_eq!(p["blockers"], json!([]));
+    h.run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap();
+    discard_steps(&h, &id);
+    assert!(recipients_of(&h, &id).is_empty());
+    assert_eq!(state_of(&h, &id), "draft");
+    assert!(h.exists("doc1"));
+}
+
+#[test]
+fn references_the_caller_cannot_read_are_only_counted_as_hidden() {
+    // one the module's carrier cannot read either: the kernel says only that there are more
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    foreign_reference(&h, "doc1", &recipients_of(&h, &id)[0]);
+    h.unreadable.borrow_mut().insert("doc1".into());
+    let e = h
+        .run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.referenced");
+    let p = err_params(&e);
+    assert_eq!(p["blockers"], json!([]));
+    assert_eq!(p["moreHidden"], json!(true));
+    // one the carrier reads and the caller does not: not named to the caller
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    foreign_reference(&h, "doc2", &recipients_of(&h, &id)[1]);
+    h.hidden.borrow_mut().insert("doc2".into());
+    let e = h
+        .run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap_err();
+    let p = err_params(&e);
+    assert_eq!(p["blockers"], json!([]));
+    assert_eq!(p["total"], json!(0));
+    assert_eq!(p["moreHidden"], json!(true));
+    assert!(!h.carries(&id, DISCARDING));
+}
+
+#[test]
+fn a_reference_made_after_discard_began_fails_the_step_and_deletes_nothing_of_it() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(30));
+    let first = recipients_of(&h, &id)[0].clone();
+    h.run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap();
+    // before the first step: the first step asks again and cancels nothing
+    foreign_reference(&h, "doc1", &first);
+    h.calls.borrow_mut().clear();
+    let e = discard_step(&h, &id).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.referenced");
+    assert_eq!(err_params(&e)["blockers"][0]["object"], json!("doc1"));
+    assert!(h.calls_of("mail:cancelCampaign").is_empty());
+    assert_eq!(h.attrs(&id, DISCARDING)["phase"], json!("cancel"));
+    assert_eq!(recipients_of(&h, &id).len(), 30);
+    unlink_source(&h, "doc1");
+    // the first portion goes; then a reference to one of those left
+    let r = discard_step(&h, &id).unwrap();
+    assert_eq!(r["phase"], json!("mails"));
+    let left = recipients_of(&h, &id);
+    assert_eq!(left.len(), 5);
+    foreign_reference(&h, "doc2", &left[4]);
+    let e = discard_step(&h, &id).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.referenced");
+    assert_eq!(err_params(&e)["blockers"][0]["target"], json!(left[4]));
+    // nothing of the portion deleted, the phase as it was
+    assert_eq!(recipients_of(&h, &id), left);
+    assert_eq!(h.attrs(&id, DISCARDING)["phase"], json!("mails"));
+    unlink_source(&h, "doc2");
+    discard_steps(&h, &id);
+    assert!(recipients_of(&h, &id).is_empty());
+    assert_eq!(state_of(&h, &id), "draft");
+}
+
+#[test]
+fn deleting_waits_for_a_reference_to_the_mailing_and_keeps_its_campaign_meanwhile() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    // with then draft a reference to the mailing does not matter
+    foreign_reference(&h, "doc0", &id);
+    let p = h
+        .run(
+            "discard",
+            &json!({ "id": id, "then": "draft", "probe": true }),
+        )
+        .unwrap();
+    assert_eq!(p["allowed"], json!(true));
+    let p = h
+        .run(
+            "discard",
+            &json!({ "id": id, "then": "delete", "probe": true }),
+        )
+        .unwrap();
+    assert_eq!(p["allowed"], json!(false));
+    assert_eq!(p["blockers"][0]["target"], json!(id));
+    unlink_source(&h, "doc0");
+    h.run("discard", &json!({ "id": id, "then": "delete" }))
+        .unwrap();
+    // the mails go; then the mailing gets a reference before its campaign is deleted
+    let r = discard_step(&h, &id).unwrap();
+    assert_eq!(r["phase"], json!("mails"));
+    assert!(recipients_of(&h, &id).is_empty());
+    let campaigns = h.of_type(CAMPAIGN);
+    assert_eq!(campaigns.len(), 1);
+    foreign_reference(&h, "doc1", &id);
+    let e = discard_step(&h, &id).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.referenced");
+    assert!(h.exists(&id));
+    assert_eq!(h.of_type(CAMPAIGN), campaigns);
+    assert_eq!(h.of_type(LIST).len(), 1);
+    unlink_source(&h, "doc1");
+    discard_steps(&h, &id);
+    assert!(!h.exists(&id));
+    assert!(h.of_type(CAMPAIGN).is_empty());
+    assert!(h.of_type(LIST).is_empty());
+    assert!(h.of_type(PROGRESS).is_empty());
+}
+
+#[test]
+fn an_open_clone_keeps_its_source_until_its_origin_is_unlinked_at_the_clone() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    h.put("cl1", MODULE_ROOM, MAILING, json!({ "name": "Copy" }));
+    h.edit("cl1", |o| {
+        o.refs.insert("clonedFrom".into(), vec![id.clone()]);
+    });
+    let p = h
+        .run(
+            "discard",
+            &json!({ "id": id, "then": "delete", "probe": true }),
+        )
+        .unwrap();
+    assert_eq!(p["allowed"], json!(false));
+    assert_eq!(
+        p["blockers"],
+        json!([{ "object": "cl1", "type": MAILING, "field": "clonedFrom", "target": id, "clone": true, "mayUnlink": true }])
+    );
+    // who may not write the clone is told so
+    h.deny_at("acct-author", "cl1", "write");
+    let e = h
+        .run("discard", &json!({ "id": id, "then": "delete" }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.referenced");
+    assert_eq!(err_params(&e)["blockers"][0]["mayUnlink"], json!(false));
+    // the module never unlinks the origin itself
+    assert_eq!(
+        refs(&h.view("cl1").unwrap(), "clonedFrom"),
+        vec![id.clone()]
+    );
+    // discarding back to a draft keeps the mailing: the clone does not matter
+    h.run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap();
+    discard_steps(&h, &id);
+    assert_eq!(state_of(&h, &id), "draft");
+    // a draft without mails is deleted directly: the kernel refuses while the clone points to it
+    let e = h
+        .client_order(json!([{ "op": "delete", "id": id }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "object.referenced");
+    assert_eq!(err_params(&e)["blockers"][0]["object"], json!("cl1"));
+    assert!(h.exists(&id));
+    assert_eq!(h.of_type(LIST).len(), 1);
+    // the origin unlinked at the clone, the source goes and the clone stays
+    h.client_order(json!([{ "op": "unlink", "id": "cl1", "end": "clonedFrom" }]))
+        .unwrap();
+    h.client_order(json!([{ "op": "delete", "id": id }]))
+        .unwrap();
+    assert!(!h.exists(&id));
+    assert!(h.exists("cl1"));
+    assert!(h.of_type(LIST).is_empty());
+}
+
+#[test]
+fn frozen_objects_hold_nothing() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    foreign_reference(&h, "doc1", &recipients_of(&h, &id)[0]);
+    h.edit("doc1", |o| o.frozen = true);
+    h.put(
+        "cl1",
+        MODULE_ROOM,
+        MAILING,
+        json!({ "name": "Copy, closed" }),
+    );
+    h.edit("cl1", |o| {
+        o.refs.insert("clonedFrom".into(), vec![id.clone()]);
+        o.frozen = true;
+    });
+    let p = h
+        .run(
+            "discard",
+            &json!({ "id": id, "then": "delete", "probe": true }),
+        )
+        .unwrap();
+    assert_eq!(p["allowed"], json!(true));
+    h.run("discard", &json!({ "id": id, "then": "delete" }))
+        .unwrap();
+    discard_steps(&h, &id);
+    assert!(!h.exists(&id));
+    assert!(h.exists("doc1") && h.exists("cl1"));
+    assert!(h.of_type(MAIL).is_empty());
+    assert!(h.of_type(CAMPAIGN).is_empty());
+}
+
+#[test]
+fn the_campaign_the_list_and_older_lists_go_with_the_mailing_unless_held() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(30)).unwrap();
+    let first = h.of_type(LIST);
+    assert_eq!(first.len(), 1);
+    // a list something else points to stays when it is replaced, and that is no error
+    foreign_reference(&h, "doc1", &first[0]);
+    let to_draft = |h: &Fake| {
+        h.client_order(json!([{ "op": "detach", "id": id, "type": PREPARING }]))
+            .unwrap();
+    };
+    to_draft(&h);
+    accept(&h, &id, &list_of(30)).unwrap();
+    assert_eq!(h.of_type(LIST).len(), 2);
+    unlink_source(&h, "doc1");
+    // now it goes with the next replacement, and so does the one replaced
+    to_draft(&h);
+    accept(&h, &id, &list_of(30)).unwrap();
+    let lists = h.of_type(LIST);
+    assert_eq!(lists.len(), 1);
+    assert!(!lists.contains(&first[0]));
+    prepare_all(&h, &id);
+    // an older list left of the mailing (an earlier version kept it), one held, and the progress
+    h.put(
+        "l-old",
+        MODULE_ROOM,
+        LIST,
+        json!({ "name": "old.csv", "mailingId": id }),
+    );
+    h.put(
+        "l-held",
+        MODULE_ROOM,
+        LIST,
+        json!({ "name": "held.csv", "mailingId": id }),
+    );
+    foreign_reference(&h, "doc2", "l-held");
+    assert_eq!(h.of_type(PROGRESS).len(), 1);
+    assert_eq!(h.of_type(CAMPAIGN).len(), 1);
+    h.run("discard", &json!({ "id": id, "then": "delete" }))
+        .unwrap();
+    discard_steps(&h, &id);
+    assert!(!h.exists(&id));
+    assert!(h.of_type(CAMPAIGN).is_empty());
+    assert!(h.of_type(MAIL).is_empty());
+    assert!(h.of_type(PROGRESS).is_empty());
+    assert_eq!(h.of_type(LIST), vec!["l-held".to_string()]);
+}
+
+#[test]
+fn a_list_linked_directly_takes_the_place_of_the_older_ones() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    h.put(
+        "l-old",
+        MODULE_ROOM,
+        LIST,
+        json!({ "name": "old.csv", "mailingId": id }),
+    );
+    h.put(
+        "l-held",
+        MODULE_ROOM,
+        LIST,
+        json!({ "name": "held.csv", "mailingId": id }),
+    );
+    foreign_reference(&h, "doc1", "l-held");
+    let up = h.upload(list_of(3).as_bytes());
+    h.client_order(json!([
+        { "op": "create", "ref": "l", "room": "r1", "types": { LIST: { "name": "list.csv", "mailingId": id } } },
+        { "op": "content", "id": "l", "ticket": up, "mediaType": "text/csv", "filename": "list.csv" },
+        { "op": "link", "reference": LINK_LIST, "from": id, "to": "l" }
+    ]))
+    .unwrap();
+    assert!(h.carries(&id, PREPARING));
+    assert!(!h.exists("l-old"));
+    assert!(h.exists("l-held"));
+    let linked = refs(&h.view(&id).unwrap(), "list");
+    assert_eq!(linked.len(), 1);
+    assert!(h.exists(&linked[0]));
+}
+
+#[test]
+fn an_approval_stays_as_a_record_but_does_not_hold_its_deleted_mailing() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    // an approval left of an earlier version, still linked
+    h.put(
+        "ap1",
+        MODULE_ROOM,
+        APPROVAL,
+        json!({ "mailingId": id, "count": 1, "at": "2026-01-01T00:00:00Z" }),
+    );
+    h.edit("ap1", |o| {
+        o.refs.insert("mailing".into(), vec![id.clone()]);
+    });
+    h.client_order(json!([{ "op": "delete", "id": id }]))
+        .unwrap();
+    assert!(!h.exists(&id));
+    assert!(h.exists("ap1"));
+    assert_eq!(h.attrs("ap1", APPROVAL)["mailingId"], json!(id));
+    assert!(refs(&h.view("ap1").unwrap(), "mailing").is_empty());
+}
+
+#[test]
+fn the_kernel_refuses_a_delete_a_live_reference_holds_and_undoes_the_whole_order() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    h.put(
+        "l9",
+        MODULE_ROOM,
+        LIST,
+        json!({ "name": "l.csv", "mailingId": id }),
+    );
+    foreign_reference(&h, "doc1", &id);
+    let e = h
+        .client_order(json!([{ "op": "delete", "id": id }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "object.referenced");
+    assert_eq!(
+        err_params(&e)["blockers"],
+        json!([{ "object": "doc1", "type": "dms:Document", "field": "source", "target": id }])
+    );
+    // the list the hook deleted with it is back
+    assert!(h.exists(&id) && h.exists("l9"));
+    // what holds it deleted in the same order: both go
+    h.client_order(json!([{ "op": "delete", "id": "doc1" }, { "op": "delete", "id": id }]))
+        .unwrap();
+    assert!(!h.exists(&id) && !h.exists("l9") && !h.exists("doc1"));
+}
+
+#[test]
+fn a_row_left_out_names_its_reason_as_text_and_points_only_to_its_mailing() {
+    let h = Fake::new();
+    let id = prepared(&h, &skip_params(), SKIP_LIST);
+    let rows = rows_of(&h, &id);
+    assert!(!rows.is_empty());
+    for r in &rows {
+        let v = h.view(r).unwrap();
+        let ends: Vec<&String> = v["references"].as_object().unwrap().keys().collect();
+        assert!(ends.iter().all(|e| *e == "mailing"), "{v}");
+    }
+    assert!(
+        rows.iter()
+            .any(|r| h.attrs(r, ROW).get("skipped").is_some_and(Value::is_string))
+    );
+    h.run("discard", &json!({ "id": id, "then": "delete" }))
+        .unwrap();
+    discard_steps(&h, &id);
+    assert!(!h.exists(&id));
+    assert!(rows.iter().all(|r| !h.exists(r)));
+}
+
+#[test]
+fn the_answer_of_the_kernel_is_read_by_its_names() {
+    use crate::references::{SHOWN, read};
+    // nothing in the way
+    assert!(read(&json!({ "blockers": [], "total": 0, "more_hidden": false })).is_empty());
+    // a clone's link, a hidden rest, an open transaction
+    let b = read(&json!({ "blockers": [
+        { "object": "c1", "type": MAILING, "field": "clonedFrom", "target": "m1" },
+        { "object": "d1", "type": "dms:Note", "field": "about", "target": "m1", "transaction": "tx1" }
+    ], "total": 2, "more_hidden": true, "transaction": "tx1" }));
+    assert_eq!(
+        b.blockers,
+        vec![
+            json!({ "object": "c1", "type": MAILING, "field": "clonedFrom", "target": "m1", "clone": true }),
+            json!({ "object": "d1", "type": "dms:Note", "field": "about", "target": "m1", "transaction": "tx1" }),
+        ]
+    );
+    assert_eq!((b.total, b.more_hidden), (2, true));
+    assert_eq!(b.to_value()["transaction"], json!("tx1"));
+    // all hidden: still in the way; a person's own settings among them is said so
+    let b =
+        read(&json!({ "blockers": [], "total": 0, "more_hidden": true, "hidden_settings": true }));
+    assert!(!b.is_empty());
+    assert_eq!(b.to_value()["hiddenSettings"], json!(true));
+    // the approval's link to its mailing is the module's own: unlinked by its hook, not in the way
+    let b = read(&json!({ "blockers": [
+        { "object": "a1", "type": APPROVAL, "field": "mailing", "target": "m1" }
+    ], "total": 1, "more_hidden": false }));
+    assert!(b.is_empty());
+    // at most as many as the kernel names
+    let many: Vec<Value> = (0..150)
+        .map(|i| json!({ "object": format!("d{i}"), "type": "dms:Note", "field": "f", "target": "m" }))
+        .collect();
+    let b = read(&json!({ "blockers": many, "total": 150, "more_hidden": false }));
+    assert_eq!(b.blockers.len(), SHOWN);
+    assert_eq!(b.total, 150);
+}
+
+#[test]
+fn a_reference_made_between_the_question_and_the_delete_undoes_the_step() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    let mails = recipients_of(&h, &id);
+    h.run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap();
+    // the question sees nothing, the reference is there when the step deletes
+    foreign_reference(&h, "doc1", &mails[0]);
+    *h.blind_blockers.borrow_mut() = true;
+    let e = discard_step(&h, &id).unwrap_err();
+    assert_eq!(err_id(&e), "object.referenced");
+    assert_eq!(err_params(&e)["blockers"][0]["object"], json!("doc1"));
+    // the kernel undid the whole step: the cancel, the phase, the mails
+    assert_eq!(recipients_of(&h, &id), mails);
+    assert_eq!(h.attrs(&id, DISCARDING)["phase"], json!("cancel"));
+    assert!(!h.blocker_questions.borrow().is_empty());
+    *h.blind_blockers.borrow_mut() = false;
+    unlink_source(&h, "doc1");
+    discard_steps(&h, &id);
+    assert!(recipients_of(&h, &id).is_empty());
+    assert_eq!(state_of(&h, &id), "draft");
+}
+
+#[test]
+fn a_delete_the_kernel_would_refuse_for_another_reason_fails_before_anything_is_written() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    let mails = recipients_of(&h, &id);
+    let refused = kerr("room.not_empty", 409, "the room is not empty", json!({}));
+    *h.blockers_error.borrow_mut() = Some(refused);
+    let e = h
+        .run("discard", &json!({ "id": id, "then": "delete" }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "room.not_empty");
+    assert!(!h.carries(&id, DISCARDING));
+    assert_eq!(recipients_of(&h, &id), mails);
+}

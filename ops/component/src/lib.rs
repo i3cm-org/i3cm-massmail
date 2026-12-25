@@ -1,7 +1,8 @@
 //! The massmail module's code as a WebAssembly component (world `i3cm:module`): dispatches
 //! operations and hooks by name to `massmail-logic` (`massmail_logic::operation`), with the
 //! kernel's connection as host. The carrier is `massmail:system`. An unknown operation name gives
-//! `massmail.unknown_operation`; parameters that are not JSON count as none.
+//! `massmail.unknown_operation`; parameters that are not JSON count as none. What would hold an
+//! object before it is deleted is asked through the kernel's `blockers`.
 
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 
@@ -38,6 +39,12 @@ impl massmail_logic::Host for Kernel<'_> {
 
     fn order_as_system(&self, ops: &Value) -> Result<Value, String> {
         parse(self.system()?.order(&ops.to_string())?)
+    }
+
+    /// The kernel's `blockers` (WIT 0.13.0), asked with the carrier's handle: read only, it never
+    /// aborts the open order.
+    fn blockers_as_system(&self, ids: &[String]) -> Result<Value, String> {
+        parse(self.system()?.blockers(ids)?)
     }
 
     fn get_as_system(&self, id: &str) -> Result<Value, String> {
