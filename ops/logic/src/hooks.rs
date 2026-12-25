@@ -1,6 +1,6 @@
 //! The hooks of the module (`i3cm/module.ts`).
 //!
-//! The kernel (0.13.0) dispatches object hooks so: `create` runs the hooks of the types it names;
+//! The kernel (0.13.0-alpha.1) dispatches object hooks so: `create` runs the hooks of the types it names;
 //! `update` and `delete` the hooks of every type the object carries (`op.types` tells which it
 //! writes); attaching `T` runs the `attach` hooks of every type of the object (with `typeName`
 //! `T`) and the `create` hooks of `T` only (`op.op` `attach`); detaching `T` the `detach` hooks of
@@ -27,7 +27,8 @@
 //! - `checkRecipient`: `massmail:Recipient` is the module's (created, attached, written, detached
 //!   and deleted with its mail by the carrier only; an update of the mail that does not write
 //!   `massmail:Recipient`, such as `mail` sending or cancelling it, passes); `mail:SendOrder` is
-//!   attached to a mail of a mailing only by the module, and only once the mailing is approved;
+//!   attached to a mail of a mailing only while the mailing is approved (or was approved by an
+//!   older version), by whatever account (`mail` writes it as its own carrier);
 //!   `mail:DepositOrder` never (a prepared mail does not go to the archive). The kernel runs the
 //!   `attach` hooks of every type of the mail, so the hook on `massmail:Recipient` sees the order
 //!   to send attached.
@@ -294,8 +295,25 @@ fn mailing_of_mail(host: &dyn Host, mail: &Value) -> Result<Option<Value>, Strin
     mailing_view(host, &m)
 }
 
+/// Whether the mails of a mailing may get their order to send: it is approved and neither closed
+/// nor ending (a stopped mailing counts: resuming sends on), or it is one of an older version
+/// that was approved there (`status` `approved` at the mailing, not closed). The mails an older
+/// version queued carry no `massmail:Recipient`, so this hook does not see `mail`'s upgrade
+/// attaching their order to send; should one carry it, the order passes before and after the
+/// module's own upgrade looked at the mailing: as long as such a mail may still go out, the
+/// upgrade leaves the mailing waiting with its `status`. A draft of an older version never passes.
+fn may_send(m: &Value) -> bool {
+    if has(m, CLOSED) {
+        return false;
+    }
+    if has(m, APPROVED) {
+        return state::state(m, None) != State::Ending;
+    }
+    part(m, MAILING).is_some_and(|a| attr_str(a, "status").as_deref() == Some("approved"))
+}
+
 /// `checkRecipient` (before `create`, `update`, `delete` of `massmail:Recipient`, and before
-/// `attach` and `detach` of any type at a mail carrying it).
+/// `attach` of any type at a mail carrying it).
 ///
 /// The kernel runs the `update` and `delete` hooks of every type a mail carries, so this hook sees
 /// every update of a mail of a mailing, also the writes of `mail` itself (sending, cancelling,
@@ -303,11 +321,16 @@ fn mailing_of_mail(host: &dyn Host, mail: &Value) -> Result<Option<Value>, Strin
 /// `massmail:Recipient` is refused; `mail` guards the rest of its campaign mails itself
 /// (`mail:CampaignWrite`). A whole delete of such a mail stays the carrier's: `mail` deletes no
 /// campaign mail (cancelling and deleting a campaign detach the order to send and update the
-/// mails, as `mail`'s own carrier), the module deletes them when it discards. Detaching any type
-/// passes (`mail` takes back the order to send); detaching `massmail:Recipient` itself runs its
-/// `delete` hooks and is the carrier's.
+/// mails, as `mail`'s own carrier), the module deletes them when it discards. Detaching another
+/// type runs no hook of the module (`mail` takes back the order to send); detaching
+/// `massmail:Recipient` itself runs its `delete` hooks and is the carrier's.
+///
+/// `mail:SendOrder` is attached only while the mailing may send ([`may_send`]), by whatever
+/// account: `mail` writes the order as its own carrier also when the module triggers it, and
+/// checks itself who may (the module's hand-over, `mail:placeSendOrder`, `mail:sendRendered`).
+/// `mail` asks a mailing without `status` nothing, so this hook is what keeps the mails of a
+/// mailing that is not approved from going out.
 pub fn check_recipient(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let system = host.is_system()?;
     let id = str_param(params, "id").unwrap_or_default();
     if on(params) == "attach" {
         let attached = str_param(params, "typeName").unwrap_or_default();
@@ -320,20 +343,17 @@ pub fn check_recipient(host: &dyn Host, params: &Value) -> Result<Value, String>
         }
         if attached == SEND_ORDER {
             let mail = host.get_as_system(&id)?;
-            let approved = mailing_of_mail(host, &mail)?.is_some_and(|m| {
-                has(&m, APPROVED) && !has(&m, CLOSED) && state::state(&m, None) != State::Ending
-            });
-            if !(system && approved) {
+            if !mailing_of_mail(host, &mail)?.is_some_and(|m| may_send(&m)) {
                 return Err(error(
                     "massmail.module_only",
-                    "the mails of a mailing are handed over by the module only, once it is approved",
+                    "the mails of a mailing get their order to send only once it is approved",
                     json!({ "id": id, "hint": "approve the mailing; the module hands its mails over" }),
                 ));
             }
         }
         return Ok(json!({}));
     }
-    if on(params) == "detach" || system {
+    if host.is_system()? {
         return Ok(json!({}));
     }
     if on(params) == "update" && !names_type(params, RECIPIENT) {

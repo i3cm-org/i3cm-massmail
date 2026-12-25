@@ -12,7 +12,7 @@
 //!   or `*`); writes of the caller are checked as `create@T` (create, attach), `write@T` (update,
 //!   link, unlink, content) and `delete@T` (delete, detach).
 //! - **Hooks** are read from `i3cm/module.ts` and run through [`crate::operation`]: `before`
-//!   (read only) and `after`, dispatched as the kernel (0.13.0) does: `create` runs the hooks of
+//!   (read only) and `after`, dispatched as the kernel (0.13.0-alpha.1) does: `create` runs the hooks of
 //!   the types it names; `update` and `delete` run the hooks of every type the object carries,
 //!   whatever types the operation names (`op.types` tells which it writes); an attach of `T` runs
 //!   first the `attach` hooks of every type of the object (`T` included, with `typeName`), then
@@ -1086,57 +1086,66 @@ impl Fake {
                         json!({ "id": id }),
                     ));
                 }
-                let values = op.get("values").cloned().unwrap_or(json!({}));
-                let hop = json!({ "op": "attach", "id": id, "types": { t.clone(): values } });
-                let mut all: Vec<String> = o.parts.keys().cloned().collect();
-                all.push(t.clone());
-                // as the kernel: first the `attach` hooks of every type of the object, then the
-                // `create` hooks of the type attached
-                self.fire(
-                    "before",
-                    "attach",
-                    &all,
-                    None,
-                    &json!({ "id": id, "typeName": t, "op": hop }),
-                )?;
-                self.fire(
-                    "before",
-                    "create",
-                    std::slice::from_ref(&t),
-                    None,
-                    &json!({ "id": id, "op": hop }),
-                )?;
-                {
-                    let mut k = self.k.borrow_mut();
-                    let o = k.objects.get_mut(&id).unwrap();
-                    let a: Map<String, Value> = values
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|(_, x)| !x.is_null())
-                        .collect();
-                    o.parts.insert(t.clone(), a);
-                    o.version += 1;
+                // as `mail`: an order to send is written as `mail`'s carrier, whoever triggers it
+                // (the caller's rights are checked above)
+                let write = || -> Result<Option<(String, String)>, String> {
+                    let values = op.get("values").cloned().unwrap_or(json!({}));
+                    let hop = json!({ "op": "attach", "id": id, "types": { t.clone(): values } });
+                    let mut all: Vec<String> = o.parts.keys().cloned().collect();
+                    all.push(t.clone());
+                    // as the kernel: first the `attach` hooks of every type of the object, then the
+                    // `create` hooks of the type attached
+                    self.fire(
+                        "before",
+                        "attach",
+                        &all,
+                        None,
+                        &json!({ "id": id, "typeName": t, "op": hop }),
+                    )?;
+                    self.fire(
+                        "before",
+                        "create",
+                        std::slice::from_ref(&t),
+                        None,
+                        &json!({ "id": id, "op": hop }),
+                    )?;
+                    {
+                        let mut k = self.k.borrow_mut();
+                        let o = k.objects.get_mut(&id).unwrap();
+                        let a: Map<String, Value> = values
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|(_, x)| !x.is_null())
+                            .collect();
+                        o.parts.insert(t.clone(), a);
+                        o.version += 1;
+                    }
+                    self.note(&id, "attach", |c| {
+                        c.attached.insert(t.clone());
+                    });
+                    self.fire(
+                        "after",
+                        "create",
+                        std::slice::from_ref(&t),
+                        None,
+                        &json!({ "id": id, "op": hop }),
+                    )?;
+                    self.fire(
+                        "after",
+                        "attach",
+                        &all,
+                        None,
+                        &json!({ "id": id, "typeName": t, "op": hop }),
+                    )?;
+                    Ok(None)
+                };
+                if t == SEND_ORDER {
+                    self.with_ident(MAIL_CARRIER, write)
+                } else {
+                    write()
                 }
-                self.note(&id, "attach", |c| {
-                    c.attached.insert(t.clone());
-                });
-                self.fire(
-                    "after",
-                    "create",
-                    std::slice::from_ref(&t),
-                    None,
-                    &json!({ "id": id, "op": hop }),
-                )?;
-                self.fire(
-                    "after",
-                    "attach",
-                    &all,
-                    None,
-                    &json!({ "id": id, "typeName": t, "op": hop }),
-                )?;
-                Ok(None)
             }
             "detach" => {
                 let o = self.writable(&id)?;

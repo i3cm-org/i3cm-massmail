@@ -780,7 +780,7 @@ fn discarding_deletes_the_rows_without_a_mail_too() {
 }
 
 #[test]
-fn nobody_hands_over_or_deposits_a_mail_but_the_module() {
+fn nobody_hands_over_before_the_approval_or_deposits_a_mail() {
     let h = Fake::new();
     let csv = String::from_utf8(ex("recipients.csv")).unwrap();
     let id = prepared(&h, &mailing_params(), &csv);
@@ -792,7 +792,7 @@ fn nobody_hands_over_or_deposits_a_mail_but_the_module() {
             .unwrap_err();
         assert_eq!(err_id(&e), "massmail.module_only", "{t}");
     }
-    // the carrier neither before the approval
+    // the carrier neither, before the approval
     let e = h
         .job(|| {
             h.order_as_system(
@@ -3821,22 +3821,80 @@ fn mail_writes_the_mails_of_a_mailing_past_the_hook_of_the_row() {
 }
 
 #[test]
-fn the_send_order_is_attached_by_nobody_but_the_carrier() {
+fn the_send_order_is_attached_by_anyone_once_the_mailing_may_send() {
     let h = Fake::new();
-    let id = prepared(&h, &mailing_params(), &list_of(2));
-    approve(&h, &id, 2).unwrap();
-    let mail = recipients_of(&h, &id)[0].clone();
-    // approved, but attached by another account than the carrier: mail's own carrier, a person
-    for who in [MAIL_CARRIER, "acct-approver"] {
+    let id = prepared(&h, &mailing_params(), &list_of(4));
+    let mails = recipients_of(&h, &id);
+    let attach = |who: &str, mail: &str| {
         h.as_(who);
-        let e = h
-            .client_order(json!([{ "op": "attach", "id": mail, "type": SEND_ORDER, "values": {} }]))
-            .unwrap_err();
+        let r = h.client_order(
+            json!([{ "op": "attach", "id": mail, "type": SEND_ORDER, "values": {} }]),
+        );
+        h.as_("acct-author");
+        r
+    };
+    // not approved: refused, whoever attaches it (the module's carrier, mail's, a person)
+    for who in [CARRIER, MAIL_CARRIER, "acct-approver"] {
+        let e = attach(who, &mails[0]).unwrap_err();
         assert_eq!(err_id(&e), "massmail.module_only", "{who}");
     }
-    assert!(!h.carries(&mail, SEND_ORDER));
-    hand_over_all(&h, &id);
-    assert!(h.carries(&mail, SEND_ORDER));
+    assert!(!h.carries(&mails[0], SEND_ORDER));
+    // approved: `mail` writes the order as its own carrier, also when a person triggers it
+    approve(&h, &id, 4).unwrap();
+    attach(MAIL_CARRIER, &mails[0]).unwrap();
+    attach("acct-approver", &mails[1]).unwrap();
+    assert!(h.carries(&mails[0], SEND_ORDER) && h.carries(&mails[1], SEND_ORDER));
+    // stopped counts as approved: resuming sends on
+    h.run("stop", &json!({ "id": id })).unwrap();
+    assert_eq!(state_of(&h, &id), "stopped");
+    attach(MAIL_CARRIER, &mails[2]).unwrap();
+    // ending: no more
+    h.run("stop", &json!({ "id": id, "final": true })).unwrap();
+    assert_eq!(state_of(&h, &id), "ending");
+    let e = attach(MAIL_CARRIER, &mails[3]).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+    assert!(!h.carries(&mails[3], SEND_ORDER));
+}
+
+#[test]
+fn a_mailing_of_an_older_version_approved_there_may_send() {
+    let h = Fake::new();
+    let mailing = |id: &str, status: &str| {
+        h.put(
+            id,
+            MODULE_ROOM,
+            MAILING,
+            json!({ "name": "old", "subject": "s", "body": "b", "status": status, "rows": 1, "handedSeq": 1 }),
+        );
+        let mail = format!("{id}-m");
+        h.put(&mail, MODULE_ROOM, MAIL, json!({ "campaign": id }));
+        h.edit(&mail, |o| {
+            o.parts.insert(
+                RECIPIENT.into(),
+                json!({ "mailingId": id, "line": 2 })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            );
+        });
+        mail
+    };
+    let approved = mailing("old1", "approved");
+    let draft = mailing("old2", "draft");
+    let cancelled = mailing("old3", "cancelled");
+    let closed = mailing("old4", "approved");
+    h.edit("old4", |o| {
+        o.parts.insert(CLOSED.into(), Map::new());
+    });
+    h.as_(MAIL_CARRIER);
+    let attach = |mail: &str| {
+        h.client_order(json!([{ "op": "attach", "id": mail, "type": SEND_ORDER, "values": {} }]))
+    };
+    attach(&approved).unwrap();
+    for m in [draft, cancelled, closed] {
+        let e = attach(&m).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.module_only", "{m}");
+    }
 }
 
 #[test]

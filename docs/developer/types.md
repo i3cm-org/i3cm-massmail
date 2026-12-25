@@ -249,8 +249,9 @@ stores the finished message with `mail:compose` (`original`, `campaign` the id o
 `key` the line, the recipients as `to`, `cc` and `bcc`; `mail` keeps the line as the mail's
 `campaignKey`) and attaches this part. Only a built mail carries it; a row that becomes no mail
 is a [`massmail:Row`](#massmailrow). Only the module writes it (hook
-`checkRecipient`); `mail` updates the rest of the mail (sending, cancelling) as before. The same hook lets only the module attach `mail:SendOrder` to such a mail, and
-nobody `mail:DepositOrder`.
+`checkRecipient`); `mail` updates the rest of the mail (sending, cancelling) as before. The same hook lets `mail:SendOrder` be attached to such a mail only while its mailing is
+approved (or, for a mailing of 0.3.0 or earlier, has `status` `approved`), whoever attaches it,
+and nobody attach `mail:DepositOrder`.
 
 | Attribute | Type | Meaning |
 |---|---|---|

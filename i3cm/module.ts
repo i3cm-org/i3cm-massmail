@@ -182,8 +182,8 @@ export const schedules: ScheduleDef[] = [
  *   detach and set `final` at `Stopping`; an update that writes other types of the mailing
  *   passes.
  * - `checkRecipient` (before): `massmail:Recipient` is the module's; an update of a mail that
- *   does not write it passes (`mail` sending or cancelling); `mail:SendOrder` only by the module
- *   at an approved mailing; `mail:DepositOrder` never (seen through the `attach` hook, which runs
+ *   does not write it passes (`mail` sending or cancelling); `mail:SendOrder` by any account,
+ *   but only at a mailing that is approved (or was approved by 0.3.0); `mail:DepositOrder` never (seen through the `attach` hook, which runs
  *   for every type of the mail).
  * - `checkApproval` (before update and delete; transaction on create): an approval is the
  *   module's and stands only with the `Approved` of its mailing.

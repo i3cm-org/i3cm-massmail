@@ -148,6 +148,13 @@ Against earlier states of this unreleased version:
   writes `massmail:Recipient`. `checkModuleOnly` refused a writer's update of a prepared mailing
   (its template) and `final` at `Stopping` set directly, through the hooks of the other subtypes
   the mailing carries; an update that does not write the hooked type passes.
+- **The order to send is attached by whoever `mail` lets.** `mail` writes `mail:SendOrder` as its
+  own carrier, also when the module hands the mails over; `checkRecipient` refused every order
+  not written by the module's carrier. It now lets any account attach the order to a mail of a
+  mailing that may send: approved, not closed and not ending, or a mailing of 0.3.0 or earlier
+  with `status` `approved` that is not closed (whether or not `upgradeStock` has looked at it
+  yet). A mailing that is not approved still gets no order to send, nor does a draft of an older
+  version. The hook no longer claims to run on `detach`.
 - **Discarding works every mailbox of the campaign**: the one linked and every one a mail of the
   campaign names (kept at `Discarding.mailboxes`, new), so a mailing whose mailbox changed or was
   unlinked is discarded completely (`massmail.no_sender` no more) and a new preparation makes one
