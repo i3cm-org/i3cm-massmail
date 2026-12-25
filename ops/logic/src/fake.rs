@@ -35,9 +35,11 @@
 //!   A mail of a campaign, unsent and not frozen, is written (update, content, link, unlink) only
 //!   with the marker `create@mail:CampaignWrite`, which the carrier holds unless a test takes it.
 //!   Objects of `massmail:Row` are part of their mailing: deleted and frozen with it.
-//! - **mail, campaigns:** `pauseCampaign`, `resumeCampaign`, `cancelCampaign` (in sections of
-//!   [`Fake::cancel_section`] mails: the order to send is detached, the send log says
-//!   `withdrawn` and the mail gets `sendStatus` `cancelled`, all as `mail`'s carrier), `deleteCampaign` (releases the cancelled mails of older versions still in the
+//! - **mail, campaigns:** `pauseCampaign`, `resumeCampaign` (also of a cancelled campaign),
+//!   `cancelCampaign` (marks the campaign `cancelled`, created when there is none, then in
+//!   sections of [`Fake::cancel_section`] mails: the order to send is detached and the send log
+//!   says `withdrawn`, as `mail`'s carrier; the mail itself stays `draft`), `deleteCampaign`
+//!   (releases the cancelled mails of older versions still in the
 //!   send window, `inWindow`, first, 50 per call, answering `more` while some are left; then
 //!   `mail.campaign_in_use` while open mails of it exist; with `probe: true` it only answers
 //!   `{releasable, open, sent, failed, more, deletable}`) and the errors
@@ -1654,7 +1656,7 @@ impl Fake {
                 }
                 None => {
                     let r = self.mail_write(json!([{ "op": "create", "ref": "c", "room": MAIL_ROOM, "types": { CAMPAIGN: {
-                        "mailing": campaign, "queueMailbox": mailbox, "slot": format!("{mailbox}|{campaign}") } } }]))?;
+                        "mailing": campaign, "queueMailbox": mailbox, "slot": format!("{campaign}|{mailbox}") } } }]))?;
                     r["c"].as_str().unwrap().to_string()
                 }
             })
@@ -1690,14 +1692,7 @@ impl Fake {
         let Some(c) = self.campaign_of(mailbox, campaign) else {
             return Ok(json!({ k: v, "campaign": null }));
         };
-        if self.attrs(&c, CAMPAIGN).get("cancelled") == Some(&json!(true)) && k == "paused" {
-            return Err(kerr(
-                "mail.campaign_cancelled",
-                409,
-                "the campaign is cancelled",
-                json!({ "campaign": campaign }),
-            ));
-        }
+        // as mail: a cancelled campaign is paused and resumed as well; it stays cancelled
         self.mail_write(json!([{ "op": "update", "id": c, "types": { CAMPAIGN: { k: v } } }]))?;
         Ok(json!({ k: v, "campaign": c }))
     }
@@ -1732,18 +1727,18 @@ impl Fake {
     fn cancel_campaign(&self, p: &Value) -> Result<Value, String> {
         let mailbox = p["mailbox"].as_str().unwrap_or_default();
         let campaign = p["campaign"].as_str().unwrap_or_default();
-        // as mail: without a campaign a cancelled one is created
-        let Some(c) = self.campaign_of(mailbox, campaign) else {
-            self.mail_write(
+        // as mail: without a campaign a cancelled one is created; the orders of the mails are
+        // taken back all the same
+        match self.campaign_of(mailbox, campaign) {
+            Some(c) => self.mail_write(
+                json!([{ "op": "update", "id": c, "types": { CAMPAIGN: { "cancelled": true } } }]),
+            )?,
+            None => self.mail_write(
                 json!([{ "op": "create", "ref": "c", "room": MAIL_ROOM, "types": { CAMPAIGN: {
                 "mailing": campaign, "queueMailbox": mailbox, "cancelled": true,
-                "slot": format!("{mailbox}|{campaign}") } } }]),
-            )?;
-            return Ok(json!({ "cancelled": 0, "more": false }));
+                "slot": format!("{campaign}|{mailbox}") } } }]),
+            )?,
         };
-        self.mail_write(
-            json!([{ "op": "update", "id": c, "types": { CAMPAIGN: { "cancelled": true } } }]),
-        )?;
         let open: Vec<String> = self
             .mails_of(campaign)
             .into_iter()
@@ -1757,9 +1752,8 @@ impl Fake {
             } else {
                 json!({ "op": "attach", "id": m, "type": SEND_LOG, "values": { "outcome": "withdrawn" } })
             });
-            // the cancel marker on the mail itself, as `mail` writes it (an update that names
-            // `mail:Mail` only)
-            ops.push(json!({ "op": "update", "id": m, "types": { MAIL: { "sendStatus": "cancelled" } } }));
+            // as `mail`: a mail placed with an order keeps its `sendStatus` (`draft`); only
+            // its order goes and its send log says what happened
             self.mail_write(Value::Array(ops))?;
         }
         Ok(json!({ "cancelled": n, "more": open.len() > n }))
@@ -1862,8 +1856,8 @@ impl Fake {
         Ok(json!({ "deleted": true, "released": released, "more": false }))
     }
 
-    /// The sending drone of `mail`: every mail with the order to send whose campaign is not paused
-    /// (and whose mailing keeps no `status` other than `approved`) is sent (or fails, when its campaign key is in `failing`). Not in a job of the module.
+    /// The sending drone of `mail`: every mail with the order to send whose campaign is neither
+    /// paused nor cancelled (and whose mailing keeps no `status` other than `approved`) is sent (or fails, when its campaign key is in `failing`). Not in a job of the module.
     pub fn send_all(&self, failing: &[&str]) -> usize {
         let open: Vec<String> = self.of_type(SEND_ORDER);
         let mut n = 0;
@@ -1874,10 +1868,12 @@ impl Fake {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            // as mail: a paused or cancelled campaign holds its mails back
             let paused = self.of_type(CAMPAIGN).iter().any(|c| {
                 let ca = self.attrs(c, CAMPAIGN);
                 ca.get("mailing").and_then(Value::as_str) == Some(campaign.as_str())
-                    && ca.get("paused") == Some(&json!(true))
+                    && (ca.get("paused") == Some(&json!(true))
+                        || ca.get("cancelled") == Some(&json!(true)))
             });
             // as mail's window: a mailing that keeps a `status` other than `approved` holds its
             // mails back; one without leaves the approval to its module

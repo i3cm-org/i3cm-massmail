@@ -12,7 +12,7 @@ import type {
  * order to send and the campaign operations, and `tasks` for the task the module attaches to a
  * mailing while a person has to act on it. Kernel 0.13.0 or later.
  */
-export const module = { name: "massmail", requires: ["base", "mail", "tasks"], version: "0.4.0", minKernel: "0.13.0" };
+export const module = { name: "massmail", requires: ["base", "mail", "tasks"], version: "0.4.1", minKernel: "0.13.0" };
 export const rooms: string[] = ["massmail"];
 
 /**
@@ -68,16 +68,20 @@ export const profiles: Profile[] = [
   { name: "handover", assign: "account", rights: [
     { sign: "+", art: ["read", "write"], types: ["massmail:HandOver", "massmail:Stopping"], room: "massmail" } ] },
   /**
-   * Only for the module's carrier `system`: reads the failures of the work (so that the state of a
-   * mailing shows a failed preparation to the module as well), writes the state, the links of the
-   * lists, the progress, the rows without a mail (`massmail:Row`), the part `massmail:Recipient` of
-   * the mails and their order to send, and the tasks of mailings, after the checks of the
-   * operations. A mail is a document of `dms` and `mail:compose` creates its attachments: a right
-   * on `mail:Mail` does not cover the inherited part `dms:Document`, so the profile names
-   * `dms:Document` and `mail:MailAttachment` beside it (without them `mail` refuses every new
-   * mail of the carrier). Holds the marker `create@mail:CampaignWrite` where the mails lie, so that `mail`
-   * lets it write the unsent mails of its campaigns. Reads mailboxes, campaigns, send logs, accounts
-   * of persons and carriers in the room `root`, and makes mails through `mail:compose`.
+   * Only for the module's carrier `system`: reads the failures of the work (so that the state
+   * of a mailing shows a failed preparation to the module as well), writes the state, the links
+   * of the lists, the progress, the rows without a mail (`massmail:Row`), the part
+   * `massmail:Recipient` of the mails and their order to send, and the tasks of mailings, after
+   * the checks of the operations. A mail is a document of `dms` and `mail:compose` creates its
+   * attachments: a right on `mail:Mail` does not cover the inherited part `dms:Document`, so
+   * the profile names `dms:Document` and `mail:MailAttachment` beside it: create (without it
+   * `mail` refuses every new mail of the carrier), read (the module reads the mails it made
+   * whole; a view leaves out the parts its reader may not read) and delete (the kernel asks for
+   * delete on every type of an object, and the module deletes the mails it discards), but no
+   * write: the module changes neither the document nor the attachments of a mail. Holds the
+   * marker `create@mail:CampaignWrite` where the mails lie, so that `mail` lets it write the
+   * unsent mails of its campaigns. Reads mailboxes, campaigns, send logs, accounts of persons
+   * and carriers in the room `root`, and makes mails through `mail:compose`.
    */
   { name: "keeper", assign: "account",
     selfService: "only the carrier system holds this profile; module code writes with it after its own checks", rights: [
@@ -85,7 +89,8 @@ export const profiles: Profile[] = [
     { sign: "+", art: ["read"], types: ["massmail:Letterhead", "massmail:Asset", "massmail:Approval", "massmail:PreparingFailure", "massmail:DiscardingFailure", "massmail:HandOverFailure", "massmail:StoppingFailure"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Progress", "massmail:Delivery", "massmail:Row", "massmail:Preparing", "massmail:Prepared", "massmail:Discarding", "massmail:Approved", "massmail:HandOver", "massmail:Stopping", "massmail:Closed"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["tasks:Task"], room: "massmail" },
-    { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Recipient", "mail:Mail", "mail:SendOrder", "dms:Document", "mail:MailAttachment"], room: "root" },
+    { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Recipient", "mail:Mail", "mail:SendOrder"], room: "root" },
+    { sign: "+", art: ["read", "create", "delete"], types: ["dms:Document", "mail:MailAttachment"], room: "root" },
     { sign: "+", art: ["create"], types: ["mail:CampaignWrite"], room: "root" },
     { sign: "+", art: ["read"], types: ["mail:Mailbox", "mail:Campaign", "mail:SendLog", "base:PersonAccount", "base:Carrier"], room: "root" } ] },
 ];
@@ -183,8 +188,8 @@ export const schedules: ScheduleDef[] = [
  *   passes.
  * - `checkRecipient` (before): `massmail:Recipient` is the module's; an update of a mail that
  *   does not write it passes (`mail` sending or cancelling); `mail:SendOrder` by any account,
- *   but only at a mailing that is approved (or was approved by 0.3.0); `mail:DepositOrder` never (seen through the `attach` hook, which runs
- *   for every type of the mail).
+ *   but only at a mailing that is approved (or was approved by 0.3.0); `mail:DepositOrder` never
+ *   (seen through the `attach` hook, which runs for every type of the mail).
  * - `checkApproval` (before update and delete; transaction on create): an approval is the
  *   module's and stands only with the `Approved` of its mailing.
  * - `syncTask` (after): the task follows the state.

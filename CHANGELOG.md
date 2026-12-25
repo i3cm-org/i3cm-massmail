@@ -1,6 +1,33 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 0.4.1 (unreleased)
+
+### Fixed
+
+- **A campaign cancelled or deleted at `mail` past the module** no longer leaves the mailing
+  `sending` (or `stopped`) for good. The schedule `watch` reads the campaign of every sending or
+  stopped mailing: when it is cancelled or gone, the mailing ends as if stopped with `final`
+  (`Stopping` with `final` while mails still carry the order, and the operations drone withdraws
+  them; otherwise it is closed at once with `reason: "ended"`). Nothing more is sent. `watch`
+  answers `ended` as well.
+
+### Changed
+
+- The carrier's profile `keeper` no longer writes `dms:Document` and `mail:MailAttachment`; it
+  keeps read, create and delete on them.
+- The documentation tells that an account that may create `mail:SendOrder` can order single
+  mails of an approved or stopped mailing outside the hand-over, and that the count of the
+  hand-over then lags behind.
+
+### Tests
+
+- The test double of `mail` follows `mail` in `cancelCampaign`: a mail placed with an order
+  keeps `sendStatus` `draft` (only its order goes and its send log says `withdrawn`), the orders
+  are taken back also without a campaign, a cancelled campaign holds its mails back and may still
+  be paused and resumed. New tests: the order to send at a closed mailing and at a mail whose
+  mailing is missing is refused.
+
+## 0.4.0 (2026-12-25)
 
 The module prepares finished mails at the module `mail` and hands them over by an order on each
 mail; the state of a mailing is no attribute any more but the subtypes attached to it. Requires

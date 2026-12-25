@@ -3,6 +3,12 @@
 //!
 //! - an approved mailing whose hand-over is done and none of whose mails still carries the order
 //!   to send (`mail:SendOrder`) is closed (`massmail:Closed`, reason `sent`, with its numbers);
+//! - an approved mailing (sending or stopped) whose campaign was cancelled or deleted at `mail`
+//!   without the module (by an account that may write campaigns there) ends as if it was stopped
+//!   with `final`: with mails still carrying the order, `massmail:Stopping` gets `final` and the
+//!   operations drone withdraws them (`stepCancel`); without, it is closed at once with reason
+//!   `ended` (a sending mailing whose deleted campaign had no mail withdrawn: `sent`). Nothing is
+//!   sent;
 //! - a closed mailing gets its closing task, and once the author confirmed it (`confirmClose`) the
 //!   mailing is frozen;
 //! - a prepared mailing that is not approved, and one with an error of its list, get the task that
@@ -18,7 +24,8 @@
 //! list. Only mailings that may have work are visited ([`wants_visit`], decided from the listed
 //! view). A confirmed mailing that cannot be frozen (a failure or open work of another module on
 //! it, filter `freezable`) is skipped and counted as `unfreezable`. Answers `{visited, closed,
-//! frozen, tasks, left, unfreezable}`.
+//! frozen, tasks, ended, left, unfreezable}` (`ended`: mailings ended because their campaign went
+//! at `mail`, set ending or closed at once; those closed at once count in `closed` too).
 
 use serde_json::{Value, json};
 
@@ -73,9 +80,41 @@ fn listed(host: &dyn Host, t: &str, out: &mut Vec<(String, String)>) -> Result<(
     }
 }
 
+/// The campaign of a mailing at `mail`, as `watch` finds it.
+#[derive(Debug, PartialEq, Eq)]
+enum Campaign {
+    /// There and not cancelled (or nothing to judge by: the mailing names no mailbox).
+    Running,
+    /// Cancelled at `mail`.
+    Cancelled,
+    /// Not there: deleted at `mail`.
+    Missing,
+}
+
+/// The campaign of the mailing `view` from its mailbox, read as the carrier (one query).
+fn campaign(host: &dyn Host, view: &Value) -> Result<Campaign, String> {
+    let id = id_of(view);
+    let Some(mb) = refs(view, "mailbox").into_iter().next() else {
+        return Ok(Campaign::Running);
+    };
+    if [&id, &mb].iter().any(|s| s.contains('\'')) {
+        return Ok(Campaign::Running);
+    }
+    let w = format!("mailing = '{id}' and queueMailbox = '{mb}'");
+    let found = host.query_as_system(CAMPAIGN, &json!({ "where": w, "limit": 1 }))?;
+    Ok(match items(&found).0.first() {
+        None => Campaign::Missing,
+        Some(c) if part(c, CAMPAIGN).and_then(|a| a.get("cancelled")) == Some(&json!(true)) => {
+            Campaign::Cancelled
+        }
+        Some(_) => Campaign::Running,
+    })
+}
+
 /// Whether a mailing as listed may have work for `watch`: one sending (its mails may be out), a
-/// closed one confirmed (to freeze) or whose task is not in step, a checked one (the fingerprint
-/// of its inputs is read on the visit), and any other not approved whose task is not in step.
+/// stopped one (its campaign may have gone at `mail`), a closed one confirmed (to freeze) or whose
+/// task is not in step, a checked one (the fingerprint of its inputs is read on the visit), and
+/// any other not approved whose task is not in step.
 fn wants_visit(view: &Value) -> bool {
     if view.get("frozen").and_then(Value::as_bool) == Some(true) {
         return false;
@@ -83,7 +122,7 @@ fn wants_visit(view: &Value) -> bool {
     let id = id_of(view);
     let out_of_step = |s: State| !task::plan(&id, view, task::wanted(view, s).as_ref()).is_empty();
     match state::state(view, None) {
-        State::Sending | State::Checked | State::CheckedWithErrors => true,
+        State::Sending | State::Stopped | State::Checked | State::CheckedWithErrors => true,
         State::Closed => task::confirmed(view) || out_of_step(State::Closed),
         s if !s.approved() => out_of_step(s),
         _ => false,
@@ -126,10 +165,12 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let mut seen = std::collections::BTreeSet::new();
     found.retain(|(_, id)| seen.insert(id.clone()));
     let (mut visited, mut closed, mut frozen_n, mut tasks) = (0u64, 0u64, 0u64, 0u64);
+    // set ending (`ending`) and closed at once with reason `ended` (`ended_now`, also in `closed`)
+    let (mut ending, mut ended_now) = (0u64, 0u64);
     let mut unfreezable = 0u64;
     let mut can_freeze: Option<std::collections::BTreeSet<String>> = None;
     for (_, id) in &found {
-        if (closed + frozen_n + tasks) as usize >= max
+        if (closed + frozen_n + tasks + ending) as usize >= max
             || (host.now() - start).num_milliseconds() >= BUDGET_MS
         {
             break;
@@ -140,15 +181,42 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
             continue;
         }
         match state::state(&view, None) {
-            // approved mailings whose mails are all out
-            State::Sending => {
-                let n = counts(host, id)?;
-                if n.get("open").and_then(Value::as_u64).unwrap_or(0) > 0 {
+            // approved mailings whose mails are all out, or whose campaign went at `mail`
+            s @ (State::Sending | State::Stopped) => {
+                let c = campaign(host, &view)?;
+                if s == State::Stopped && c == Campaign::Running {
                     continue;
                 }
-                let ops = close_ops(host, &view, "sent", &n);
-                crate::mailing::order_expecting(host, id, &crate::mailing::version_of(&view), ops)?;
+                let n = counts(host, id)?;
+                let version = crate::mailing::version_of(&view);
+                if n.get("open").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                    if c == Campaign::Running {
+                        continue;
+                    }
+                    // as if stopped with `final`: the drone withdraws the rest and closes
+                    let op = if has(&view, STOPPING) {
+                        json!({ "op": "update", "id": id, "types": { STOPPING: { "final": true } } })
+                    } else {
+                        json!({ "op": "attach", "id": id, "type": STOPPING, "values": { "at": stamp(host.now()), "final": true } })
+                    };
+                    crate::mailing::order_expecting(host, id, &version, vec![op])?;
+                    ending += 1;
+                    continue;
+                }
+                let withdrawn = n.get("cancelled").and_then(Value::as_u64).unwrap_or(0) > 0;
+                // a stopped mailing here lost its campaign; a sending one without its campaign
+                // ended at `mail` if a mail of it was withdrawn, else its mails all went out
+                let reason = match c {
+                    Campaign::Running => "sent",
+                    Campaign::Missing if s == State::Sending && !withdrawn => "sent",
+                    _ => "ended",
+                };
+                let ops = close_ops(host, &view, reason, &n);
+                crate::mailing::order_expecting(host, id, &version, ops)?;
                 closed += 1;
+                if reason == "ended" {
+                    ended_now += 1;
+                }
             }
             // closed mailings: the closing task, then the freeze
             State::Closed => {
@@ -187,6 +255,6 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     let left = found.len() as u64 - visited;
     Ok(
-        json!({ "visited": visited, "closed": closed, "frozen": frozen_n, "tasks": tasks, "left": left, "unfreezable": unfreezable }),
+        json!({ "visited": visited, "closed": closed, "frozen": frozen_n, "tasks": tasks, "ended": ending + ended_now, "left": left, "unfreezable": unfreezable }),
     )
 }
