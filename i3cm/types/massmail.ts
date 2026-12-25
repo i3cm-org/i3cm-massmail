@@ -1,4 +1,4 @@
-import { ns, hasContent, partOf, indexed, requires, noFreeze, retries, failureContext, Ref, DateTime, Enum, Int } from "@i3cm/lib";
+import { ns, hasContent, partOf, indexed, requires, noFreeze, noClone, notClonable, retries, failureContext, Ref, DateTime, Enum, Int } from "@i3cm/lib";
 import { Mailbox, Mail } from "@i3cm/mail";
 
 /**
@@ -98,32 +98,32 @@ export class Mailing {
   fourEyes?: boolean;
   mailbox!: Ref<Mailbox, "massmailMailings">;
   letterhead?: Ref<Letterhead, "mailings">;
-  list?: Ref<RecipientList, "mailings">;
+  @noClone list?: Ref<RecipientList, "mailings">;
   /** Deprecated (0.3.0 and earlier). */
-  @indexed status?: Enum<"draft" | "rendering" | "approved" | "cancelled">;
-  createdBy?: string;
-  columns?: string[];
-  rows?: Int;
-  skipped?: Int;
-  listSha256?: string;
-  renderedHash?: string;
-  checkedSeq?: Int;
-  approvedBy?: string;
-  approvedAt?: DateTime;
-  dispatcher?: string;
-  upgradeWaiting?: string;
-  upgradeWaitingAt?: DateTime;
-  sender?: string;
-  loaded?: Int;
-  listOptions?: string;
-  handedSeq?: Int;
-  handedAt?: DateTime;
-  generator?: string;
-  checkFailed?: Int;
-  failedRows?: Int;
-  failedAckAt?: DateTime;
-  handRestingSince?: DateTime;
-  taskDue?: string;
+  @indexed @noClone status?: Enum<"draft" | "rendering" | "approved" | "cancelled">;
+  @noClone createdBy?: string;
+  @noClone columns?: string[];
+  @noClone rows?: Int;
+  @noClone skipped?: Int;
+  @noClone listSha256?: string;
+  @noClone renderedHash?: string;
+  @noClone checkedSeq?: Int;
+  @noClone approvedBy?: string;
+  @noClone approvedAt?: DateTime;
+  @noClone dispatcher?: string;
+  @noClone upgradeWaiting?: string;
+  @noClone upgradeWaitingAt?: DateTime;
+  @noClone sender?: string;
+  @noClone loaded?: Int;
+  @noClone listOptions?: string;
+  @noClone handedSeq?: Int;
+  @noClone handedAt?: DateTime;
+  @noClone generator?: string;
+  @noClone checkFailed?: Int;
+  @noClone failedRows?: Int;
+  @noClone failedAckAt?: DateTime;
+  @noClone handRestingSince?: DateTime;
+  @noClone taskDue?: string;
 }
 
 /**
@@ -168,6 +168,7 @@ export class Progress {
 @retries(3)
 @failureContext("massmail")
 @noFreeze
+@noClone
 export class Preparing {
   since!: DateTime;
   done?: Int;
@@ -192,6 +193,7 @@ export class Preparing {
  */
 @ns("massmail")
 @requires(Mailing)
+@noClone
 export class Prepared {
   at!: DateTime;
   total!: Int;
@@ -212,6 +214,7 @@ export class Prepared {
 @retries(3)
 @failureContext("massmail")
 @noFreeze
+@noClone
 export class Discarding {
   then!: Enum<"draft" | "prepare" | "delete">;
   since?: DateTime;
@@ -225,9 +228,10 @@ export class Discarding {
 /** An approved mailing: since `at`, with the approval of a person (`approval`). */
 @ns("massmail")
 @requires(Mailing)
+@noClone
 export class Approved {
   at!: DateTime;
-  approval!: Ref<Approval, "approved">;
+  @noClone approval!: Ref<Approval, "approved">;
 }
 
 /**
@@ -239,6 +243,7 @@ export class Approved {
 @retries(3)
 @failureContext("massmail")
 @noFreeze
+@noClone
 export class HandOver {
   since!: DateTime;
   after?: string;
@@ -257,6 +262,7 @@ export class HandOver {
 @retries(3)
 @failureContext("massmail")
 @noFreeze
+@noClone
 export class Stopping {
   at!: DateTime;
   final?: boolean;
@@ -271,6 +277,7 @@ export class Stopping {
  */
 @ns("massmail")
 @requires(Mailing)
+@noClone
 export class Closed {
   at!: DateTime;
   reason!: Enum<"sent" | "ended">;
@@ -295,6 +302,7 @@ export class Closed {
  */
 @ns("massmail")
 @requires(Mail)
+@noClone
 export class Recipient {
   @indexed mailingId!: string;
   @indexed line!: Int;
@@ -311,6 +319,7 @@ export class Recipient {
  * list is either a mail with `massmail:Recipient` or a `Row`. Written by the module only.
  */
 @ns("massmail")
+@notClonable
 export class Row {
   @indexed mailingId!: string;
   @indexed line!: Int;
@@ -336,6 +345,7 @@ export class Row {
  * row's id); `failed` is a row `mail` refused when it was handed over (`error`).
  */
 @ns("massmail")
+@notClonable
 export class Delivery {
   @indexed mailingId!: string;
   line!: Int;
