@@ -162,8 +162,8 @@ ending is work of the drone ([0029](decisions/0029-stopping-is-a-subtype.md)).
 |---|---|
 | Rows per mailing | 5000 |
 | Size of the recipient list | 16 MiB |
-| List prepared within `acceptList` | at most 25 rows and 256 KiB |
-| Rows per portion of `stepPrepare` | 25; fewer once the mails of the portion reach 8 MiB, at least one |
+| List prepared within `acceptList` | at most 25 rows and 256 KiB, as far as 4 s allow (the rest is left to the drone) |
+| Rows per portion of `stepPrepare` | 25; fewer once the mails of the portion reach 8 MiB or 4 s have passed since the call began, at least one |
 | Mails deleted per call of `stepDiscard` | 25 |
 | Mails handed over per portion of `stepHandOver` | 50 |
 | Attempts of failed work before the kernel attaches the failure type | 3 |
@@ -177,7 +177,8 @@ ending is work of the drone ([0029](decisions/0029-stopping-is-a-subtype.md)).
 
 Every call is one order of the kernel with the kernel's time limit; a call that runs longer is
 aborted (`module.timeout`), wrote nothing and can be repeated. A portion of the preparation reads
-the whole list and all assets again, at most 16 MiB and 8 MiB, and builds at most 25 mails.
+the whole list and all assets again, at most 16 MiB and 8 MiB, and builds at most 25 mails,
+starting no further one once 4 seconds have passed since the call began.
 
 There are no measured times for this version yet.
 
@@ -190,6 +191,9 @@ There are no measured times for this version yet.
 - Module code cannot yet report a failure to the kernel itself. A step that fails for good
   answers an error with `params.final`; the drone passes it on.
 - The numbers of a mailing are counted by paging through its mails.
+- At the end of every portion of the preparation the module reads all mails and rows of the
+  mailing made so far, to check one mail or row per line; this is not part of the 4 seconds of a
+  portion and grows with the list, up to 5000 rows late in the largest one.
 - The module requires a version of `mail` with `compose` of a finished message, `mail:SendOrder`
   and the campaign operations; the kernel does not check that version.
 

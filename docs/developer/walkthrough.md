@@ -217,7 +217,9 @@ A list that was not prepared within `acceptList` is prepared by the operations d
 steps stepPrepare
 ```
 
-A list of 60 rows gives these answers, one per portion of 25 rows:
+A list of 60 rows gives these answers, one per portion of 25 rows (a portion ends earlier once
+its mails reach 8 MiB or 4 seconds have passed since the call began, then there are more
+portions):
 
 ```json
 {"more": true, "tx": "", "portion": 1, "progress": {"done": 25, "total": 60}}

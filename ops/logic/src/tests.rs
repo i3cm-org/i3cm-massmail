@@ -6038,3 +6038,40 @@ fn the_check_of_the_lines_reads_one_mail_per_mailing_not_each() {
     });
     assert_eq!(err_id(&r.unwrap_err()), "massmail.duplicate_line");
 }
+
+#[test]
+fn two_mails_of_one_mailing_with_the_same_line_in_one_order_are_refused() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    h.put("mx", MAIL_ROOM, MAIL, json!({ "title": "x" }));
+    h.put("my", MAIL_ROOM, MAIL, json!({ "title": "y" }));
+    let r = h.job(|| {
+        h.order_as_system(&json!([
+            { "op": "attach", "id": "mx", "type": RECIPIENT, "values": { "mailingId": id, "line": 7 } },
+            { "op": "attach", "id": "my", "type": RECIPIENT, "values": { "mailingId": id, "line": 7 } },
+        ]))
+    });
+    assert_eq!(err_id(&r.unwrap_err()), "massmail.duplicate_line");
+}
+
+#[test]
+fn the_drone_goes_on_after_a_short_way_stopped_by_time() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    *h.tick.borrow_mut() = 10_000;
+    let r = accept(&h, &id, &list_of(prepare::SHORT_ROWS)).unwrap();
+    assert_eq!(r["prepared"], json!(false));
+    *h.tick.borrow_mut() = 0;
+    assert_eq!(h.attrs(&id, PREPARING)["done"], json!(1));
+    // the drone's run goes on with its second portion: not taken for one written already
+    h.as_("acct-drone");
+    let r = h
+        .run("stepPrepare", &json!({ "id": id, "portion": 2 }))
+        .unwrap();
+    assert!(r.get("repeated").is_none(), "{r}");
+    assert_eq!(r["more"], json!(false));
+    assert_eq!(r["progress"]["done"], json!(prepare::SHORT_ROWS));
+    h.as_("acct-author");
+    assert_eq!(recipients_of(&h, &id).len(), prepare::SHORT_ROWS);
+    assert_eq!(state_of(&h, &id), "checked");
+}

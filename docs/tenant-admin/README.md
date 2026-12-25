@@ -116,8 +116,10 @@ The author of a mailing and every holder of `approver` may stop an approved mail
 ## Preparing a list
 
 `acceptList` takes a list in with one call (`loadRecipients` is another name for it). A list of
-at most 25 rows (and 256 KiB) is prepared within that call. Any longer list is prepared by the
-operations drone, 25 rows per portion; `progress` shows how far it is (`preparing.done` of
+at most 25 rows (and 256 KiB) is prepared within that call, as far as 4 seconds allow (the drone
+does the rest). Any longer list is prepared by the
+operations drone, 25 rows per portion (fewer when the mails are large or slow to build: a
+portion starts no further row after 4 seconds); `progress` shows how far it is (`preparing.done` of
 `preparing.total`). Every row becomes a mail in the mailbox of the mailing, visible at `mail`
 while the preparation still runs; none of them is sent before the approval. A list linked to a
 draft directly (a file put into the mailing's folder) is prepared in the same way.

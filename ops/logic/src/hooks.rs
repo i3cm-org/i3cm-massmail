@@ -686,7 +686,13 @@ fn check_lines(host: &dyn Host, m: &str) -> Result<Vec<String>, String> {
             if t == RECIPIENT {
                 mails = all.len();
             }
-            ids.extend(all.iter().map(id_of));
+            // a row counts as known only when it is no mail as well (a mail is known by its
+            // `massmail:Recipient`)
+            ids.extend(
+                all.iter()
+                    .filter(|v| t == RECIPIENT || !has(v, RECIPIENT))
+                    .map(id_of),
+            );
             lines.extend(
                 all.iter()
                     .map(|v| part(v, t).map_or(0, |r| attr_u64(r, "line"))),

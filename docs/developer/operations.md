@@ -151,7 +151,8 @@ fail the call: the list is taken in, the answer names
 `prepared: false` and `state: "preparing"`, and the operations drone does the work and reports the
 error. Any other error there (of the kernel, of `mail`) fails the call, since a refused call fails
 the whole order anyway. Any longer list waits for the operations drone as well
-(`state: "preparing"`, `prepared: false`). While a failure of an earlier preparation still hangs
+(`state: "preparing"`, `prepared: false`), and so does the rest of a short list once 4 seconds
+have passed since the call began (the rows made by then stay, the drone goes on from there). While a failure of an earlier preparation still hangs
 on the mailing (the kernel alone takes it off), nothing is prepared within the call.
 
 **A list linked directly.** A writer who links a list to a draft with an order of the kernel, not
@@ -173,8 +174,8 @@ once 4 seconds have passed since the call began (but always at least one row); `
 on with the next. The kernel bounds the whole order in time (the calls of `mail` with their hooks
 and the checks at the end of the order included), so a portion ends after a number of rows, a
 size or a time, whichever comes first. The same time counts for a list prepared within
-`acceptList`: once it has passed, the rest is left to the operations drone (`prepared: false`). It reads the mailing and the list *(system)*, and writes in one order the
-mails of the portion, the position reached (`Preparing.done`, with `total`, `errorRows`,
+`acceptList`: once it has passed, the rest is left to the operations drone (`prepared: false`).
+It reads the mailing and the list *(system)*, and writes in one order the mails of the portion, the position reached (`Preparing.done`, with `total`, `errorRows`,
 `skippedRows` and the running fingerprint `digest`) and the progress object.
 
 Each row becomes one mail of the module `mail`:
@@ -935,6 +936,11 @@ the order to send, `mail:cancelCampaign` of its mailbox and campaign (or detachi
 deleted at `mail`. The next run of `watchUpgrade` then brings the mailing over.
 
 ## Known limits of this version
+
+- **The check of one mail or row per line reads the whole mailing.** At the end of every order
+  that records mails or rows (every portion of the preparation), `checkDeliveries` reads all mails
+  and rows of the mailing made so far, by `mailingId`. That cost is not part of the 4 seconds of a
+  portion and grows with the list: up to 5000 of them late in the largest list.
 
 - **No transaction over several calls.** Module code has no transaction of its own that spans
   several calls yet. So the preparation and the hand-over run portion by portion, each portion one

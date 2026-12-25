@@ -7,10 +7,10 @@ component from [`ops/`](../../ops). It requires the modules `base`, `mail` and `
 
 | | Version |
 |---|---|
-| Module `massmail` | `0.4.0`. Clients, drones and tenants of `0.3.0` break, see [breaking changes](../developer/operations.md#breaking-changes-against-030). Mailings of `0.3.0` are brought into the new form by the update, see [updating](#updating-from-030) |
-| Kernel | 0.13.0 or later (`minKernel`); pre-releases of 0.13.0 count |
-| Module `mail` | A version with `compose` of a finished message (`original: {ticket, sha256}`, `key`), the marker `mail:CampaignWrite`, the order `mail:SendOrder`, the campaign (`mail:Campaign`) with the operations `pauseCampaign`, `resumeCampaign`, `cancelCampaign` and `deleteCampaign` (with `probe`), and the send log (`mail:SendLog`). `requires` names the module, not a version, so the kernel does not check it: check the installed version (`GET /v1/modules`) against the documentation of `mail` |
-| Module `tasks` | A version for kernel 0.13 that takes a task with a responsible role from another module's carrier (see [tasks](../developer/operations.md#tasks)). The kernel does not check the version either |
+| Module `massmail` | `0.5.0`. Clients, drones and tenants of `0.3.0` break, see [breaking changes](../developer/operations.md#breaking-changes-against-030). Mailings of `0.3.0` are brought into the new form by the update, see [updating](#updating-from-030) |
+| Kernel | 0.13.0-beta.1 or later (`minKernel`): the kernel that protects referenced objects and answers the host function `blockers` |
+| Module `mail` | A version with `compose` of a finished message (`original: {ticket, sha256}`, `key`), the marker `mail:CampaignWrite`, the order `mail:SendOrder`, the campaign (`mail:Campaign`) with the operations `pauseCampaign`, `resumeCampaign`, `cancelCampaign` and `deleteCampaign` (with `probe`), and the send log (`mail:SendLog`); for kernel 0.13.0-beta.1 the version of `mail` whose `deleteCampaign` unlinks the campaign from the mails left before it deletes the campaign. `requires` names the module, not a version, so the kernel does not check it: check the installed version (`GET /v1/modules`) against the documentation of `mail` |
+| Module `tasks` | 0.8.0-alpha.1 or later (tested with 0.8.0-alpha.2): a version for kernel 0.13 that takes a task with a responsible role from another module's carrier (see [tasks](../developer/operations.md#tasks)). The kernel does not check the version either |
 | Operations drone | The operations drone of [i3cm-drones](https://github.com/i3cm-org/i3cm-drones) in a version that speaks [the step contract](../developer/operations.md#the-step-contract) of this module; see [what else it needs](#what-else-it-needs) |
 
 Install it into a tenant like any other module (see the kernel's
@@ -79,7 +79,8 @@ A mailing has at most 5000 rows and a list of at most 16 MiB. A mail is at most 
 text, images and attachments. A larger mail fails at its row.
 
 `acceptList` prepares a list of at most 25 rows and 256 KiB within its call. A longer list is
-prepared in portions of 25 rows (fewer once the mails of a portion reach 8 MiB), discarded in
+prepared in portions of 25 rows (fewer once the mails of a portion reach 8 MiB or 4 seconds
+have passed since the call began; at least one row), discarded in
 portions of 25 mails, and handed over in portions of 50 mails; each portion is one order of the
 kernel and is written completely or not at all. A call that runs longer than the kernel allows is
 aborted with `module.timeout` and has written nothing. The details are in
