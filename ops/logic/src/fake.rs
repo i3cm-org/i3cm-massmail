@@ -13,7 +13,9 @@
 //!   checked as `create@T` (create, attach), `write@T` (update, link, unlink, content) and `delete@T` (delete, detach).
 //!   A freeze asks `freeze@T` on every type the object carries (its parts take the right of the
 //!   whole), as the kernel does; the carrier holds `freeze` only on the types the profile
-//!   `keeper` of `i3cm/module.ts` names. Objects in [`Fake::veiled`] are
+//!   `keeper` of `i3cm/module.ts` names. `may` with `freeze` (no type) answers for the whole
+//!   object as the kernel does: no `@noFreeze` type on it or a part, and `freeze` on every type
+//!   it carries, also one in [`Fake::unreadable_types`], whose parts no view shows. Objects in [`Fake::veiled`] are
 //!   found by no query of the module, the carrier's included (as in a room its rights do not
 //!   reach), while `mail` finds them; a query of a type in [`Fake::failing_queries`] fails.
 //! - **Hooks** are read from `i3cm/module.ts` and run through [`crate::operation`]: `before`
@@ -213,6 +215,9 @@ pub(crate) struct Fake {
     /// Objects nobody of the module reads, the carrier included: references to them are left out
     /// of every view.
     pub unreadable: RefCell<BTreeSet<String>>,
+    /// Types nobody of the module reads, the carrier included: their parts are left out of every
+    /// view (the kernel still asks rights on them).
+    pub unreadable_types: RefCell<BTreeSet<String>>,
     /// Objects the module's queries do not find, the carrier's included (a room its rights do
     /// not reach); `mail` finds them.
     pub veiled: RefCell<BTreeSet<String>>,
@@ -446,6 +451,7 @@ impl Fake {
             denied_at: RefCell::new(BTreeSet::new()),
             hidden: RefCell::new(BTreeSet::new()),
             unreadable: RefCell::new(BTreeSet::new()),
+            unreadable_types: RefCell::new(BTreeSet::new()),
             veiled: RefCell::new(BTreeSet::new()),
             failing_queries: RefCell::new(BTreeSet::new()),
             clock: RefCell::new(Utc.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap()),
@@ -553,6 +559,23 @@ impl Fake {
         }
     }
 
+    /// `may` with `freeze` on the whole object, as the kernel answers it: nothing that is never
+    /// frozen on the object or one of its parts, and `freeze` on every type the object carries,
+    /// the ones the asker cannot read included.
+    fn may_freeze_whole(&self, who: &str, id: &str) -> bool {
+        let Ok(o) = self.get_obj(id) else {
+            return false;
+        };
+        for x in std::iter::once(id.to_string()).chain(self.parts_of(id)) {
+            if self.types_of(&x).iter().any(|t| no_freeze(t)) {
+                return false;
+            }
+        }
+        o.parts
+            .keys()
+            .all(|t| self.allowed_at(who, id, &format!("freeze@{t}")))
+    }
+
     /// The caller from now on.
     pub fn as_(&self, account: &str) {
         self.ident.borrow_mut()[0] = account.into();
@@ -620,6 +643,7 @@ impl Fake {
 
     pub fn view(&self, id: &str) -> Result<Value, String> {
         let unreadable = self.unreadable.borrow().clone();
+        let unreadable_types = self.unreadable_types.borrow().clone();
         self.k
             .borrow()
             .objects
@@ -631,6 +655,7 @@ impl Fake {
                     l.retain(|x| !unreadable.contains(x));
                 }
                 o.refs.retain(|_, l| !l.is_empty());
+                o.parts.retain(|t, _| !unreadable_types.contains(t));
                 object_view(id, &o)
             })
             .ok_or_else(|| {
@@ -2254,6 +2279,9 @@ impl Host for Fake {
         let who = self.who();
         if who != CARRIER && self.hidden.borrow().contains(id) {
             return Ok(false);
+        }
+        if art == "freeze" {
+            return Ok(self.may_freeze_whole(&who, id));
         }
         Ok(self.allowed_at(&who, id, art))
     }

@@ -669,14 +669,16 @@ parameter `max`) and reads on only while 6 seconds have not passed since it star
 wait for the next run. Only mailings whose listed form shows work are visited: one that is
 sending or stopped (its campaign is read at `mail`, one query), a closed one that is confirmed or whose task is not in step, a checked one (the
 fingerprint of its inputs is read on the visit), and any other not approved whose task is not in
-step. A confirmed mailing that cannot be frozen (a failure of the kernel or open work of another
-module hangs on it, filter `freezable`; or it carries a type the carrier may not freeze) is
-skipped and counted, so that the others go on, and tried again in the next run. The kernel asks
-`freeze` on every type an object carries itself (not on the types a type requires, nor on its
-parts); the profile `keeper` gives it on `massmail:Mailing`, `massmail:RecipientList`,
-`massmail:Prepared`, `massmail:Approved` and `massmail:Closed`, and the module asks for each type
-before it freezes, since a refused freeze would abort the whole run. A type of another module
-left on a closed mailing (a closed task, say) keeps it unfrozen. A call
+step. A refused freeze would abort the whole run, so before it freezes a confirmed mailing the
+module asks the kernel whether the carrier may freeze the whole object (`may` with `freeze`).
+The kernel answers as the freeze itself checks: nothing that is never frozen on the mailing or
+one of its parts (a failure of the kernel, open work of another module), no block, and `freeze`
+on every type the mailing carries itself, also one the carrier cannot read (not on the types a
+type requires, nor on its parts). The profile `keeper` gives `freeze` on `massmail:Mailing`,
+`massmail:RecipientList`, `massmail:Prepared`, `massmail:Approved` and `massmail:Closed`. A
+mailing the kernel says no for is skipped and counted in `unfreezable`, the others go on, and it
+is asked again in the next run; a type of another module left on it (a closed task, say) keeps
+it unfrozen until that type is gone. A call
 that fails aborts the whole order, so `mail` is asked about a campaign only after the other work
 of a run, only in a run that wrote nothing else and before its 6 seconds are up, with at most
 three calls per run (every call counts, one answered with `allowed: false` too), and no more once a
@@ -732,7 +734,7 @@ are written for this: a hook on a type lets an update pass that does not write t
 | `readyToHandOver` | `massmail:HandOver` | Approved mailings whose mails wait for their order: `stepHandOver` |
 | `readyToCancel` | `massmail:Stopping` | Stops with `final`: `stepCancel` |
 | `ownTasks` | `tasks:Task` | Tasks with a role of this module (`massmail:approver`, `massmail:author`) |
-| `freezable` | `massmail:Closed` | Confirmed closed mailings that nothing keeps from freezing: `watch` |
+| `freezable` | `massmail:Closed` | Confirmed closed mailings that no failure or open work keeps from freezing (`watch` asks the kernel per mailing instead) |
 
 The first four are the work of the operations drone, one per kind of work. When the drone locks
 from them, the kernel leaves out objects that wait for a retry or failed for good.

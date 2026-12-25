@@ -59,8 +59,11 @@ this version) fails for a mailbox the carrier has no rights for, and with it the
   profile now gives `freeze` on these three types in the module's room (beside
   `massmail:Mailing` and `massmail:RecipientList`), which also lets the upgrade freeze the
   finished mailings of an older version it closes. Before it freezes a mailing, `watch` now asks
-  the kernel whether the carrier may freeze each of its types; a mailing it may not freeze is
-  counted in `unfreezable` and tried again in the next run, and the others go on.
+  the kernel whether the carrier may freeze the whole mailing (`may` with `freeze`, which the
+  kernel answers as the freeze checks it: no block, nothing that is never frozen on it or its
+  parts, and `freeze` on every type it carries, also one the carrier cannot read). A mailing the
+  kernel says no for is counted in `unfreezable` and asked again in the next run; the others go
+  on. `watch` no longer reads the filter `freezable` for this.
 
 ### Changed
 
@@ -73,9 +76,10 @@ this version) fails for a mailbox the carrier has no rights for, and with it the
 ### Tests
 
 - The test double of the kernel asks `freeze` on every type of an object it freezes, and gives
-  the carrier `freeze` only on the types the profile `keeper` names. New tests: the carrier may
-  freeze every type a closed mailing carries; a mailing with a type the carrier may not freeze
-  is skipped and the others are frozen; the upgrade freezes a finished mailing of an older
+  the carrier `freeze` only on the types the profile `keeper` names; `may` with `freeze` answers
+  for the whole object as the kernel does, and types can be hidden from every view. New tests: the carrier may
+  freeze every type a closed mailing carries; a mailing with a type the carrier may not freeze,
+  also one it cannot read, is skipped and the others are frozen; the upgrade freezes a finished mailing of an older
   version; the list is frozen at the approval.
 - The test double of the kernel keeps the marker `tasks:Open` as `tasks` does (attached while a
   task is open or has a role, taken off with the task, `tasks:Escalation` too), gives the carrier

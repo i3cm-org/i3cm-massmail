@@ -29,8 +29,9 @@
 //! More than [`MAX_LISTED`] open mailings of one kind are an error (`massmail.too_many_open`), not
 //! an empty
 //! list. Only mailings that may have work are visited ([`wants_visit`], decided from the listed
-//! view). A confirmed mailing that cannot be frozen (a failure or open work of another module on
-//! it, filter `freezable`) is skipped and counted as `unfreezable`. A call that fails aborts the
+//! view). A confirmed mailing the carrier may not freeze (`may` with `freeze` on the whole
+//! object: a failure or open work of another module on it, a block, a type the carrier holds no
+//! `freeze` on) is skipped and counted as `unfreezable`. A call that fails aborts the
 //! whole order, so `mail` is asked about a campaign only after the other work, only in a run
 //! that wrote nothing else and within [`BUDGET_MS`], at most [`MAX_PROBES`] calls and no more once
 //! one mailing was ended on its answer; the others wait for the next run. `mail` 0.16.1 and later
@@ -255,63 +256,6 @@ fn wants_visit(view: &Value) -> bool {
     }
 }
 
-/// The types an object carries itself, from its view: `types` (names, or `{type, implied}` with
-/// the types other types require marked `implied`), else the types of its parts.
-pub(crate) fn explicit_types(view: &Value) -> Vec<String> {
-    let listed: Vec<String> = view
-        .get("types")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|t| match t {
-            Value::String(s) => Some(s.clone()),
-            Value::Object(o) if o.get("implied") != Some(&json!(true)) => {
-                o.get("type").and_then(Value::as_str).map(String::from)
-            }
-            _ => None,
-        })
-        .collect();
-    if !listed.is_empty() || view.get("types").is_some() {
-        return listed;
-    }
-    view.get("parts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p.get("type").and_then(Value::as_str).map(String::from))
-        .collect()
-}
-
-/// Whether the carrier may freeze an object: the kernel asks `freeze` on every type it carries
-/// itself.
-fn may_freeze(host: &dyn Host, view: &Value) -> Result<bool, String> {
-    let id = id_of(view);
-    for t in explicit_types(view) {
-        if !host.may(&id, &format!("freeze@{t}"))? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// The confirmed closed mailings nothing keeps from freezing (filter `freezable`).
-fn freezable(host: &dyn Host) -> Result<std::collections::BTreeSet<String>, String> {
-    let mut out = std::collections::BTreeSet::new();
-    let mut after: Option<String> = None;
-    loop {
-        let mut f = json!({ "where": "@massmail:freezable", "limit": 200 });
-        if let Some(a) = &after {
-            f["after"] = json!(a);
-        }
-        let (list, next) = items(&host.query_as_system(CLOSED, &f)?);
-        out.extend(list.iter().map(id_of));
-        match next {
-            Some(nx) if !list.is_empty() && out.len() <= MAX_LISTED => after = Some(nx),
-            _ => return Ok(out),
-        }
-    }
-}
-
 /// `watch {}`: the schedule; only the module's carrier runs it (`massmail.module_only`).
 pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if !host.is_system()? {
@@ -333,7 +277,6 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // set ending (`ending`) and closed at once with reason `ended` (`ended_now`, also in `closed`)
     let (mut ending, mut ended_now) = (0u64, 0u64);
     let mut unfreezable = 0u64;
-    let mut can_freeze: Option<std::collections::BTreeSet<String>> = None;
     // sending and stopped mailings whose campaign the carrier did not find
     let mut unseen = Vec::new();
     for (_, id) in &found {
@@ -387,16 +330,12 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
                         tasks += 1;
                         continue;
                     }
-                    if can_freeze.is_none() {
-                        can_freeze = Some(freezable(host)?);
-                    }
-                    // something of another kind on it (a failure, open work of another module)
-                    // keeps it from freezing: skipped, so that the others go on
-                    // and so does a type the carrier may not freeze: a failing freeze would abort the
-                    // whole run, so the rights are asked first
-                    if !can_freeze.as_ref().is_some_and(|f| f.contains(id))
-                        || !may_freeze(host, &view)?
-                    {
+                    // a refused freeze would abort the whole run, so the kernel is asked first, for
+                    // the whole object as the freeze checks it: something that is never frozen on
+                    // it or a part (a failure, open work of another module), a block, or a type it
+                    // carries that the carrier may not freeze (also one it cannot read). Such a
+                    // mailing is skipped, so that the others go on, and asked again next run
+                    if !host.may(id, "freeze")? {
                         unfreezable += 1;
                         continue;
                     }

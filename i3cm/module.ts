@@ -107,7 +107,8 @@ export const carriers: CarrierDef[] = [ { name: "system", profiles: ["keeper"] }
  * (preparations without an error of their list), `readyToDiscard`, `readyToHandOver` and
  * `readyToCancel` (stops with `final`). `ownTasks`: tasks with a role of this module.
  * `freezable`: confirmed closed mailings that nothing keeps from freezing (no failure or open
- * work of any module on them), for the schedule `watch`.
+ * work of any module on them); the schedule `watch` asks the kernel per mailing instead, which
+ * also counts blocks and rights.
  */
 export const filters: Record<string, FilterDef> = {
   readyToPrepare: { type: "massmail:Preparing", where: "listError.empty()" },

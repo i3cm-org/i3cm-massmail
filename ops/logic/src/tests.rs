@@ -5114,7 +5114,12 @@ fn the_carrier_may_freeze_every_type_a_closed_mailing_carries() {
     let h = Fake::new();
     let id = closed_mailing(&h);
     h.run("confirmClose", &json!({ "id": id })).unwrap();
-    let types = crate::watch::explicit_types(&h.view(&id).unwrap());
+    let types: Vec<String> = h.view(&id).unwrap()["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().unwrap().to_string())
+        .collect();
     for t in [MAILING, PREPARED, APPROVED, CLOSED] {
         assert!(types.iter().any(|x| x == t), "{t}: {types:?}");
     }
@@ -5211,4 +5216,33 @@ fn the_list_is_frozen_at_the_approval() {
     approve(&h, &id, 2).unwrap();
     assert!(h.view(&list).unwrap()["frozen"] == json!(true));
     assert!(h.carries(&id, APPROVED));
+}
+
+#[test]
+fn a_type_the_carrier_cannot_read_keeps_the_mailing_unfrozen_and_watch_goes_on() {
+    let h = Fake::new();
+    let stuck = closed_mailing(&h);
+    let fine = closed_mailing(&h);
+    for id in [&stuck, &fine] {
+        h.run("confirmClose", &json!({ "id": id })).unwrap();
+    }
+    // a type of another module the carrier can neither read nor freeze: the view does not show
+    // it, the kernel asks `freeze` on it all the same
+    h.edit(&stuck, |o| {
+        o.parts.insert("other:Secret".into(), Map::new());
+    });
+    h.unreadable_types
+        .borrow_mut()
+        .insert("other:Secret".into());
+    assert!(
+        !h.view(&stuck).unwrap()["types"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("other:Secret"))
+    );
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["frozen"], 1);
+    assert_eq!(r["unfreezable"], 1);
+    assert!(h.view(&fine).unwrap()["frozen"] == json!(true));
+    assert!(h.view(&stuck).unwrap()["frozen"] == json!(false));
 }
