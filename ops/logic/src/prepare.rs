@@ -2,8 +2,8 @@
 //!
 //! **Taking in** (`acceptList`): the list becomes an object of its own (`massmail:RecipientList`,
 //! in the room of the mailing, with the reading options in `options`), the mailing's `list` points
-//! to it, the list it pointed to before is deleted when nothing else points to it (a dry run of
-//! the deletion as the carrier says so, see [`crate::references`]), and the module
+//! to it, the list it pointed to before is deleted when nothing else points to it (the kernel,
+//! asked as the carrier, says so, see [`crate::references`]), and the module
 //! attaches `massmail:Preparing`. Only what the caller can mend is refused (rights, state, form);
 //! the content is read by the preparation. A list of at most [`SHORT_ROWS`] rows and
 //! [`SHORT_BYTES`] is prepared within the call.
@@ -682,7 +682,7 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
 
 /// The deletes of the older lists of a mailing once another one is linked: its lists (by
 /// `mailingId`, and `also`, the one it pointed to before) but those in `keep`, not frozen, that
-/// nothing else live points to (a dry run of the deletion as the carrier says so).
+/// nothing else live points to (the kernel, asked as the carrier, says so).
 pub(crate) fn older_lists(
     host: &dyn Host,
     mailing: &str,

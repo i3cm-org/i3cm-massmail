@@ -491,7 +491,7 @@ pub fn on_stopping(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// `onDeleted` (after `delete` of a mailing): an approval of it that is not frozen loses its link
 /// to the mailing (it stays as a record with `mailingId`; a reference of the module's own, which
 /// would hold the mailing), and its lists (the one linked and older ones) and its progress object
-/// go with it, each one only when nothing else live points to it (a dry run as the carrier says
+/// go with it, each one only when nothing else live points to it (the kernel, asked as the carrier, says
 /// so); one still pointed to stays, and that is no error.
 pub fn on_deleted(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if op_kind(params) != "delete" {

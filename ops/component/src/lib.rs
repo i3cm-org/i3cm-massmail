@@ -1,8 +1,8 @@
 //! The massmail module's code as a WebAssembly component (world `i3cm:module`): dispatches
 //! operations and hooks by name to `massmail-logic` (`massmail_logic::operation`), with the
 //! kernel's connection as host. The carrier is `massmail:system`. An unknown operation name gives
-//! `massmail.unknown_operation`; parameters that are not JSON count as none. A dry run (asking
-//! whether a deletion would pass) is an order of the carrier with `dryRun: true`.
+//! `massmail.unknown_operation`; parameters that are not JSON count as none. What would hold an
+//! object before it is deleted is asked through the kernel's `blockers` (not offered yet).
 
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 
@@ -41,10 +41,16 @@ impl massmail_logic::Host for Kernel<'_> {
         parse(self.system()?.order(&ops.to_string())?)
     }
 
-    /// An order with `dryRun: true`: the kernel runs it and writes nothing.
-    fn dry_run_as_system(&self, ops: &Value) -> Result<Value, String> {
-        let order = json!({ "ops": ops, "dryRun": true });
-        parse(self.system()?.order(&order.to_string())?)
+    /// Waiting for the kernel's host function `blockers(ids)` (read only, as the carrier): until
+    /// the WIT offers it, every question fails with `massmail.kernel_lacks_blockers`, so the module
+    /// deletes nothing it could not ask about. With the function this becomes
+    /// `parse(self.system()?.blockers(&serde_json::to_string(ids)?)?)`.
+    fn blockers_as_system(&self, ids: &[String]) -> Result<Value, String> {
+        Err(massmail_logic::error(
+            massmail_logic::references::LACKS_BLOCKERS,
+            "the kernel cannot tell what holds an object before it is deleted",
+            json!({ "count": ids.len(), "hint": "install a kernel with the host function blockers" }),
+        ))
     }
 
     fn get_as_system(&self, id: &str) -> Result<Value, String> {

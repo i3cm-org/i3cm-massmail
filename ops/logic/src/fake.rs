@@ -40,12 +40,12 @@
 //! - **References protect their target** (as the kernel that protects referenced objects): a
 //!   delete leaves the references pointing to what it deleted; at the end of a job, a live
 //!   reference from an object that is not frozen to anything the job deleted refuses the whole job
-//!   (`object.referenced`, `{references: [{object, field, target}], total, more_hidden}`, at most
-//!   100 named; a reference from an object in [`Fake::unreadable`] only sets `more_hidden`). Then
-//!   the references to deleted objects are dropped. The parts of a whole (`massmail:Row`,
-//!   `massmail:Delivery`, `massmail:Asset` of a mailing) go with it. [`Host::dry_run_as_system`]
-//!   applies the operations as the carrier, hooks included, checks the references to what they
-//!   deleted the same way, and undoes everything; its refusal fails nothing else. When `mail`
+//!   (`object.referenced`, `{blockers: [{object, type, field, target}], total, more_hidden}`, at
+//!   most 100 named; a reference from an object in [`Fake::unreadable`] only sets `more_hidden`).
+//!   Then the references to deleted objects are dropped. The parts of a whole (`massmail:Row`,
+//!   `massmail:Delivery`, `massmail:Asset` of a mailing) go with it. [`Host::blockers_as_system`]
+//!   answers the same for objects as if they were deleted now (with their parts), read only and
+//!   without hooks ([`Fake::blind_blockers`] makes it see nothing). When `mail`
 //!   deletes a campaign it first drops the link of its unfrozen mails to it (its own reference).
 //! - **mail, campaigns:** `pauseCampaign`, `resumeCampaign` (also of a cancelled campaign),
 //!   `cancelCampaign` (marks the campaign `cancelled`, created when there is none, then in
@@ -235,12 +235,17 @@ pub(crate) struct Fake {
     /// Campaigns (mailing ids) every call of `mail` for which fails (`lock.held`), as when the
     /// mailbox the mails name is gone.
     pub failing_campaigns: RefCell<BTreeSet<String>>,
-    /// Objects deleted in the running job (or dry run).
+    /// Objects deleted in the running job.
     deleted: RefCell<BTreeSet<String>>,
     /// Jobs running (0 or 1).
     in_job: RefCell<usize>,
-    /// Every dry run: its operations.
-    pub dry_runs: RefCell<Vec<Value>>,
+    /// Every question `blockers`: its ids.
+    pub blocker_questions: RefCell<Vec<Vec<String>>>,
+    /// `blockers` answers that nothing holds anything (as when a reference is made between the
+    /// question and the delete).
+    pub blind_blockers: RefCell<bool>,
+    /// `blockers` fails as the component does until the kernel offers it.
+    pub no_blockers: RefCell<bool>,
 }
 
 pub(crate) fn kerr(id: &str, status: u16, description: &str, params: Value) -> String {
@@ -259,7 +264,7 @@ fn back_end(reference: &str) -> String {
         "tasks:Task.assignees" => "assignedTasks",
         "mail:Mail.campaignRef" => "mails",
         "massmail:Row.mailing" => "rowsWithoutMail",
-        crate::references::CLONED_FROM => "clones",
+        "base:clonedFrom" => "clones",
         _ => "back",
     }
     .to_string()
@@ -447,7 +452,9 @@ impl Fake {
             composed: RefCell::new(false),
             deleted: RefCell::new(BTreeSet::new()),
             in_job: RefCell::new(0),
-            dry_runs: RefCell::new(vec![]),
+            blocker_questions: RefCell::new(vec![]),
+            blind_blockers: RefCell::new(false),
+            no_blockers: RefCell::new(false),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -727,44 +734,58 @@ impl Fake {
         r
     }
 
-    /// `object.referenced` when a live reference from an object that is not frozen points to one
-    /// of `targets` (deleted, so no longer there).
-    fn referenced(&self, targets: &BTreeSet<String>) -> Result<(), String> {
-        if targets.is_empty() {
-            return Ok(());
-        }
+    /// The references from live objects that are not frozen and not in `set` to anything in
+    /// `set`: `{blockers: [{object, type, field, target}], total, more_hidden}` (at most 100; a
+    /// holder in [`Fake::unreadable`] only sets `more_hidden`).
+    fn holders(&self, set: &BTreeSet<String>) -> Value {
         let unreadable = self.unreadable.borrow();
         let k = self.k.borrow();
         let (mut shown, mut hidden) = (Vec::new(), false);
         for (holder, o) in &k.objects {
-            if o.frozen {
+            if o.frozen || set.contains(holder) {
                 continue;
             }
+            let t = o.parts.keys().next().cloned().unwrap_or_default();
             for (end, l) in &o.refs {
                 if BACK_ENDS.contains(&end.as_str()) {
                     continue;
                 }
-                for t in l {
-                    if targets.contains(t) && !k.objects.contains_key(t) {
-                        if unreadable.contains(holder) {
-                            hidden = true;
-                        } else {
-                            shown.push(json!({ "object": holder, "field": end, "target": t }));
-                        }
+                for x in l.iter().filter(|x| set.contains(*x)) {
+                    if unreadable.contains(holder) {
+                        hidden = true;
+                    } else {
+                        shown.push(
+                            json!({ "object": holder, "type": t, "field": end, "target": x }),
+                        );
                     }
                 }
             }
         }
-        if shown.is_empty() && !hidden {
-            return Ok(());
-        }
         let total = shown.len();
         shown.truncate(100);
+        json!({ "blockers": shown, "total": total, "more_hidden": hidden })
+    }
+
+    /// `object.referenced` when a live reference from an object that is not frozen points to one
+    /// of `targets` (deleted, so no longer there).
+    fn referenced(&self, targets: &BTreeSet<String>) -> Result<(), String> {
+        let gone: BTreeSet<String> = targets
+            .iter()
+            .filter(|t| !self.exists(t))
+            .cloned()
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let b = self.holders(&gone);
+        if b["total"] == json!(0) && b["more_hidden"] != json!(true) {
+            return Ok(());
+        }
         Err(kerr(
             "object.referenced",
             409,
             "live references point to what would be deleted",
-            json!({ "references": shown, "total": total, "more_hidden": hidden }),
+            b,
         ))
     }
 
@@ -2237,29 +2258,23 @@ impl Host for Fake {
             .map_err(|e| self.fail(e))
     }
 
-    fn dry_run_as_system(&self, ops: &Value) -> Result<Value, String> {
-        self.dry_runs.borrow_mut().push(ops.clone());
-        let k = self.k.borrow().clone();
-        let changes = self.changes.borrow().clone();
-        let failure = self.failure.borrow().clone();
-        let deleted = self.deleted.borrow().clone();
-        *self.in_job.borrow_mut() += 1;
-        let r = self.with_ident(CARRIER, || self.apply(ops));
-        let new: BTreeSet<String> = self
-            .deleted
-            .borrow()
-            .difference(&deleted)
-            .cloned()
-            .collect();
-        let r = r
-            .and_then(|_| self.referenced(&new))
-            .map(|_| json!({ "dryRun": true }));
-        *self.in_job.borrow_mut() -= 1;
-        *self.k.borrow_mut() = k;
-        *self.changes.borrow_mut() = changes;
-        *self.failure.borrow_mut() = failure;
-        *self.deleted.borrow_mut() = deleted;
-        r
+    fn blockers_as_system(&self, ids: &[String]) -> Result<Value, String> {
+        self.blocker_questions.borrow_mut().push(ids.to_vec());
+        if *self.no_blockers.borrow() {
+            return Err(crate::error(
+                crate::references::LACKS_BLOCKERS,
+                "the kernel cannot tell what holds an object before it is deleted",
+                json!({ "count": ids.len() }),
+            ));
+        }
+        if *self.blind_blockers.borrow() {
+            return Ok(json!({ "blockers": [], "total": 0, "more_hidden": false }));
+        }
+        let mut set: BTreeSet<String> = ids.iter().cloned().collect();
+        for id in ids {
+            set.extend(self.whole_parts(id));
+        }
+        Ok(self.holders(&set))
     }
 
     fn get_as_system(&self, id: &str) -> Result<Value, String> {

@@ -27,7 +27,7 @@
 //!
 //! `massmail:Discarding` (by `discard` or directly) removes the prepared mails again and leads
 //! back to a draft, to a new preparation, or to deleting the mailing. Nothing is deleted while a
-//! live reference from outside points to it: the module asks first, by a dry run as the carrier
+//! live reference from outside points to it: the module asks the kernel first, as the carrier
 //! ([`references`]).
 //!
 //! Tasks for people (`tasks:Task`) are written by the object hook `syncTask` as the module's
@@ -161,10 +161,10 @@ pub trait Host {
     fn order(&self, ops: &Value) -> Result<Value, String>;
     /// Apply operations in the open order as the carrier `system`.
     fn order_as_system(&self, ops: &Value) -> Result<Value, String>;
-    /// A dry run of operations as the carrier `system`: the kernel runs them, hooks included, and
-    /// writes nothing. Answers as the order would, or names its refusal (see [`references`]); a
-    /// refusal of the dry run does not abort the open order.
-    fn dry_run_as_system(&self, ops: &Value) -> Result<Value, String>;
+    /// What would hold the objects `ids` if they were deleted now, read as the carrier `system`
+    /// (its rights; read only, no hooks, the open order untouched): `{blockers: [{object, type,
+    /// field, target}], total, more_hidden, transaction?}` (see [`references`]).
+    fn blockers_as_system(&self, ids: &[String]) -> Result<Value, String>;
     /// `get` as the carrier `system`.
     fn get_as_system(&self, id: &str) -> Result<Value, String>;
     /// `query` as the carrier `system`.
@@ -229,6 +229,7 @@ pub fn status(id: &str) -> u16 {
         | "massmail.not_closed"
         | "massmail.campaign_open"
         | "massmail.referenced"
+        | "massmail.kernel_lacks_blockers"
         | "massmail.too_many_mailboxes"
         | "massmail.key_taken"
         | "massmail.fingerprint_mismatch"

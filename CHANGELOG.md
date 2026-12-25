@@ -5,7 +5,9 @@
 Written for a kernel that protects referenced objects: it deletes nothing a live reference from
 outside points to (`object.referenced`), references from frozen objects excepted, and a clone's
 link `clonedFrom` to its source counts like any reference. The module asks before it deletes, by a
-dry run of the deletion as its carrier (an order with `dryRun: true`). Nothing of existing data
+question to the kernel as its carrier (the host function `blockers`, which only reads: what would
+hold these objects if they were deleted now). Until the kernel offers it, discarding fails with
+`massmail.kernel_lacks_blockers` and deletes nothing, and lists that would go are kept. Nothing of existing data
 is changed.
 
 ### Changed
@@ -15,15 +17,17 @@ is changed.
   rows without a mail, and with `then: "delete"` the mailing); `stepDiscard` asks again in its
   first step, for every portion of mails, and for the mailing before its campaign is deleted.
   With references in the way nothing is written: `discard` and the step answer
-  `massmail.referenced` (409) with `references` (`{object, field, target}`, at most 100), `total`
+  `massmail.referenced` (409) with `blockers` (`{object, type, field, target}`, at most 100), `total`
   and `moreHidden`. `discard` names only references the caller may read; a clone's reference
   carries `clone: true` and `mayUnlink`. The module never unlinks a reference of another module
-  or the origin of a clone; it is resolved there, and then tried again.
+  or the origin of a clone; it is resolved there, and then tried again. A reference made between
+  the question and the delete is refused by the kernel at the end of the order, and the step is
+  undone.
 - **`discard` takes `probe: true`**: it writes nothing and answers `{mailing, probe: true,
-  allowed, references, total, moreHidden}`.
+  allowed, blockers, total, moreHidden}`.
 - **Lists go only when nothing else points to them.** When a list is replaced (by `acceptList`
   or linked directly) the older lists of the mailing are deleted, and when a mailing is deleted
-  its lists and progress object go with it, each only when a dry run says nothing else live points
+  its lists and progress object go with it, each only when the kernel says nothing else live points
   to it; one still pointed to stays, and that is no error. Before, only other mailings were
   looked at.
 - **An approval does not hold its deleted mailing.** When a mailing is deleted, an approval of it

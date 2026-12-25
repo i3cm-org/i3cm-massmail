@@ -4839,8 +4839,8 @@ fn discard_is_refused_while_a_live_reference_points_to_a_mail_and_writes_nothing
     assert_eq!(p["probe"], json!(true));
     assert_eq!(p["allowed"], json!(false));
     assert_eq!(
-        p["references"],
-        json!([{ "object": "doc1", "field": "source", "target": held }])
+        p["blockers"],
+        json!([{ "object": "doc1", "type": "dms:Document", "field": "source", "target": held }])
     );
     assert_eq!(p["total"], json!(1));
     assert_eq!(p["moreHidden"], json!(false));
@@ -4849,7 +4849,7 @@ fn discard_is_refused_while_a_live_reference_points_to_a_mail_and_writes_nothing
         .run("discard", &json!({ "id": id, "then": "draft" }))
         .unwrap_err();
     assert_eq!(err_id(&e), "massmail.referenced");
-    assert_eq!(err_params(&e)["references"][0]["target"], json!(held));
+    assert_eq!(err_params(&e)["blockers"][0]["target"], json!(held));
     assert!(serde_json::from_str::<Value>(&e).unwrap()["status"] == json!(409));
     // nothing written, nothing cancelled, nothing deleted
     assert!(!h.carries(&id, DISCARDING));
@@ -4870,7 +4870,7 @@ fn discard_is_refused_while_a_live_reference_points_to_a_mail_and_writes_nothing
         )
         .unwrap();
     assert_eq!(p["allowed"], json!(true));
-    assert_eq!(p["references"], json!([]));
+    assert_eq!(p["blockers"], json!([]));
     h.run("discard", &json!({ "id": id, "then": "draft" }))
         .unwrap();
     discard_steps(&h, &id);
@@ -4891,7 +4891,7 @@ fn references_the_caller_cannot_read_are_only_counted_as_hidden() {
         .unwrap_err();
     assert_eq!(err_id(&e), "massmail.referenced");
     let p = err_params(&e);
-    assert_eq!(p["references"], json!([]));
+    assert_eq!(p["blockers"], json!([]));
     assert_eq!(p["moreHidden"], json!(true));
     // one the carrier reads and the caller does not: not named to the caller
     let h = Fake::new();
@@ -4902,7 +4902,7 @@ fn references_the_caller_cannot_read_are_only_counted_as_hidden() {
         .run("discard", &json!({ "id": id, "then": "draft" }))
         .unwrap_err();
     let p = err_params(&e);
-    assert_eq!(p["references"], json!([]));
+    assert_eq!(p["blockers"], json!([]));
     assert_eq!(p["total"], json!(0));
     assert_eq!(p["moreHidden"], json!(true));
     assert!(!h.carries(&id, DISCARDING));
@@ -4920,7 +4920,7 @@ fn a_reference_made_after_discard_began_fails_the_step_and_deletes_nothing_of_it
     h.calls.borrow_mut().clear();
     let e = discard_step(&h, &id).unwrap_err();
     assert_eq!(err_id(&e), "massmail.referenced");
-    assert_eq!(err_params(&e)["references"][0]["object"], json!("doc1"));
+    assert_eq!(err_params(&e)["blockers"][0]["object"], json!("doc1"));
     assert!(h.calls_of("mail:cancelCampaign").is_empty());
     assert_eq!(h.attrs(&id, DISCARDING)["phase"], json!("cancel"));
     assert_eq!(recipients_of(&h, &id).len(), 30);
@@ -4933,7 +4933,7 @@ fn a_reference_made_after_discard_began_fails_the_step_and_deletes_nothing_of_it
     foreign_reference(&h, "doc2", &left[4]);
     let e = discard_step(&h, &id).unwrap_err();
     assert_eq!(err_id(&e), "massmail.referenced");
-    assert_eq!(err_params(&e)["references"][0]["target"], json!(left[4]));
+    assert_eq!(err_params(&e)["blockers"][0]["target"], json!(left[4]));
     // nothing of the portion deleted, the phase as it was
     assert_eq!(recipients_of(&h, &id), left);
     assert_eq!(h.attrs(&id, DISCARDING)["phase"], json!("mails"));
@@ -4963,7 +4963,7 @@ fn deleting_waits_for_a_reference_to_the_mailing_and_keeps_its_campaign_meanwhil
         )
         .unwrap();
     assert_eq!(p["allowed"], json!(false));
-    assert_eq!(p["references"][0]["target"], json!(id));
+    assert_eq!(p["blockers"][0]["target"], json!(id));
     unlink_source(&h, "doc0");
     h.run("discard", &json!({ "id": id, "then": "delete" }))
         .unwrap();
@@ -5003,8 +5003,8 @@ fn an_open_clone_keeps_its_source_until_its_origin_is_unlinked_at_the_clone() {
         .unwrap();
     assert_eq!(p["allowed"], json!(false));
     assert_eq!(
-        p["references"],
-        json!([{ "object": "cl1", "field": "clonedFrom", "target": id, "clone": true, "mayUnlink": true }])
+        p["blockers"],
+        json!([{ "object": "cl1", "type": MAILING, "field": "clonedFrom", "target": id, "clone": true, "mayUnlink": true }])
     );
     // who may not write the clone is told so
     h.deny_at("acct-author", "cl1", "write");
@@ -5012,7 +5012,7 @@ fn an_open_clone_keeps_its_source_until_its_origin_is_unlinked_at_the_clone() {
         .run("discard", &json!({ "id": id, "then": "delete" }))
         .unwrap_err();
     assert_eq!(err_id(&e), "massmail.referenced");
-    assert_eq!(err_params(&e)["references"][0]["mayUnlink"], json!(false));
+    assert_eq!(err_params(&e)["blockers"][0]["mayUnlink"], json!(false));
     // the module never unlinks the origin itself
     assert_eq!(
         refs(&h.view("cl1").unwrap(), "clonedFrom"),
@@ -5028,7 +5028,7 @@ fn an_open_clone_keeps_its_source_until_its_origin_is_unlinked_at_the_clone() {
         .client_order(json!([{ "op": "delete", "id": id }]))
         .unwrap_err();
     assert_eq!(err_id(&e), "object.referenced");
-    assert_eq!(err_params(&e)["references"][0]["object"], json!("cl1"));
+    assert_eq!(err_params(&e)["blockers"][0]["object"], json!("cl1"));
     assert!(h.exists(&id));
     assert_eq!(h.of_type(LIST).len(), 1);
     // the origin unlinked at the clone, the source goes and the clone stays
@@ -5193,8 +5193,8 @@ fn the_kernel_refuses_a_delete_a_live_reference_holds_and_undoes_the_whole_order
         .unwrap_err();
     assert_eq!(err_id(&e), "object.referenced");
     assert_eq!(
-        err_params(&e)["references"],
-        json!([{ "object": "doc1", "field": "source", "target": id }])
+        err_params(&e)["blockers"],
+        json!([{ "object": "doc1", "type": "dms:Document", "field": "source", "target": id }])
     );
     // the list the hook deleted with it is back
     assert!(h.exists(&id) && h.exists("l9"));
@@ -5227,46 +5227,84 @@ fn a_row_left_out_names_its_reason_as_text_and_points_only_to_its_mailing() {
 }
 
 #[test]
-fn a_probe_reads_a_refusal_in_every_form_the_kernel_may_give() {
-    use crate::references::{is_clone_field, refusal};
-    assert!(is_clone_field("base:clonedFrom"));
-    assert!(is_clone_field("clonedFrom"));
-    assert!(is_clone_field("massmail:Mailing.clonedFrom"));
-    assert!(!is_clone_field("source"));
-    // passed: nothing in the way
-    assert!(refusal(Ok(json!({ "dryRun": true }))).unwrap().is_empty());
-    // the refusal as an error
-    let e = json!({ "error_id": "object.referenced", "status": 409, "params": {
-        "references": [{ "object": "d1", "field": "dms:Note.about", "target": "m1" }], "total": 3, "more_hidden": true } });
-    let b = refusal(Err(e.to_string())).unwrap();
+fn the_answer_of_the_kernel_is_read_by_its_names() {
+    use crate::references::{SHOWN, read};
+    // nothing in the way
+    assert!(read(&json!({ "blockers": [], "total": 0, "more_hidden": false })).is_empty());
+    // a clone's link, a hidden rest, an open transaction
+    let b = read(&json!({ "blockers": [
+        { "object": "c1", "type": MAILING, "field": "clonedFrom", "target": "m1" },
+        { "object": "d1", "type": "dms:Note", "field": "about", "target": "m1", "transaction": "tx1" }
+    ], "total": 2, "more_hidden": true, "transaction": "tx1" }));
     assert_eq!(
-        b.references,
-        vec![json!({ "object": "d1", "field": "dms:Note.about", "target": "m1" })]
+        b.blockers,
+        vec![
+            json!({ "object": "c1", "type": MAILING, "field": "clonedFrom", "target": "m1", "clone": true }),
+            json!({ "object": "d1", "type": "dms:Note", "field": "about", "target": "m1", "transaction": "tx1" }),
+        ]
     );
-    assert_eq!((b.total, b.more_hidden), (3, true));
-    // the refusal as the answer of the dry run, in the other spelling
-    let b = refusal(Ok(json!({ "dryRun": true, "refused": { "error_id": "object.referenced", "params": {
-        "blockers": [{ "from": "c1", "end": "base:clonedFrom", "to": "m1" }], "moreHidden": false } } })))
-    .unwrap();
-    assert_eq!(
-        b.references,
-        vec![json!({ "object": "c1", "field": "base:clonedFrom", "target": "m1", "clone": true })]
-    );
-    assert_eq!((b.total, b.more_hidden), (1, false));
-    // naming none still refuses: all are hidden
-    let e = json!({ "error_id": "object.referenced", "params": {} });
-    let b = refusal(Err(e.to_string())).unwrap();
-    assert!(b.more_hidden && !b.is_empty());
-    // any other error is passed on
-    let e = json!({ "error_id": "lock.held", "params": {} }).to_string();
-    assert_eq!(refusal(Err(e.clone())).unwrap_err(), e);
-    // at most as many references as the kernel names
+    assert_eq!((b.total, b.more_hidden), (2, true));
+    assert_eq!(b.to_value()["transaction"], json!("tx1"));
+    // all hidden: still in the way
+    let b = read(&json!({ "blockers": [], "total": 0, "more_hidden": true }));
+    assert!(!b.is_empty());
+    // the approval's link to its mailing is the module's own: unlinked by its hook, not in the way
+    let b = read(&json!({ "blockers": [
+        { "object": "a1", "type": APPROVAL, "field": "mailing", "target": "m1" }
+    ], "total": 1, "more_hidden": false }));
+    assert!(b.is_empty());
+    // at most as many as the kernel names
     let many: Vec<Value> = (0..150)
-        .map(|i| json!({ "object": format!("d{i}"), "field": "f", "target": "m" }))
+        .map(|i| json!({ "object": format!("d{i}"), "type": "dms:Note", "field": "f", "target": "m" }))
         .collect();
-    let e =
-        json!({ "error_id": "object.referenced", "params": { "references": many, "total": 150 } });
-    let b = refusal(Err(e.to_string())).unwrap();
-    assert_eq!(b.references.len(), crate::references::SHOWN);
+    let b = read(&json!({ "blockers": many, "total": 150, "more_hidden": false }));
+    assert_eq!(b.blockers.len(), SHOWN);
     assert_eq!(b.total, 150);
+}
+
+#[test]
+fn a_reference_made_between_the_question_and_the_delete_undoes_the_step() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    let mails = recipients_of(&h, &id);
+    h.run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap();
+    // the question sees nothing, the reference is there when the step deletes
+    foreign_reference(&h, "doc1", &mails[0]);
+    *h.blind_blockers.borrow_mut() = true;
+    let e = discard_step(&h, &id).unwrap_err();
+    assert_eq!(err_id(&e), "object.referenced");
+    assert_eq!(err_params(&e)["blockers"][0]["object"], json!("doc1"));
+    // the kernel undid the whole step: the cancel, the phase, the mails
+    assert_eq!(recipients_of(&h, &id), mails);
+    assert_eq!(h.attrs(&id, DISCARDING)["phase"], json!("cancel"));
+    assert!(!h.blocker_questions.borrow().is_empty());
+    *h.blind_blockers.borrow_mut() = false;
+    unlink_source(&h, "doc1");
+    discard_steps(&h, &id);
+    assert!(recipients_of(&h, &id).is_empty());
+    assert_eq!(state_of(&h, &id), "draft");
+}
+
+#[test]
+fn without_the_kernels_question_nothing_is_discarded_and_lists_are_kept() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(30)).unwrap();
+    let first = h.of_type(LIST);
+    *h.no_blockers.borrow_mut() = true;
+    // a list replaced stays: the kernel cannot tell whether something holds it
+    h.client_order(json!([{ "op": "detach", "id": id, "type": PREPARING }]))
+        .unwrap();
+    accept(&h, &id, &list_of(30)).unwrap();
+    assert_eq!(h.of_type(LIST).len(), 2);
+    assert!(h.exists(&first[0]));
+    prepare_all(&h, &id);
+    let mails = recipients_of(&h, &id);
+    let e = h
+        .run("discard", &json!({ "id": id, "then": "delete" }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), crate::references::LACKS_BLOCKERS);
+    assert!(!h.carries(&id, DISCARDING));
+    assert_eq!(recipients_of(&h, &id), mails);
 }

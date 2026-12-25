@@ -31,8 +31,8 @@
 //! written.
 //!
 //! **Nothing is deleted while a live reference from outside points to it** (a link from a
-//! document to one of the mails, say, or a clone of the mailing). The module asks first, by a dry
-//! run as the carrier ([`crate::references`]): `discard` for everything it would delete (the mails
+//! document to one of the mails, say, or a clone of the mailing). The module asks the kernel
+//! first, as the carrier ([`crate::references`]): `discard` for everything it would delete (the mails
 //! of the campaign that are neither frozen nor sent, the rows without a mail, and with `then:
 //! "delete"` the mailing), the first step (`cancel`) once more for all of it, every step of
 //! `mails` for its portion, and the step that deletes the mailing for that. With references in
