@@ -318,7 +318,7 @@ refuses (`massmail.too_many_mailboxes`) before anything is written.
    done: `draft` leaves a draft, `prepare` attaches a new `Preparing` (when the mailing has a
    list), `delete` deletes the mailing; its list and its progress object go with it (hook
    `onDeleted`). A task the mailing still carries (someone else's, or the module's own when it
-   was not yet taken off) is detached in the same order first, see
+   was not yet taken off, or one without a role) is detached in the same order first, see
    [deleting objects that carry a task](#deleting-objects-that-carry-a-task).
 
 An error of `mail` in a step (`lock.held` or `version.changed` while the drone of `mail` holds the
@@ -594,17 +594,31 @@ The task is a notice, never a condition: no operation asks whether a task hangs.
 once escalated, `tasks:Escalation`) at every object with an open task, and the kernel asks
 `delete` on every type of an object it deletes, the marker included. The carrier holds no rights
 on these types. So whenever the module deletes, as the carrier, an object in its room that
-carries a `tasks:Task` (its own or anyone else's), it unlinks every end of the task and detaches
-it in the same order, before the `delete`; `tasks` then takes the marker and the record off
-itself. This holds for a mailing deleted by `discard` with `then: "delete"`, for the list and the
-progress object that go with a deleted mailing, for a list replaced by a new one, for a
-`massmail:Row` deleted by `unskip`, and for the rows of an older version deleted by the upgrade.
-Mails at `mail` lie in the rooms of their mailboxes, where the carrier writes no tasks; they are
-deleted as they are.
+carries a `tasks:Task` (its own, or one without a role, such as a person's), it unlinks every end
+of the task (each unlink names its reference, `tasks:Task.<end>`) and detaches it in the same
+order, before the `delete`; `tasks` then takes the marker and the record off itself. This holds
+for a mailing deleted by `discard` with `then: "delete"`, for the list and the progress object
+that go with a deleted mailing, for a list replaced by a new one, for a `massmail:Row` deleted by
+`discard` or `unskip`, and for the rows of an older version deleted by the upgrade.
+
+Limits:
+
+- A task with the role of another module (`<ns>:<name>`) is that module's: only its carrier may
+  detach it (`tasks.part_reserved`), so the module leaves it, and the delete fails with
+  `rights.denied`. A discarding step that would delete such an object fails and is tried again
+  until that module has taken its task off.
+- `tasks` takes only `tasks:Open` and `tasks:Escalation` off with the task. A task with a
+  deadline (`tasks:Deadline`) leaves it behind, and the carrier holds no rights on it: a mailing,
+  list or row with such a task is not deleted either (`rights.denied` on `tasks:Deadline`).
+- Mails at `mail` lie in the rooms of their mailboxes, where the carrier writes no tasks; they are
+  deleted as they are. An unsent mail that carries an open task (from another module, say)
+  cannot be deleted by `discard` or `unskip`: the step or the call fails with `rights.denied`
+  until the task is gone.
 
 An account that deletes a mailing itself (with an order `delete`) needs `delete` on the marker
-too while the mailing carries an open task, or detaches the task first; the module's profiles
-give no rights on the marker.
+too while the mailing carries an open task; the module's profiles give no rights on it, and only
+the module's carrier detaches the module's task (anyone else gets `tasks.part_reserved`). A
+mailing that carries the module's task is deleted through `discard` with `then: "delete"`.
 
 ### The hourly check (`watch`)
 

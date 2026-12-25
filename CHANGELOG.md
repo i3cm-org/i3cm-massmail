@@ -41,12 +41,16 @@ this version) fails for a mailbox the carrier has no rights for, and with it the
 - **Deleting an object that carries a task no longer fails.** With `tasks` 0.8, every object with
   an open task carries the marker `tasks:Open`, and the kernel asks `delete` on it as well; the
   carrier holds no rights on it, so the last step of `discard` with `then: "delete"` failed for
-  a mailing that still carried a task (someone else's, or the module's own not yet taken off),
-  and so did deleting its list and progress object. The module now unlinks every end of the task
-  and detaches it in the same order, before the `delete`; `tasks` takes the marker off itself.
-  The same holds for a list replaced by a new one, a row deleted by `unskip` and the rows of an
-  older version deleted by the upgrade. The task's ends unlinked now include `parent`, `series`
-  and `current` as well. The profiles stay as they were (no rights on `tasks:Open`).
+  a mailing that still carried a task (the module's own not yet taken off, or one without a
+  role), and so did deleting its list and progress object. The module now unlinks every end of
+  the task and detaches it in the same order, before the `delete`; `tasks` takes the marker off
+  itself. The same holds for a list replaced by a new one, a row deleted by `discard` or
+  `unskip` and the rows of an older version deleted by the upgrade. The task's ends unlinked now
+  include `parent`, `series` and `current` as well, and every unlink names its reference
+  (`tasks:Task.<end>`). The profiles stay as they were (no rights on `tasks:Open`). Not covered,
+  and documented: a task with the role of another module (only that module detaches it), a task
+  with a deadline (`tasks:Deadline` stays behind), and an unsent mail carrying an open task; the
+  delete still fails for those.
 
 ### Changed
 
@@ -60,12 +64,14 @@ this version) fails for a mailbox the carrier has no rights for, and with it the
 
 - The test double of the kernel keeps the marker `tasks:Open` as `tasks` does (attached while a
   task is open or has a role, taken off with the task, `tasks:Escalation` too), gives the carrier
-  no rights on either, and refuses to detach a task while any of its seven ends is linked. New
+  no rights on either, refuses to detach a task while any of its seven ends is linked, and lets
+  only the carrier of the module a task's role names detach it (`tasks.part_reserved`). New
   tests: deleting an object with a task as the carrier fails, and succeeds with the task
   detached first; `discard` with `then: "delete"` of a mailing with someone else's task (with
   assignees, an escalation target and a record of an escalation) and with the module's own task
   left by timing, its list and progress object carrying tasks too; a replaced list, a row taken in
-  again and an old row of the upgrade carrying a task.
+  again, a row deleted by `discard` and an old row of the upgrade carrying a task; a task with the
+  role of another module is left and the delete fails; a person cannot detach the module's task.
 - The test double of `mail` follows `mail` in `cancelCampaign`: a mail placed with an order
   keeps `sendStatus` `draft` (only its order goes and its send log says `withdrawn`), the orders
   are taken back also without a campaign, a cancelled campaign holds its mails back and may still

@@ -198,9 +198,17 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if phase == "mails" {
         let list = to_delete(host, &m, releasable > 0)?;
         if !list.is_empty() {
+            // a row that carries a task is deleted with the task detached first; a mail is
+            // deleted as it is (the carrier writes no tasks in the rooms of the mailboxes)
             let mut ops: Vec<Value> = list
                 .iter()
-                .map(|v| json!({ "op": "delete", "id": v }))
+                .flat_map(|v| {
+                    if has(v, ROW) {
+                        crate::task::delete_ops(v)
+                    } else {
+                        vec![json!({ "op": "delete", "id": id_of(v) })]
+                    }
+                })
                 .collect();
             ops.push(set_phase("mails"));
             let done = progress_done(host, &m.id)? + list.len() as u64;
@@ -321,7 +329,7 @@ fn attr_u64_v(v: &Value, k: &str) -> u64 {
 /// The next objects to delete: the mails of the mailing's campaign that are neither frozen nor
 /// sent, whatever mailbox they name (also a mail stored without its row; with `window`, only those
 /// not counted in the send window any more), then its rows without a mail, at most [`PORTION`].
-fn to_delete(host: &dyn Host, m: &Loaded, window: bool) -> Result<Vec<String>, String> {
+fn to_delete(host: &dyn Host, m: &Loaded, window: bool) -> Result<Vec<Value>, String> {
     let mut w = format!("campaign = '{}' and _frozen = false", m.id);
     if window {
         w.push_str(" and (inWindow.empty() or inWindow = false)");
@@ -344,7 +352,7 @@ fn to_delete(host: &dyn Host, m: &Loaded, window: bool) -> Result<Vec<String>, S
                         .as_deref()
                         != Some("sent")
                 })
-                .map(id_of),
+                .cloned(),
         );
         match next {
             Some(nx) if !list.is_empty() && mails.len() < PORTION && read < READ_MAX => {
@@ -358,11 +366,7 @@ fn to_delete(host: &dyn Host, m: &Loaded, window: bool) -> Result<Vec<String>, S
         return Ok(mails);
     }
     let f = json!({ "where": format!("mailingId = '{}'", m.id), "limit": PORTION });
-    Ok(items(&host.query_as_system(ROW, &f)?)
-        .0
-        .iter()
-        .map(id_of)
-        .collect())
+    Ok(items(&host.query_as_system(ROW, &f)?).0)
 }
 
 /// Mails a step reads at most to find those to delete.

@@ -58,7 +58,8 @@
 //! - **tasks:** one task per object (a second attach is `type.already_attached`), a status of
 //!   `open`, `done`, `cancelled`; a task with a `role` is never set `done` or `cancelled`
 //!   (`tasks.status_reserved`), and is not detached while an end of it is linked
-//!   (`reference.type_lost`). A task that is open or has a role carries the marker `tasks:Open`
+//!   (`reference.type_lost`); a task with the role of a module (`<ns>:<name>`, `ns` not `tasks`)
+//!   is detached only by that module's carrier (`tasks.part_reserved`). A task that is open or has a role carries the marker `tasks:Open`
 //!   ([`TASK_OPEN`]), kept after every order and every [`Fake::edit`] as `tasks` keeps it (without
 //!   hooks, the version unchanged); detaching `tasks:Task` takes the marker and the record
 //!   `tasks:Escalation` with it. The carrier holds no right on either (the profiles name none), so
@@ -1252,6 +1253,26 @@ impl Fake {
                         409,
                         "the type is not attached",
                         json!({ "id": id, "type": t }),
+                    ));
+                }
+                // as `tasks`: a task with the role of a module is detached only by that module's
+                // carrier
+                if t == crate::task::TASK
+                    && let Some(ns) = o
+                        .parts
+                        .get(&t)
+                        .and_then(|a| a.get("role"))
+                        .and_then(Value::as_str)
+                        .and_then(|r| r.split_once(':'))
+                        .map(|(ns, _)| ns.to_string())
+                        .filter(|ns| ns != "tasks")
+                    && self.who().split_once(':').map(|(m, _)| m) != Some(ns.as_str())
+                {
+                    return Err(kerr(
+                        "tasks.part_reserved",
+                        422,
+                        "the task part belongs to a module",
+                        json!({ "id": id, "modules": [ns] }),
                     ));
                 }
                 if t == crate::task::TASK

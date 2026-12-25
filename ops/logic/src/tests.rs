@@ -4797,11 +4797,11 @@ fn the_upgrade_on_a_probe_not_allowed_leaves_the_mailing_waiting_with_the_reason
 
 // ---------- deleting objects that carry a task ----------
 
-/// A task of someone else on `id`, as another module attaches it: assigned to `acct-other`, with
+/// A task of someone else on `id`, without a role (a person's): assigned to `acct-other`, with
 /// an escalation target and a record of an escalation.
 fn foreign_task(h: &Fake, id: &str) {
     h.edit(id, |o| {
-        let a = json!({ "subject": "call the printer", "role": "other:clerk", "status": "open" });
+        let a = json!({ "subject": "call the printer", "status": "open" });
         o.parts
             .insert(task::TASK.into(), a.as_object().cloned().unwrap());
         let e = json!({ "escalationAt": "2026-12-20T00:00:00Z", "escalationReason": "overdue" });
@@ -5031,4 +5031,78 @@ fn the_upgrade_deletes_old_rows_that_carry_a_task() {
     }
     assert!(h.of_type(DELIVERY).is_empty());
     assert!(h.carries("old2", PREPARING));
+}
+
+#[test]
+fn discarding_deletes_rows_that_carry_a_task() {
+    let h = Fake::new();
+    let id = prepared(&h, &skip_params(), SKIP_LIST);
+    let rows = rows_of(&h, &id);
+    assert!(!rows.is_empty());
+    foreign_task(&h, &rows[0]);
+    h.run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap();
+    h.as_("acct-drone");
+    while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    assert!(rows_of(&h, &id).is_empty());
+    assert!(h.of_type(task::TASK).is_empty());
+    assert_eq!(state_of(&h, &id), "draft");
+}
+
+#[test]
+fn a_task_with_the_role_of_another_module_is_left_and_the_delete_fails() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    h.edit(&id, |o| {
+        o.refs.remove("assignees");
+        let a = json!({ "subject": "call the printer", "role": "other:clerk", "status": "open" });
+        o.parts
+            .insert(task::TASK.into(), a.as_object().cloned().unwrap());
+    });
+    // only the other module's carrier detaches it; the module does not try
+    let e = h
+        .job(|| h.order_as_system(&json!([{ "op": "detach", "id": id, "type": task::TASK }])))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "tasks.part_reserved");
+    assert_eq!(
+        task::delete_ops(&h.get_as_system(&id).unwrap()),
+        vec![json!({ "op": "delete", "id": id })]
+    );
+    h.run("discard", &json!({ "id": id, "then": "delete" }))
+        .unwrap();
+    h.as_("acct-drone");
+    let e = loop {
+        match h.run("stepDiscard", &json!({ "id": id })) {
+            Ok(r) if r["more"] == json!(true) => {}
+            Ok(r) => panic!("the delete went through: {r}"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(err_id(&e), "rights.denied");
+    assert!(h.exists(&id));
+    assert!(h.carries(&id, task::TASK));
+}
+
+#[test]
+fn a_person_does_not_detach_the_modules_task() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    assert!(h.carries(&id, task::TASK));
+    h.as_("acct-author");
+    let e = h
+        .client_order(json!([{ "op": "detach", "id": id, "type": task::TASK }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "tasks.part_reserved");
+}
+
+#[test]
+fn the_ends_of_a_task_are_unlinked_by_their_reference() {
+    for op in task::delete_ops(&json!({ "id": "x", "types": [task::TASK] })) {
+        if op["op"] == json!("unlink") {
+            assert_eq!(
+                op["reference"],
+                json!(format!("{}.{}", task::TASK, op["end"].as_str().unwrap()))
+            );
+        }
+    }
 }

@@ -190,7 +190,7 @@ const TASK_ENDS: [&str; 7] = [
 pub(crate) fn detach_ops(id: &str) -> Vec<Value> {
     let mut ops: Vec<Value> = TASK_ENDS
         .iter()
-        .map(|e| json!({ "op": "unlink", "id": id, "end": e }))
+        .map(|e| json!({ "op": "unlink", "reference": format!("{TASK}.{e}"), "id": id, "end": e }))
         .collect();
     ops.push(json!({ "op": "detach", "id": id, "type": TASK }));
     ops
@@ -239,15 +239,25 @@ pub fn confirm_close(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(json!({ "mailing": id, "closedAt": at, "closedBy": me }))
 }
 
+/// Whether a task part names a role of another module (`<ns>:<name>` with a namespace other than
+/// the module's and `tasks`): only that module's carrier may detach it.
+pub(crate) fn other_module(a: &Map<String, Value>) -> bool {
+    attr_str(a, "role")
+        .and_then(|r| r.split_once(':').map(|(ns, _)| ns.to_string()))
+        .is_some_and(|ns| ns != ORIGIN && ns != "tasks")
+}
+
 /// The operations that delete an object as the carrier, from its view read as the carrier: when
-/// it carries a task (the module's or anyone else's), every end of the task unlinked and the task
-/// detached first, in the same order. The kernel asks `delete` on every type an object carries,
-/// the marker `tasks:Open` (and the record `tasks:Escalation`) included, on which the carrier holds
-/// no rights; detaching `tasks:Task` takes them off as the account of `tasks`.
+/// it carries a task (the module's own, or one without a role of another module), every end of
+/// the task unlinked and the task detached first, in the same order. The kernel asks `delete` on
+/// every type an object carries, the marker `tasks:Open` (and the record `tasks:Escalation`)
+/// included, on which the carrier holds no rights; detaching `tasks:Task` takes them off as the
+/// account of `tasks`. A task with the role of another module is left (only that module detaches
+/// it): the delete then fails.
 pub(crate) fn delete_ops(view: &Value) -> Vec<Value> {
     let id = id_of(view);
     let mut ops = Vec::new();
-    if has(view, TASK) {
+    if has(view, TASK) && !part(view, TASK).is_some_and(other_module) {
         ops.extend(detach_ops(&id));
     }
     ops.push(json!({ "op": "delete", "id": id }));
@@ -301,7 +311,7 @@ pub fn plan(id: &str, view: &Value, w: Option<&Wanted>) -> Vec<Value> {
             want.sort();
             if have != want {
                 if !assignees.is_empty() {
-                    ops.push(json!({ "op": "unlink", "id": id, "end": "assignees" }));
+                    ops.push(json!({ "op": "unlink", "reference": format!("{TASK}.assignees"), "id": id, "end": "assignees" }));
                 }
                 ops.extend(link_ops(id, &w.assignees));
             }
