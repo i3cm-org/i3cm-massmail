@@ -9,7 +9,8 @@
 //! [`SHORT_BYTES`] is prepared within the call.
 //!
 //! **Preparing** (`stepPrepare`, by the operations drone or by hand): every call works one
-//! portion of at most [`PORTION_ROWS`] rows (fewer when their mails reach [`PORTION_BYTES`]) and
+//! portion of at most [`PORTION_ROWS`] rows (fewer when their mails reach [`PORTION_BYTES`], or
+//! once [`PORTION_MS`] have passed since the call began; at least one row) and
 //! writes, in the same order, the mails, the position reached (`Preparing.done`) and the progress
 //! object. Each row becomes a mail of `mail` (`mail:compose` as the carrier, with the finished
 //! message as `original` (`{ticket, sha256}` of its upload), its recipients as `to`, `cc` and `bcc`
@@ -52,6 +53,11 @@ use crate::*;
 pub const PORTION_ROWS: usize = 25;
 /// Bytes of finished mails after which a portion ends (at least one row).
 pub const PORTION_BYTES: usize = 8 << 20;
+/// Milliseconds since the call began after which a portion starts no further row (at least one
+/// row per portion). The kernel bounds the whole order in time, the hooks of `mail` for every mail
+/// and the module's own check at the end of the order included, so the module leaves room for
+/// those.
+pub const PORTION_MS: i64 = 4000;
 /// A list prepared within `acceptList`: at most this many rows …
 pub const SHORT_ROWS: usize = 25;
 /// … and this many bytes.
@@ -359,7 +365,12 @@ pub(crate) fn row_error(e: &str) -> String {
 
 /// One portion of the preparation of a mailing read as the carrier (`view`), written as the
 /// carrier at the version read.
-pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Portion, String> {
+pub(crate) fn portion(
+    host: &dyn Host,
+    view: Value,
+    params: &Value,
+    began: chrono::DateTime<chrono::Utc>,
+) -> Result<Portion, String> {
     let version = version_of(&view);
     let m = mailing::from_view(host, view, true)?;
     let p = part(&m.view, PREPARING).cloned().unwrap_or_default();
@@ -413,7 +424,11 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
     let mut digest = attr_str(&p, "digest").unwrap_or_default();
     let mut bytes = 0usize;
     let mut at = done;
-    while at < total && at < done + PORTION_ROWS && (at == done || bytes < PORTION_BYTES) {
+    let in_time = || (host.now() - began).num_milliseconds() < PORTION_MS;
+    while at < total
+        && at < done + PORTION_ROWS
+        && (at == done || (bytes < PORTION_BYTES && in_time()))
+    {
         let r = compose_row(host, &c, &rows[at], true)?;
         ops.extend(r.ops);
         errors += u64::from(r.error);
@@ -454,6 +469,7 @@ pub(crate) fn portion(host: &dyn Host, view: Value, params: &Value) -> Result<Po
 /// {done, total}}`; `more: false` also when there is nothing to do (no `Preparing`, or an error of
 /// the list, then with `listError`).
 pub fn step_prepare(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let began = host.now();
     let id = id_param(params, "give the id of the mailing")?;
     if !may_work(host, &id, PREPARING)? {
         return Err(not_preparing(&id));
@@ -471,7 +487,7 @@ pub fn step_prepare(host: &dyn Host, params: &Value) -> Result<Value, String> {
         );
     }
     let n = applied(params, &a);
-    let p = portion(host, view, params)?;
+    let p = portion(host, view, params, began)?;
     let mut out = json!({ "more": p.more, "tx": "", "portion": n, "progress": { "done": p.done, "total": p.total } });
     if let Some(e) = p.list_error {
         out["listError"] = json!(e.text());
@@ -567,7 +583,13 @@ const OWN_ERRORS: [&str; 4] = [
 ];
 
 /// Run the preparation of a small list within the call, portion by portion.
-fn short_way(host: &dyn Host, id: &str) -> Result<bool, String> {
+/// The time counts from the start of `acceptList` (`began`): once [`PORTION_MS`] have passed, no
+/// further portion is started and the rest is left to the operations drone.
+fn short_way(
+    host: &dyn Host,
+    id: &str,
+    began: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, String> {
     for n in 0..(SHORT_ROWS / PORTION_ROWS + 2) {
         let view = host.get_as_system(id)?;
         if state::state(&view, None) != State::Preparing {
@@ -575,7 +597,10 @@ fn short_way(host: &dyn Host, id: &str) -> Result<bool, String> {
             // kernel still hangs on the mailing)
             return Ok(n > 0 && has(&view, PREPARED));
         }
-        let p = portion(host, view, &json!({}))?;
+        if n > 0 && (host.now() - began).num_milliseconds() >= PORTION_MS {
+            return Ok(false);
+        }
+        let p = portion(host, view, &json!({}), began)?;
         if !p.more {
             return Ok(p.list_error.is_none());
         }
@@ -590,6 +615,7 @@ fn short_way(host: &dyn Host, id: &str) -> Result<bool, String> {
 /// prepared mailing is discarded first). Answers `{mailing, list, state, prepared}`; `prepared`
 /// tells that a small list was prepared within the call.
 pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let began = host.now();
     let id = id_param(params, "give the id of the mailing")?;
     let ticket = str_param(params, "upload")
         .or_else(|| str_param(params, "ticket"))
@@ -669,7 +695,7 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // an error of the module's own (the template, the sender) leaves the work to the drone, which
     // reports it; the list is taken in all the same
     let prepared = short
-        && match short_way(host, &m.id) {
+        && match short_way(host, &m.id, began) {
             Ok(done) => done,
             Err(e) if OWN_ERRORS.contains(&error_id_of(&e).as_deref().unwrap_or_default()) => false,
             Err(e) => return Err(e),

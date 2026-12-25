@@ -5960,3 +5960,81 @@ fn a_mail_of_a_mailing_is_never_cloned() {
             .is_ok()
     );
 }
+
+#[test]
+fn a_portion_starts_no_further_row_once_its_time_is_up() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(60)).unwrap();
+    // every reading of the clock takes half a second: a portion ends after a few rows
+    *h.tick.borrow_mut() = 500;
+    let answers = prepare_all(&h, &id);
+    let first = answers[0]["progress"]["done"].as_u64().unwrap();
+    assert!(
+        first >= 1 && first < prepare::PORTION_ROWS as u64,
+        "{first}"
+    );
+    assert!(answers.len() > 3);
+    assert_eq!(recipients_of(&h, &id).len(), 60);
+    assert_eq!(state_of(&h, &id), "checked");
+    // however slow, every portion makes at least one row
+    let id = new_mailing(&h, &mailing_params());
+    *h.tick.borrow_mut() = 0;
+    accept(&h, &id, &list_of(30)).unwrap();
+    *h.tick.borrow_mut() = 10_000;
+    h.as_("acct-drone");
+    let r = h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    assert_eq!(r["progress"]["done"], json!(1));
+    assert_eq!(r["more"], json!(true));
+    h.as_("acct-author");
+}
+
+#[test]
+fn a_short_list_is_left_to_the_drone_once_the_time_is_up() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    *h.tick.borrow_mut() = 10_000;
+    let r = accept(&h, &id, &list_of(prepare::SHORT_ROWS)).unwrap();
+    assert_eq!(r["prepared"], json!(false));
+    assert_eq!(state_of(&h, &id), "preparing");
+    assert_eq!(h.attrs(&id, PREPARING)["done"], json!(1));
+    *h.tick.borrow_mut() = 0;
+    prepare_all(&h, &id);
+    assert_eq!(recipients_of(&h, &id).len(), prepare::SHORT_ROWS);
+    assert_eq!(state_of(&h, &id), "checked");
+}
+
+#[test]
+fn the_check_of_the_lines_reads_one_mail_per_mailing_not_each() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(60)).unwrap();
+    h.as_("acct-drone");
+    h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    h.system_gets.borrow_mut().clear();
+    h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    h.as_("acct-author");
+    let mails = recipients_of(&h, &id);
+    assert_eq!(mails.len(), 50);
+    let read = h
+        .system_gets
+        .borrow()
+        .iter()
+        .filter(|g| mails.contains(g))
+        .count();
+    assert_eq!(read, 1);
+    // the check still refuses a line recorded twice
+    let dup = mails[30].clone();
+    let line = h.attrs(&dup, RECIPIENT)["line"].clone();
+    // also when the order changes mails of two mailings, the other one first
+    let other = new_mailing(&h, &mailing_params());
+    h.put("mx", MAIL_ROOM, MAIL, json!({ "title": "x" }));
+    h.put("my", MAIL_ROOM, MAIL, json!({ "title": "y" }));
+    let r = h.job(|| {
+        h.order_as_system(&json!([
+            { "op": "attach", "id": "mx", "type": RECIPIENT, "values": { "mailingId": other, "line": 99 } },
+            { "op": "attach", "id": "my", "type": RECIPIENT, "values": { "mailingId": id, "line": line } },
+        ]))
+    });
+    assert_eq!(err_id(&r.unwrap_err()), "massmail.duplicate_line");
+}

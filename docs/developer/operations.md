@@ -168,8 +168,12 @@ there (`massmail.has_deliveries`: discard them first). A prepared mailing is pre
 
 ## Preparing
 
-`stepPrepare` works one portion per call: at most 25 rows, fewer when their mails reach 8 MiB (but
-always at least one). It reads the mailing and the list *(system)*, and writes in one order the
+`stepPrepare` works one portion per call: at most 25 rows, fewer when their mails reach 8 MiB or
+once 4 seconds have passed since the call began (but always at least one row); `more: true` goes
+on with the next. The kernel bounds the whole order in time (the calls of `mail` with their hooks
+and the checks at the end of the order included), so a portion ends after a number of rows, a
+size or a time, whichever comes first. The same time counts for a list prepared within
+`acceptList`: once it has passed, the rest is left to the operations drone (`prepared: false`). It reads the mailing and the list *(system)*, and writes in one order the
 mails of the portion, the position reached (`Preparing.done`, with `total`, `errorRows`,
 `skippedRows` and the running fingerprint `digest`) and the progress object.
 
@@ -1085,7 +1089,8 @@ operations and attributes named here are those of `0.3.0`; most are gone with `0
    `massmail.changed` once someone changed the template after the check; `prepare` is needed then.
 10. The first `cancel` answers `more: true` also when only the part of the preparation or a task
     is left to detach.
-11. `requires` names `tasks`. Kernel 0.12.8 and `tasks` 0.7.0-alpha.11 or later are required.
+11. `requires` names `tasks`. Kernel 0.12.8 and `tasks` 0.7.0-alpha.11 or later were required
+    then; this version requires `tasks` 0.8.0-alpha.1 or later (tested with 0.8.0-alpha.2).
 12. The profiles `reader`, `author`, `approver` and `keeper` carry rights at `tasks:Task` and
     `massmail:Preparing`. New is `preparer`, for the account of the operations drone.
 13. New state attributes, written by the module only: `checkFailed`, `failedRows`, `failedAckAt`,

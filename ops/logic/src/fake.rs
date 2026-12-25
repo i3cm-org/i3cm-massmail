@@ -273,6 +273,8 @@ pub(crate) struct Fake {
     pub blind_blockers: RefCell<bool>,
     /// `blockers` answers this error (a delete refused for another reason).
     pub blockers_error: RefCell<Option<String>>,
+    /// Every `get_as_system`: the id read.
+    pub system_gets: RefCell<Vec<String>>,
 }
 
 pub(crate) fn kerr(id: &str, status: u16, description: &str, params: Value) -> String {
@@ -512,6 +514,7 @@ impl Fake {
             blocker_questions: RefCell::new(vec![]),
             blind_blockers: RefCell::new(false),
             blockers_error: RefCell::new(None),
+            system_gets: RefCell::new(Vec::new()),
         };
         for (acct, t) in [
             ("acct-author", "base:PersonAccount"),
@@ -2430,6 +2433,7 @@ impl Host for Fake {
     }
 
     fn get_as_system(&self, id: &str) -> Result<Value, String> {
+        self.system_gets.borrow_mut().push(id.to_string());
         self.view(id)
     }
 

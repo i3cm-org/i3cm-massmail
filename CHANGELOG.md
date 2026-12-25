@@ -12,10 +12,19 @@ WIT of that kernel. Until 0.13.0-beta.1 is tagged, the CI builds and tests again
 commit of the kernel before that release. Requires the version of `mail` for kernel 0.13.0-beta.1:
 the one whose `deleteCampaign` unlinks the campaign from the mails left before it deletes the
 campaign (an older `mail` leaves cancelled mails pointing to it, and the kernel then refuses to
-delete the campaign). Nothing of existing data is changed.
+delete the campaign). Requires `tasks` 0.8.0-alpha.1 or later (tested with 0.8.0-alpha.2;
+with 0.7 the last portion of a preparation by the drone fails). Nothing of existing data is
+changed.
 
 ### Changed
 
+- **A portion of the preparation also ends after 4 seconds.** Besides 25 rows and 8 MiB, a
+  portion starts no further row once 4 seconds have passed since the call began (at least one row
+  per portion), and a list prepared within `acceptList` leaves the rest to the drone then: the
+  kernel bounds the whole order in time, and a portion of 25 slow mails could run past it.
+- **The check of one mail or row per line reads less.** At the end of an order that records mails
+  or rows, the module reads one of them per mailing to learn its mailing, not each of them; the
+  check is the same.
 - **Discarding deletes nothing that a live reference from outside points to.** `discard` asks
   for everything it would delete (the mails of the campaign that are neither frozen nor sent, the
   rows without a mail, and with `then: "delete"` the mailing); `stepDiscard` asks again in its

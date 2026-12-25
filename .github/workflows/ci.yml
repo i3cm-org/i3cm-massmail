@@ -27,9 +27,10 @@ jobs:
       # in ops/wit); it will be released as 0.13.0-beta.1, the minKernel in i3cm/module.ts, and
       # is pinned here until that tag exists
       kernel-ref: f910b86834d23a6a4694049540cacb9541a13254
-      # the required module tasks, the oldest release the module supports: its published package
+      # the required module tasks (0.8.0-alpha.1 or later): the published package of the release
+      # the module is tested with
       module-deps: |
-        https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.7.0-alpha.11/tasks-0.7.0-alpha.11.tar.gz 1dbbc0d0c70160b684bdf82280664aa1dcfd272a7f1182db43db2c8b2c94126a
+        https://github.com/i3cm-org/i3cm-tasks/releases/download/v0.8.0-alpha.2/tasks-0.8.0-alpha.2.tar.gz b8b578abcbd9aa1134cab1617df3bdf40904d55dcb7efeb850779e733907ccd4
       # the required module mail is not published as a package yet: a stand-in with the types
       # massmail refers to, for the type check only (ci/mail/i3cm/module.ts)
       module-dirs: |

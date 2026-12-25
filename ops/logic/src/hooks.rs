@@ -631,25 +631,42 @@ pub fn check_task(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// together as it has rows (`massmail.mails_mismatch`). Only mails created in the order, or with
 /// `massmail:Recipient` attached in it, and rows created in it count; a mail of a mailing that got
 /// another type (its order to send, its log) does not.
+///
+/// The mailing of a changed object is read from the object itself only for the first of a
+/// mailing: the mails and rows of that mailing are read for the check anyway (by `mailingId`), and
+/// every other changed object among them belongs to it, so a portion of a preparation reads one
+/// object, not each of its mails.
 pub fn check_deliveries(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let mut mailings = BTreeSet::new();
+    let mut known: BTreeSet<String> = BTreeSet::new();
+    let mut checked: BTreeSet<String> = BTreeSet::new();
     for c in changed(params) {
         // only mails that got their row now: created with it, or with it attached (not a mail
         // that got its order to send or its log)
         let new_row =
             c.kinds.iter().any(|k| k == "create") || c.attached.iter().any(|t| t == RECIPIENT);
-        if c.deleted || !new_row {
+        if c.deleted || !new_row || known.contains(&c.id) {
             continue;
         }
-        if let Ok(v) = host.get_as_system(&c.id)
-            && let Some(m) = part(&v, RECIPIENT)
-                .or_else(|| part(&v, ROW))
-                .and_then(|r| attr_str(r, "mailingId"))
-        {
-            mailings.insert(m);
+        let Ok(v) = host.get_as_system(&c.id) else {
+            continue;
+        };
+        let Some(m) = part(&v, RECIPIENT)
+            .or_else(|| part(&v, ROW))
+            .and_then(|r| attr_str(r, "mailingId"))
+        else {
+            continue;
+        };
+        if checked.insert(m.clone()) {
+            known.extend(check_lines(host, &m)?);
         }
     }
-    for m in mailings {
+    Ok(json!({}))
+}
+
+/// The check of one mailing for [`check_deliveries`]; answers the ids of its mails and rows.
+fn check_lines(host: &dyn Host, m: &str) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    {
         let mut lines = Vec::new();
         let mut mails = 0usize;
         for t in [RECIPIENT, ROW] {
@@ -669,6 +686,7 @@ pub fn check_deliveries(host: &dyn Host, params: &Value) -> Result<Value, String
             if t == RECIPIENT {
                 mails = all.len();
             }
+            ids.extend(all.iter().map(id_of));
             lines.extend(
                 all.iter()
                     .map(|v| part(v, t).map_or(0, |r| attr_u64(r, "line"))),
@@ -684,7 +702,7 @@ pub fn check_deliveries(host: &dyn Host, params: &Value) -> Result<Value, String
                 ));
             }
         }
-        if let Ok(view) = host.get_as_system(&m)
+        if let Ok(view) = host.get_as_system(m)
             && let Some(p) = part(&view, PREPARED)
             && !state::state(&view, None).approved()
             && lines.len() as u64 != attr_u64(p, "total")
@@ -696,5 +714,5 @@ pub fn check_deliveries(host: &dyn Host, params: &Value) -> Result<Value, String
             ));
         }
     }
-    Ok(json!({}))
+    Ok(ids)
 }
