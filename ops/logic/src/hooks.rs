@@ -64,6 +64,11 @@ use crate::state::{self, State};
 use crate::task;
 use crate::*;
 
+/// The types of the state of a mailing, which a clone of it never carries.
+const CLONE_LEAVES: [&str; 7] = [
+    PREPARING, PREPARED, DISCARDING, APPROVED, HANDOVER, STOPPING, CLOSED,
+];
+
 fn op_kind(params: &Value) -> String {
     params
         .pointer("/op/op")
@@ -115,6 +120,30 @@ fn mails_exist(host: &dyn Host, id: &str) -> Result<bool, String> {
 /// `checkMailing` (before `create`, `update`, `delete`, and `link`/`unlink` of `mailbox`,
 /// `letterhead` and `list`).
 pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    // a clone (`clonedFrom` given to the create hooks) starts as a draft, also one the carrier
+    // makes: it carries no state of its source, neither one of this version nor an older one
+    if on(params) == "create" && params.get("clonedFrom").is_some_and(|c| !c.is_null()) {
+        let id = str_param(params, "id").unwrap_or_default();
+        let old = values_of(params, MAILING).and_then(|v| {
+            LEGACY_ATTRS
+                .iter()
+                .chain(crate::upgrade::UPGRADE_ATTRS)
+                .find(|k| v.get(**k).is_some_and(|x| !x.is_null()))
+                .map(|k| format!("{MAILING}.{k}"))
+        });
+        if let Some(t) = CLONE_LEAVES
+            .iter()
+            .find(|t| names_type(params, t))
+            .map(|t| t.to_string())
+            .or(old)
+        {
+            return Err(error(
+                "massmail.module_only",
+                &format!("a clone of a mailing does not take {t} over"),
+                json!({ "id": id, "hint": "clone a mailing as a draft, without its state" }),
+            ));
+        }
+    }
     if host.is_system()? {
         return Ok(json!({}));
     }

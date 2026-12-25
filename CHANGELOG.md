@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (unreleased)
 
 Written for a kernel that protects referenced objects: it deletes nothing a live reference from
 outside points to (`object.referenced`), references from frozen objects excepted, and a clone's
@@ -8,7 +8,11 @@ link `clonedFrom` to its source counts like any reference. The module asks befor
 question to the kernel as its carrier (the host function `blockers` of WIT `i3cm:module@0.13.0`,
 which only reads and never aborts the order: what would hold these objects if they were deleted
 now). Requires kernel 0.13.0-beta.1 or later (`minKernel`); the component is built against the
-WIT of that kernel. Nothing of existing data is changed.
+WIT of that kernel. Until 0.13.0-beta.1 is tagged, the CI builds and tests against a pinned
+commit of the kernel before that release. Requires the version of `mail` for kernel 0.13.0-beta.1:
+the one whose `deleteCampaign` unlinks the campaign from the mails left before it deletes the
+campaign (an older `mail` leaves cancelled mails pointing to it, and the kernel then refuses to
+delete the campaign). Nothing of existing data is changed.
 
 ### Changed
 
@@ -18,15 +22,21 @@ WIT of that kernel. Nothing of existing data is changed.
   first step, for every portion of mails, and for the mailing before its campaign is deleted.
   With references in the way nothing is written: `discard` and the step answer
   `massmail.referenced` (409) with `blockers` (`{object, type, field, target}`, at most 100), `total`
-  and `moreHidden`. `discard` names only references the caller may read; a clone's reference
-  carries `clone: true` and `mayUnlink`. The module never unlinks a reference of another module
+  (the number named) and `moreHidden`. `discard` names only references the caller may read; a
+  clone's reference carries `clone: true` and `mayUnlink`. A step names none (its error stays at
+  the mailing for everyone who reads it): `moreHidden` only. An object the kernel no longer finds
+  is left out; a refusal about something the carrier cannot read counts as hidden references. The module never unlinks a reference of another module
   or the origin of a clone; it is resolved there, and then tried again. A reference made between
   the question and the delete is refused by the kernel at the end of the order, and the step is
   undone.
 - **`discard` takes `probe: true`**: it writes nothing and answers `{mailing, probe: true,
-  allowed, blockers, total, moreHidden}`.
+  allowed, blockers, total, moreHidden}`; also at a mailing of an older version left waiting
+  (with `state: "upgrade_pending"`, for its rows and the mails that never went out).
+- **The upgrade from an older version is not held up by a reference.** A draft of an older
+  version whose rows, or mails that never went out, a live reference from outside points to
+  waits (reason `referenced`) and nothing of it is deleted; the upgrade goes on with the others.
 - **Lists go only when nothing else points to them.** When a list is replaced (by `acceptList`
-  or linked directly) the older lists of the mailing are deleted, and when a mailing is deleted
+  or linked directly) every other list taken in for the mailing is deleted, and when a mailing is deleted
   its lists and progress object go with it, each only when the kernel says nothing else live points
   to it; one still pointed to stays, and that is no error. Before, only other mailings were
   looked at.

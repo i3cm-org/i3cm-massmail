@@ -2410,6 +2410,18 @@ impl Host for Fake {
         if *self.blind_blockers.borrow() {
             return Ok(json!({ "blockers": [], "total": 0, "more_hidden": false }));
         }
+        // as the kernel: an id gone before this order is unknown, one deleted in it is answered
+        if let Some(id) = ids
+            .iter()
+            .find(|i| !self.exists(i) && !self.deleted.borrow().contains(*i))
+        {
+            return Err(kerr(
+                "object.not_found",
+                404,
+                "object not found",
+                json!({ "id": id }),
+            ));
+        }
         let mut set: BTreeSet<String> = ids.iter().cloned().collect();
         for id in ids {
             set.extend(self.whole_parts(id));

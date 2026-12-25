@@ -108,8 +108,14 @@ fn finish(host: &dyn Host, view: &Value, a: &Map<String, Value>) -> Result<(), S
     Ok(())
 }
 
-/// A draft; answers whether it is done (rows left: not yet).
-fn draft(host: &dyn Host, view: &Value) -> Result<bool, String> {
+/// The reason a mailing of an older version waits while a live reference from outside points to
+/// a row or a mail it would delete: tried again by `watchUpgrade`, and it does not hold up the
+/// upgrade (`discard` with `probe` names those the caller may read).
+pub const REFERENCED: &str = "referenced";
+
+/// A draft; answers whether it is done (rows left: not yet), or the reason it waits
+/// ([`REFERENCED`]: nothing is deleted while a live reference from outside points to a row).
+fn draft(host: &dyn Host, view: &Value) -> Result<Result<bool, String>, String> {
     let id = id_of(view);
     let rows = host.query_as_system(
         DELIVERY,
@@ -117,9 +123,13 @@ fn draft(host: &dyn Host, view: &Value) -> Result<bool, String> {
     )?;
     let (rows, _) = items(&rows);
     if !rows.is_empty() {
+        let ids: Vec<String> = rows.iter().map(id_of).collect();
+        if !crate::references::probe_delete(host, &ids)?.is_empty() {
+            return Ok(Err(REFERENCED.into()));
+        }
         let ops: Vec<Value> = rows.iter().flat_map(task::delete_ops).collect();
         host.order_as_system(&Value::Array(ops))?;
-        return Ok(false);
+        return Ok(Ok(false));
     }
     let a = part(view, MAILING).cloned().unwrap_or_default();
     let mut ops = detach_old(view, &id);
@@ -159,7 +169,33 @@ fn draft(host: &dyn Host, view: &Value) -> Result<bool, String> {
         ops.extend(start_ops(host, &id)?);
     }
     host.order_as_system(&Value::Array(ops))?;
-    Ok(true)
+    Ok(Ok(true))
+}
+
+/// What `discard` of a mailing of an older version left waiting would delete, asked without
+/// writing (`discard` with `probe`): its rows and the mails of its campaign that never went out.
+pub(crate) fn probe_waiting(
+    host: &dyn Host,
+    v: &Value,
+) -> Result<crate::references::Blocked, String> {
+    let id = id_of(v);
+    let max = 2 * crate::mailing::MAX_ROWS;
+    let too_many = || {
+        error(
+            "massmail.too_many_open",
+            "more rows or mails of the mailing than the module reads",
+            json!({ "id": id, "max": max, "hint": "discard it without probe; it goes on in turns" }),
+        )
+    };
+    let rows =
+        all_as_system(host, DELIVERY, &format!("mailingId = '{id}'"), max)?.ok_or_else(too_many)?;
+    let mut ids: Vec<String> = rows.iter().map(id_of).collect();
+    let w = format!(
+        "campaign = '{id}' and _frozen = false and (sendStatus = 'draft' or sendStatus = 'failed')"
+    );
+    let mails = all_as_system(host, MAIL, &w, max)?.ok_or_else(too_many)?;
+    ids.extend(mails.iter().filter(|m| unsent(m)).map(id_of));
+    crate::references::probe_delete(host, &ids)
 }
 
 /// Calls of `mail:cancelCampaign` (and of `mail:deleteCampaign`) per mailbox and mailing in one
@@ -251,9 +287,10 @@ fn campaign_mails_max(
 }
 
 /// Deletes up to [`DELETE_MAX`] mails of a campaign that never went out and that nothing holds
-/// ([`unsent`]), 50 per order, reading at most [`COUNT_MAX`] candidates; answers whether more of
-/// them are left.
-fn delete_unsent(host: &dyn Host, id: &str) -> Result<bool, String> {
+/// ([`unsent`]), 50 per order, reading at most [`COUNT_MAX`] candidates; answers the reason to
+/// wait: [`UNSENT`] when more of them are left, [`REFERENCED`] (nothing deleted) while a live
+/// reference from outside points to one of them.
+fn delete_unsent(host: &dyn Host, id: &str) -> Result<Option<&'static str>, String> {
     let w = format!(
         "campaign = '{id}' and _frozen = false and (sendStatus = 'draft' or sendStatus = 'failed')"
     );
@@ -273,14 +310,18 @@ fn delete_unsent(host: &dyn Host, id: &str) -> Result<bool, String> {
             _ => break,
         }
     }
-    for part in found[..found.len().min(DELETE_MAX)].chunks(50) {
+    let now = &found[..found.len().min(DELETE_MAX)];
+    if !crate::references::probe_delete(host, now)?.is_empty() {
+        return Ok(Some(REFERENCED));
+    }
+    for part in now.chunks(50) {
         let ops: Vec<Value> = part
             .iter()
             .map(|m| json!({ "op": "delete", "id": m }))
             .collect();
         host.order_as_system(&Value::Array(ops))?;
     }
-    Ok(found.len() > DELETE_MAX)
+    Ok((found.len() > DELETE_MAX).then_some(UNSENT))
 }
 
 /// Whether nothing of a mailing of an older version can go out at `mail` any more, so that its
@@ -343,8 +384,8 @@ pub(crate) fn settled(
         }
     }
     // the mails of a draft that never went out: deleted, they keep the campaign from going
-    if renew && delete_unsent(host, &id)? {
-        return Ok(Err(UNSENT.into()));
+    if renew && let Some(why) = delete_unsent(host, &id)? {
+        return Ok(Err(why.into()));
     }
     let Some(now) = read(host)? else {
         return Ok(Err("counting".into()));
@@ -447,7 +488,11 @@ fn one(host: &dyn Host, v: &Value) -> Result<Outcome, String> {
         }
         match status.as_str() {
             "approved" | "cancelled" => finish(host, v, &a).map(|_| Ok(())),
-            _ => draft(host, v).map(|d| if d { Ok(()) } else { Err("rows".into()) }),
+            _ => draft(host, v).map(|d| match d {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("rows".into()),
+                Err(why) => Err(why),
+            }),
         }
     });
     let id = id_of(v);
@@ -523,13 +568,12 @@ fn without_mail(host: &dyn Host, v: &Value) -> Result<Outcome, String> {
             return Ok(Outcome::Done);
         }
         "cancelled" => PENDING.into(),
-        _ if !any_mail(host, &id, false)? => {
-            return Ok(if draft(host, v)? {
-                Outcome::Done
-            } else {
-                Outcome::Rows("rows".into())
-            });
-        }
+        _ if !any_mail(host, &id, false)? => match draft(host, v)? {
+            Ok(true) => return Ok(Outcome::Done),
+            Ok(false) => return Ok(Outcome::Rows("rows".into())),
+            // a row a live reference from outside points to: left waiting, the upgrade goes on
+            Err(why) => why,
+        },
         _ => PENDING.into(),
     };
     wait(host, &id, &why)?;

@@ -36,7 +36,9 @@
 //! of the campaign that are neither frozen nor sent, the rows without a mail, and with `then:
 //! "delete"` the mailing), the first step (`cancel`) once more for all of it, every step of
 //! `mails` for its portion, and the step that deletes the mailing for that. With references in
-//! the way it writes nothing and answers `massmail.referenced` with them; they are resolved
+//! the way it writes nothing and answers `massmail.referenced` with them (`discard` names those
+//! the caller may read; a step, whose error stays at the mailing for everyone who reads it, names
+//! none: `moreHidden` only); they are resolved
 //! (unlinked, or what holds them deleted), and then it is tried again. References from frozen
 //! objects hold nothing. With `then: "draft"` and `"prepare"` the mailing stays, and references
 //! to it do not matter.
@@ -64,7 +66,8 @@ const THEN: [&str; 3] = ["draft", "prepare", "delete"];
 /// discarded answers as it is. Refused with `massmail.referenced` while live references from
 /// outside point to what it would delete (only those the caller may read are named). Answers
 /// `{mailing, state}`; with `probe: true` it writes nothing and answers `{mailing, probe: true,
-/// allowed, references, total, moreHidden}`.
+/// allowed, blockers, total, moreHidden}` (with `state: "upgrade_pending"` for a mailing of an
+/// older version left waiting, asked for its rows and the mails that never went out).
 pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let id = id_param(params, "give the id of the mailing")?;
     let then = str_param(params, "then").unwrap_or_else(|| "draft".into());
@@ -102,6 +105,17 @@ pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 "an approved mailing is not discarded",
                 json!({ "id": id, "hint": "it is brought over once its mails are out" }),
             ));
+        }
+        if probe {
+            // asked without writing: what discarding would delete is its rows and the mails that
+            // never went out (the upgrade's own steps are not tried)
+            let blocked = crate::upgrade::probe_waiting(host, &v)?.for_caller(host)?;
+            let mut a = blocked.to_value();
+            a["mailing"] = json!(id);
+            a["probe"] = json!(true);
+            a["state"] = json!("upgrade_pending");
+            a["allowed"] = json!(blocked.is_empty());
+            return Ok(a);
         }
         return crate::upgrade::discard_waiting(host, &v);
     }
@@ -204,7 +218,7 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
         // cancelled or deleted
         let blocked = blockers(host, &m, then == "delete")?;
         if !blocked.is_empty() {
-            return Err(crate::references::referenced(&m.id, &blocked));
+            return Err(crate::references::referenced(&m.id, &blocked.unnamed()));
         }
         let mut again = false;
         for mb in &boxes {
@@ -247,8 +261,13 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
             let ids: Vec<String> = list.iter().map(id_of).collect();
             let blocked = crate::references::probe_delete(host, &ids)?;
             if !blocked.is_empty() {
-                return Err(crate::references::referenced(&m.id, &blocked));
+                return Err(crate::references::referenced(&m.id, &blocked.unnamed()));
             }
+            // what is gone already is not deleted again
+            let list: Vec<Value> = list
+                .into_iter()
+                .filter(|v| !blocked.gone.contains(&id_of(v)))
+                .collect();
             // a row that carries a task is deleted with the task detached first; a mail is
             // deleted as it is (the carrier writes no tasks in the rooms of the mailboxes)
             let mut ops: Vec<Value> = list
@@ -283,9 +302,10 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if phase == "campaign" {
         if then == "delete" {
             // the mailing itself, before its campaign goes
-            let blocked = crate::references::probe_delete(host, std::slice::from_ref(&m.id))?;
+            let blocked =
+                crate::references::probe_with_mailing(host, std::slice::from_ref(&m.id), &m.id)?;
             if !blocked.is_empty() {
-                return Err(crate::references::referenced(&m.id, &blocked));
+                return Err(crate::references::referenced(&m.id, &blocked.unnamed()));
             }
         }
         let mut again = false;
@@ -451,11 +471,11 @@ fn blockers(
         .collect();
     if mailing {
         ids.push(m.id.clone());
-    } else {
-        let w = format!("mailingId = '{}'", m.id);
-        let rows = all_as_system(host, ROW, &w, DISCARD_MAX)?.ok_or_else(|| too_many(&m.id))?;
-        ids.extend(rows.iter().map(id_of));
+        return crate::references::probe_with_mailing(host, &ids, &m.id);
     }
+    let w = format!("mailingId = '{}'", m.id);
+    let rows = all_as_system(host, ROW, &w, DISCARD_MAX)?.ok_or_else(|| too_many(&m.id))?;
+    ids.extend(rows.iter().map(id_of));
     crate::references::probe_delete(host, &ids)
 }
 

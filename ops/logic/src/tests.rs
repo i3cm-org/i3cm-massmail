@@ -5372,7 +5372,14 @@ fn a_reference_made_after_discard_began_fails_the_step_and_deletes_nothing_of_it
     h.calls.borrow_mut().clear();
     let e = discard_step(&h, &id).unwrap_err();
     assert_eq!(err_id(&e), "massmail.referenced");
-    assert_eq!(err_params(&e)["blockers"][0]["object"], json!("doc1"));
+    // the error of a step stays at the mailing for everyone who reads it: it names nothing
+    let p = err_params(&e);
+    assert_eq!(p["blockers"], json!([]));
+    assert_eq!(
+        (p["total"].clone(), p["moreHidden"].clone()),
+        (json!(0), json!(true))
+    );
+    assert!(!e.contains("doc1"));
     assert!(h.calls_of("mail:cancelCampaign").is_empty());
     assert_eq!(h.attrs(&id, DISCARDING)["phase"], json!("cancel"));
     assert_eq!(recipients_of(&h, &id).len(), 30);
@@ -5385,7 +5392,12 @@ fn a_reference_made_after_discard_began_fails_the_step_and_deletes_nothing_of_it
     foreign_reference(&h, "doc2", &left[4]);
     let e = discard_step(&h, &id).unwrap_err();
     assert_eq!(err_id(&e), "massmail.referenced");
-    assert_eq!(err_params(&e)["blockers"][0]["target"], json!(left[4]));
+    assert!(!e.contains(&left[4]) && !e.contains("doc2"));
+    // the caller learns those it may read by a probe
+    let p = h
+        .run("discard", &json!({ "id": id, "probe": true }))
+        .unwrap();
+    assert_eq!(p["blockers"][0]["target"], json!(left[4]));
     // nothing of the portion deleted, the phase as it was
     assert_eq!(recipients_of(&h, &id), left);
     assert_eq!(h.attrs(&id, DISCARDING)["phase"], json!("mails"));
@@ -5687,7 +5699,7 @@ fn the_answer_of_the_kernel_is_read_by_its_names() {
     let b = read(&json!({ "blockers": [
         { "object": "c1", "type": MAILING, "field": "clonedFrom", "target": "m1" },
         { "object": "d1", "type": "dms:Note", "field": "about", "target": "m1", "transaction": "tx1" }
-    ], "total": 2, "more_hidden": true, "transaction": "tx1" }));
+    ], "total": 2, "more_hidden": true, "total_capped": true }));
     assert_eq!(
         b.blockers,
         vec![
@@ -5696,7 +5708,9 @@ fn the_answer_of_the_kernel_is_read_by_its_names() {
         ]
     );
     assert_eq!((b.total, b.more_hidden), (2, true));
-    assert_eq!(b.to_value()["transaction"], json!("tx1"));
+    // the transaction is named per blocker only; a lower bound of the total is passed on
+    assert!(b.to_value().get("transaction").is_none());
+    assert_eq!(b.to_value()["totalCapped"], json!(true));
     // all hidden: still in the way; a person's own settings among them is said so
     let b =
         read(&json!({ "blockers": [], "total": 0, "more_hidden": true, "hidden_settings": true }));
@@ -5753,4 +5767,131 @@ fn a_delete_the_kernel_would_refuse_for_another_reason_fails_before_anything_is_
     assert_eq!(err_id(&e), "room.not_empty");
     assert!(!h.carries(&id, DISCARDING));
     assert_eq!(recipients_of(&h, &id), mails);
+}
+
+#[test]
+fn an_object_gone_already_is_left_out_and_a_refusal_about_hidden_ones_counts_as_hidden() {
+    use crate::references::probe_delete;
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    let mails = recipients_of(&h, &id);
+    foreign_reference(&h, "doc1", &mails[1]);
+    // the kernel does not find one: it is gone, the rest is asked again
+    let ids = vec![mails[0].clone(), "ghost".to_string(), mails[1].clone()];
+    let b = probe_delete(&h, &ids).unwrap();
+    assert_eq!(b.gone, vec!["ghost".to_string()]);
+    assert_eq!(b.blockers[0]["object"], json!("doc1"));
+    assert_eq!(h.blocker_questions.borrow().last().unwrap().len(), 2);
+    assert!(!crate::references::unreferenced(&h, "ghost").unwrap());
+    // a refusal about something the carrier cannot read: in the way, nothing named
+    unlink_source(&h, "doc1");
+    let refused = kerr("blockers.unavailable", 409, "refused", json!({}));
+    *h.blockers_error.borrow_mut() = Some(refused);
+    let e = h
+        .run("discard", &json!({ "id": id, "then": "draft" }))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.referenced");
+    let p = err_params(&e);
+    assert_eq!(
+        (p["blockers"].clone(), p["moreHidden"].clone()),
+        (json!([]), json!(true))
+    );
+    assert!(!h.carries(&id, DISCARDING));
+    *h.blockers_error.borrow_mut() = None;
+    // more than the kernel names: the caller gets the number named and moreHidden
+    let b = crate::references::read(&json!({ "blockers": [
+        { "object": "doc1", "type": "dms:Document", "field": "source", "target": mails[0] }
+    ], "total": 150, "more_hidden": false }));
+    let b = b.for_caller(&h).unwrap();
+    assert_eq!((b.total, b.more_hidden), (1, true));
+}
+
+#[test]
+fn a_probe_at_a_waiting_mailing_of_an_older_version_writes_nothing() {
+    let h = Fake::new();
+    h.put(
+        "old3",
+        MODULE_ROOM,
+        MAILING,
+        json!({ "name": "draft", "subject": "s", "body": "b", "status": "draft" }),
+    );
+    h.edit("old3", |o| {
+        o.refs.insert("mailbox".into(), vec!["mb1".into()]);
+    });
+    for i in 0..2 {
+        h.put(
+            &format!("o3d{i}"),
+            MODULE_ROOM,
+            DELIVERY,
+            json!({ "mailingId": "old3", "line": i + 2 }),
+        );
+    }
+    foreign_reference(&h, "doc1", "o3d1");
+    // the upgrade does not stay on it: it waits, nothing of it deleted
+    upgrade_only(&h);
+    assert_eq!(
+        h.attrs("old3", MAILING)["upgradeWaiting"],
+        json!(upgrade::REFERENCED)
+    );
+    assert_eq!(h.of_type(DELIVERY).len(), 2);
+    let before = h.view("old3").unwrap();
+    let p = h
+        .run("discard", &json!({ "id": "old3", "probe": true }))
+        .unwrap();
+    assert_eq!(p["probe"], json!(true));
+    assert_eq!(p["state"], json!("upgrade_pending"));
+    assert_eq!(p["allowed"], json!(false));
+    assert_eq!(p["blockers"][0]["object"], json!("doc1"));
+    assert_eq!(h.view("old3").unwrap(), before);
+    assert_eq!(h.of_type(DELIVERY).len(), 2);
+    // without probe it waits as well, and once resolved it is brought over
+    let r = h.run("discard", &json!({ "id": "old3" })).unwrap();
+    assert_eq!(r["upgradeWaiting"]["reason"], json!(upgrade::REFERENCED));
+    unlink_source(&h, "doc1");
+    let r = h.run("discard", &json!({ "id": "old3" })).unwrap();
+    assert_eq!(r["state"], json!("draft"));
+    assert!(h.of_type(DELIVERY).is_empty());
+}
+
+#[test]
+fn a_clone_of_a_mailing_carries_no_state_of_its_source() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    let hook = |types: Value, from: Value| {
+        h.run(
+            "checkMailing",
+            &json!({ "on": "create", "phase": "before", "type": MAILING, "id": "cl1",
+                "clonedFrom": from, "op": { "op": "create", "types": types } }),
+        )
+    };
+    let draft = json!({ MAILING: { "name": "Copy", "subject": "s", "body": "b" } });
+    assert!(hook(draft.clone(), json!(id)).is_ok());
+    for t in [
+        PREPARED, APPROVED, CLOSED, PREPARING, DISCARDING, HANDOVER, STOPPING,
+    ] {
+        let mut types = draft.clone();
+        types[t] = json!({});
+        let e = hook(types.clone(), json!(id)).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.module_only", "{t}");
+        // the carrier's clone too
+        let e = h
+            .run_as_system(
+                "checkMailing",
+                &json!({ "on": "create", "phase": "before", "type": MAILING, "id": "cl1",
+                    "clonedFrom": id, "op": { "op": "create", "types": types } }),
+            )
+            .unwrap_err();
+        assert_eq!(err_id(&e), "massmail.module_only", "{t}");
+    }
+    // nor the state of an older version
+    let mut old = draft.clone();
+    old[MAILING]["status"] = json!("approved");
+    assert_eq!(
+        err_id(&hook(old, json!(id)).unwrap_err()),
+        "massmail.module_only"
+    );
+    // a create without clonedFrom is no clone
+    let mut types = draft.clone();
+    types[PREPARED] = json!({});
+    assert!(hook(types, Value::Null).is_ok());
 }

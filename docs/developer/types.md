@@ -82,8 +82,9 @@ account the mailing names as its dispatcher. Only the module writes it.
 
 A recipient list as taken in by `acceptList`, with the file as its content. Created in the
 caller's identity in the room of the mailing. Frozen when the mailing is approved; deleted with
-its mailing, or when another list replaces it, each time only when nothing else live (another
-mailing, a document) points to it; one still pointed to stays.
+its mailing, or when another list replaces it (then every other list taken in for the mailing
+goes as well), each time only when nothing else live (another mailing, a document) points to it;
+one still pointed to stays (also after its mailing is deleted, with `mailingId`).
 
 | Attribute | Type | Meaning |
 |---|---|---|

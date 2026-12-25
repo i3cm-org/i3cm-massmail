@@ -26,7 +26,7 @@ subtypes attached to it, see [the state](#the-state-of-a-mailing).
 | `progress` | `id` | [the state](#progress) of the mailing, its numbers, the last work and the task |
 | `skip` | `id`, `line`; optional `reason` (at most 200 characters, default `author`) | `{mailing, line, skipped: true, changed, state}`: [leaves a row out](#leaving-rows-out) of a prepared mailing; its mail is deleted *(system)* |
 | `unskip` | `id`, `line` | `{mailing, line, skipped: false, changed, state}`, with `error` when the row cannot be built: [takes a row in again](#leaving-rows-out) and stores its mail *(system)* |
-| `discard` | `id`; optional `then` (`draft`, default; `prepare`; `delete`), `probe` (`true`: write nothing, only ask) | `{mailing, state}`: starts [removing the prepared mails](#discarding) *(system)*; refused with `massmail.referenced` while [live references](#references-protect-what-is-deleted) point to what it would delete. With `probe: true`: `{mailing, probe: true, allowed, blockers, total, moreHidden}`, nothing written. At a mailing of an older version the upgrade left waiting (not approved) it tries that mailing once more as the upgrade does and brings it over (`then` does not apply); while it still waits it answers `{mailing, state: "upgrade_pending", upgradeWaiting}` |
+| `discard` | `id`; optional `then` (`draft`, default; `prepare`; `delete`), `probe` (`true`: write nothing, only ask) | `{mailing, state}`: starts [removing the prepared mails](#discarding) *(system)*; refused with `massmail.referenced` while [live references](#references-protect-what-is-deleted) point to what it would delete. With `probe: true`: `{mailing, probe: true, allowed, blockers, total, moreHidden}`, nothing written. At a mailing of an older version the upgrade left waiting (not approved) it tries that mailing once more as the upgrade does and brings it over (`then` does not apply); while it still waits it answers `{mailing, state: "upgrade_pending", upgradeWaiting}`. With `probe: true` there it writes nothing either and answers `{mailing, probe: true, state: "upgrade_pending", allowed, blockers, total, moreHidden}` for its rows and the mails of its campaign that never went out |
 | `stepDiscard` | `id`; optional `tx`, `portion` | `{more, tx, portion, phase}`: the next step of discarding *(system)*; the last answer carries `phase: "done"` and `then` |
 | `approve` | `id`, `count` (the number of mails that will go out), `fingerprint` (`Prepared.fingerprint` as shown) | `{mailing, approval, state}`: the [approval](#approving) of a person (the operation is declared `humanOnly`); creates the `massmail:Approval` in the caller's identity and attaches `massmail:Approved` and `massmail:HandOver` *(system)* |
 | `stepHandOver` | `id`; optional `tx`, `portion` | `{more, tx, portion, progress}`: the next portion of the [hand-over](#handing-over) *(system)* |
@@ -133,9 +133,12 @@ mailing whose preparation failed. It refuses only what the caller can mend:
 The list becomes an object of its own, a [`massmail:RecipientList`](types.md#massmailrecipientlist)
 in the room of the mailing, created in the caller's identity, with the file as content and the
 reading options in `options`. The mailing's `list` points to it. The list it pointed to before,
-and any older list of the mailing (`mailingId`), is deleted when nothing else live points to it
-(another mailing, a document; see [references](#references-protect-what-is-deleted)); one still
-pointed to stays, and that is no error. The same holds when a writer links a list directly. Then the module attaches `massmail:Preparing`
+and every other list taken in for the mailing (`mailingId`: older ones, and one left behind by an
+`acceptList` that did not finish), is deleted when it is not frozen and nothing else live points
+to it (another mailing, a document; see [references](#references-protect-what-is-deleted)); one
+still pointed to stays, and that is no error: it is deleted the next time a list is taken in, or
+with the mailing, once nothing points to it any more. One still pointed to when the mailing is
+deleted stays on its own, with `mailingId`, until whoever holds it lets it go and deletes it. The same holds when a writer links a list directly. Then the module attaches `massmail:Preparing`
 *(system)*, at the version of the mailing it read: a mailing that changed its state meanwhile
 answers `massmail.not_draft` or the kernel's `version.changed`.
 
@@ -351,25 +354,33 @@ So the module asks the kernel first, as its carrier: what would hold these objec
 deleted now (the kernel's host function `blockers`; it only reads and runs no hook). Ask first,
 then delete: a reference made in between is still refused at the end of the order, and the
 whole step is undone. A delete the kernel would refuse for another reason (a frozen object, say)
-answers that error at the question already, and nothing is written.
+answers that error at the question already, and nothing is written. An object that is gone
+already (the kernel does not find it) is left out and not deleted again. A refusal the kernel
+would give for something the carrier cannot read (`blockers.unavailable`) counts as references in
+the way that are all hidden: `moreHidden: true`, nothing named.
 
 - `discard` asks for everything it would delete: the mails of the campaign that are neither
   frozen nor sent, the rows without a mail, and with `then: "delete"` the mailing. With
   `then: "draft"` and `"prepare"` the mailing stays, and references to it do not matter. With
   references in the way it writes nothing and answers `massmail.referenced` (409) with
   `blockers` (each `{object, type, field, target}`, at most 100; `transaction` when an open
-  transaction holds one), `total` and `moreHidden`, and `hiddenSettings: true` when one of the
+  transaction holds one, and the first of those also as `transaction` beside `blockers`),
+  `total` (the number named) and `moreHidden`, and `hiddenSettings: true` when one of the
   hidden ones is held by a person's own settings (only that person sees them: ask the people who
   use the object). It names
-  only references whose holding object the caller may read; the others make `moreHidden` true
-  (an administrator of the tenant sees them all). A reference of a clone carries `clone: true`
+  only references whose holding object the caller may read; the others, and any beyond the 100
+  named, make `moreHidden` true (an administrator of the tenant sees more of them, but not those
+  held by a person's own settings). A reference of a clone carries `clone: true`
   and `mayUnlink` (whether the caller may write the clone, so unlink its origin there). `discard`
   with `probe: true` gives the same list as an answer (`allowed: true` when nothing is in the
   way) and writes nothing.
 - `stepDiscard` asks again: the first step for all of it before it cancels anything, each step of
   `mails` for its portion, and with `then: "delete"` the step that deletes the campaign for the
   mailing first. With references in the way the step writes nothing and fails with
-  `massmail.referenced`, naming the references as the carrier sees them; the drone tries again
+  `massmail.referenced` naming none of them (`blockers` empty, `total` 0, `moreHidden: true`):
+  the error stays at the mailing (`massmail:DiscardingFailure`) for everyone who reads it, and
+  the carrier sees more than they may. `discard` with `probe: true` names those the caller may
+  read. The drone tries again
   later, from the phase written, until the kernel counts the work failed for good
   (`discard_failed`, see [failures](#failures)). The failure goes to the administrators; no task
   is written for it in this version.
@@ -379,6 +390,14 @@ deleted), and `discard` or the step is tried again. The module never resolves a 
 another module, nor the origin of a clone: that is unlinked at the clone, by whoever may write it.
 It resolves its own: an approval that is not frozen loses its link to a mailing being deleted
 (hook `onDeleted`; it stays as a record with `mailingId`).
+
+The other deletes of the module do not ask first: `skip` deletes the mail of the row and
+`unskip` the row without a mail, and a preparation deletes a mail of its campaign that was left
+without its row; a live reference there refuses that operation (or fails that step of the
+preparation) with the kernel's `object.referenced`, and nothing of it is written. The
+upgrade from an older version asks before it deletes the rows and the mails of a draft: while a
+live reference points to one of them the mailing waits (reason `referenced`), and the upgrade
+goes on with the others.
 
 What the module itself refers to holds nothing extra: a row left out names its reason as text
 (`skipped`), not as a reference, and a mail made by the module refers to the campaign only, not to
@@ -799,7 +818,7 @@ and `status`.
 |---|---|
 | 400 | `massmail.bad_params` (a parameter is missing or wrong; `params.param` names it), `massmail.fingerprint_required` (`approve` without the fingerprint of the prepared mails), `massmail.unknown_operation` (no operation of that name; also `renderBatch`, `sendBatch`, `cancel` and `acknowledge`, which are gone) |
 | 404 | `massmail.not_a_mailing` (also: a step by a caller without the right at the work type), `massmail.not_readable` (the mailbox or the letterhead cannot be read by the caller), `massmail.no_line`, `rights.denied` (the module's own, see below) |
-| 409 | `massmail.not_draft`, `massmail.loading`, `massmail.mailing_fixed`, `massmail.module_only`, `massmail.not_preparing`, `massmail.approved` (`discard` at an approved mailing), `massmail.has_deliveries` (deleting a mailing with prepared mails), `massmail.changed`, `massmail.render_failed_rows`, `massmail.not_approvable`, `massmail.count_mismatch`, `massmail.four_eyes`, `massmail.human_required`, `massmail.approval_mismatch`, `massmail.not_stoppable`, `massmail.task_mismatch`, `massmail.duplicate_line`, `massmail.mails_mismatch` (a prepared mailing has another number of mails and rows without a mail than its list has rows), `massmail.key_taken` (`mail` holds a mail of the row's key that is not this row's to take over), `massmail.fingerprint_mismatch` (`approve` with another fingerprint than the prepared mails have), `massmail.not_checked` (`skip` or `unskip` at a mailing that is not checked), `massmail.too_many_open` (`watch`: more than 20000 open mailings of one kind; `watchUpgrade`: more than 20000 waiting mailings of an older version), `massmail.too_many_mailboxes` (`discard`: the mails of the campaign name more than 20 mailboxes), `massmail.not_closed` (`confirmClose` at a mailing that is not closed), `massmail.campaign_open` (`stepDiscard`: a mail of the campaign is still open at `mail`; tried again later), `massmail.referenced` (`discard`, `stepDiscard`: live references from outside point to what would be deleted), `massmail.upgrade_pending` |
+| 409 | `massmail.not_draft`, `massmail.loading`, `massmail.mailing_fixed`, `massmail.module_only`, `massmail.not_preparing`, `massmail.approved` (`discard` at an approved mailing), `massmail.has_deliveries` (deleting a mailing with prepared mails), `massmail.changed`, `massmail.render_failed_rows`, `massmail.not_approvable`, `massmail.count_mismatch`, `massmail.four_eyes`, `massmail.human_required`, `massmail.approval_mismatch`, `massmail.not_stoppable`, `massmail.task_mismatch`, `massmail.duplicate_line`, `massmail.mails_mismatch` (a prepared mailing has another number of mails and rows without a mail than its list has rows), `massmail.key_taken` (`mail` holds a mail of the row's key that is not this row's to take over), `massmail.fingerprint_mismatch` (`approve` with another fingerprint than the prepared mails have), `massmail.not_checked` (`skip` or `unskip` at a mailing that is not checked), `massmail.too_many_open` (`watch`: more than 20000 open mailings of one kind; `watchUpgrade`: more than 20000 waiting mailings of an older version; `discard`: more open mails or rows of the mailing than twice the longest list, or more than 10000 open approvals of it), `massmail.too_many_mailboxes` (`discard`: the mails of the campaign name more than 20 mailboxes), `massmail.not_closed` (`confirmClose` at a mailing that is not closed), `massmail.campaign_open` (`stepDiscard`: a mail of the campaign is still open at `mail`; tried again later), `massmail.referenced` (`discard`, `stepDiscard`: live references from outside point to what would be deleted), `massmail.upgrade_pending` |
 | 422 | `massmail.bad_template`, `massmail.no_sender`, `massmail.too_many_parts` (more than 500 assets, or more than 8 MiB of assets), `massmail.bad_answer` (`mail:compose` named no mail); as an error of `preview` and otherwise recorded at the row (`Recipient.error`): `massmail.render_failed`, `massmail.bad_address`, `massmail.no_recipient`, `massmail.too_large`; as an error of `preview` and otherwise recorded at the preparation (`Preparing.listError`): `massmail.bad_list`, `massmail.missing_columns`, `massmail.no_rows`, `massmail.list_too_large` |
 
 The kernel passes on only these four statuses from module code; every error of the module has
@@ -845,7 +864,8 @@ it hands the mails over. So emptying `status` must never release a mail held bac
 brings a mailing over only where nothing at `mail` needs a call: an approved mailing none of whose
 unfrozen mails can still go out (it reads at most 200 of them; with more, `counting`), a cancelled one without an unfrozen mail, a draft without any
 mail. Every other keeps its `status`, gets a reason at `upgradeWaiting` (`pending`, or what its
-mails show: `queued:<mail>`, `no_mailbox:<mail>`, `counting`) and the time at
+mails show: `queued:<mail>`, `no_mailbox:<mail>`, `counting`; `referenced` for a draft whose rows
+a live reference from outside points to: nothing of it is deleted then) and the time at
 `upgradeWaitingAt`, and is left to the schedule `watchUpgrade`. A later upgrade leaves a mailing
 that waits as it is.
 
@@ -858,7 +878,8 @@ It makes the calls the hook leaves out:
   campaign exists or an unfrozen mail of it names the mailbox (`mail` creates a cancelled
   campaign then, which stops any later sending of those mails);
 - of a draft, the mails of the campaign that never went out and that nothing holds (a draft or a
-  failed one without the order to send) are deleted, at most 200 per try; those of a finished
+  failed one without the order to send) are deleted, at most 200 per try (none while a live
+  reference from outside points to one of them: reason `referenced`); those of a finished
   mailing stay as records at `mail`;
 - the unfrozen mails of its campaign are read, all of them and whatever mailbox they name, or
   none (at most 2000 per try; with more the mailing waits, reason `counting`): while one may still
