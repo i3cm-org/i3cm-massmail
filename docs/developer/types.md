@@ -82,7 +82,8 @@ account the mailing names as its dispatcher. Only the module writes it.
 
 A recipient list as taken in by `acceptList`, with the file as its content. Created in the
 caller's identity in the room of the mailing. Frozen when the mailing is approved; deleted with
-its mailing, or when another list replaces it and no other mailing points to it.
+its mailing, or when another list replaces it, each time only when nothing else live (another
+mailing, a document) points to it; one still pointed to stays.
 
 | Attribute | Type | Meaning |
 |---|---|---|
@@ -167,7 +168,8 @@ mailing may attach it directly at a mailing that is not approved, with `then` an
 The confirmation that a mailing may be sent, created by `approve` in the approver's identity: the
 right to create it is the right to approve, and its creator is the person who approved. It refers
 to its mailing with a plain reference, not as a part of it, so its rights come from its room only
-and it stays as a record when its mailing is deleted. Only the module creates, changes or deletes
+and it stays as a record when its mailing is deleted: if it is not frozen, the module unlinks its
+`mailing` then (hook `onDeleted`), so it does not hold the mailing, and `mailingId` remains. Only the module creates, changes or deletes
 an approval: the hook `checkApproval` lets a new one stand only together with the
 `massmail:Approved` of its mailing that links to it.
 
@@ -277,7 +279,7 @@ module writes it (hook `checkModuleOnly`); `reader` reads it, `progress` lists t
 | `mailingId` | string, indexed | The mailing |
 | `line` | int, indexed | The line of the row in the list |
 | `values` | string? | JSON: the values of the row, only the columns a mail would use |
-| `skipped` | string? | Why the row is left out: `column` (the skip column), or the reason given to `skip` (default `author`) |
+| `skipped` | string? | Why the row is left out: `column` (the skip column), or the reason given to `skip` (default `author`). Text, never a reference, so whatever the reason names stays deletable |
 | `error` | string? | `<error_id>: <description>`: the mail could not be built. A row left out keeps its error |
 | `mailing` | reference to `massmail:Mailing` | The mailing it is part of (back end `rowsWithoutMail`) |
 

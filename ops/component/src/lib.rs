@@ -1,7 +1,8 @@
 //! The massmail module's code as a WebAssembly component (world `i3cm:module`): dispatches
 //! operations and hooks by name to `massmail-logic` (`massmail_logic::operation`), with the
 //! kernel's connection as host. The carrier is `massmail:system`. An unknown operation name gives
-//! `massmail.unknown_operation`; parameters that are not JSON count as none.
+//! `massmail.unknown_operation`; parameters that are not JSON count as none. A dry run (asking
+//! whether a deletion would pass) is an order of the carrier with `dryRun: true`.
 
 wit_bindgen::generate!({ path: "../wit", world: "module" });
 
@@ -38,6 +39,12 @@ impl massmail_logic::Host for Kernel<'_> {
 
     fn order_as_system(&self, ops: &Value) -> Result<Value, String> {
         parse(self.system()?.order(&ops.to_string())?)
+    }
+
+    /// An order with `dryRun: true`: the kernel runs it and writes nothing.
+    fn dry_run_as_system(&self, ops: &Value) -> Result<Value, String> {
+        let order = json!({ "ops": ops, "dryRun": true });
+        parse(self.system()?.order(&order.to_string())?)
     }
 
     fn get_as_system(&self, id: &str) -> Result<Value, String> {

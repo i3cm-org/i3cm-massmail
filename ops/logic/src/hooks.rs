@@ -40,10 +40,12 @@
 //!   `Preparing` from a mailing with mails already made, it attaches `Discarding` with `then:
 //!   "draft"`. When a writer attaches `Discarding`, it detaches `Preparing` and sets the module's
 //!   attributes of `Discarding`. When a writer links a list to a draft directly (not through
-//!   `acceptList`), it attaches `Preparing`, as `acceptList` does.
+//!   `acceptList`), it attaches `Preparing`, as `acceptList` does, and deletes the older lists of the
+//!   mailing that nothing else points to.
 //! - `onStopping`: attaching `Stopping` pauses the campaign at `mail`, detaching it (by a person)
 //!   resumes it.
-//! - `onDeleted`: a deleted mailing takes its list and its progress object with it.
+//! - `onDeleted`: a deleted mailing takes its lists and its progress object with it, unless
+//!   something else live points to them; an approval of it that is not frozen loses its link.
 //!
 //! Transaction hooks (read only, may refuse the whole order):
 //! - `checkTask`: the task of a mailing fits its state (`massmail.task_mismatch`).
@@ -429,12 +431,16 @@ pub fn sync_task(host: &dyn Host, params: &Value) -> Result<Value, String> {
         && !mails_exist(host, &id)?
     {
         // a list linked directly (a file put into the mailing's folder) is prepared as one taken
-        // in with acceptList
+        // in with acceptList, and the older lists of the mailing go, unless something else points
+        // to them
         let mut ops = Vec::new();
         if has(&view, PREPARING) {
             ops.push(json!({ "op": "detach", "id": id, "type": PREPARING }));
         }
         ops.extend(crate::prepare::start_ops(host, &id)?);
+        let mut keep = refs(&view, "list");
+        keep.extend(str_param(params, "other"));
+        ops.extend(crate::prepare::older_lists(host, &id, &keep, None)?);
         host.order_as_system(&Value::Array(ops))?;
     }
     if on(params) == "attach" && attached == DISCARDING && !host.is_system()? {
@@ -482,18 +488,25 @@ pub fn on_stopping(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
 }
 
-/// `onDeleted` (after `delete` of a mailing): its lists and its progress object go with it.
+/// `onDeleted` (after `delete` of a mailing): an approval of it that is not frozen loses its link
+/// to the mailing (it stays as a record with `mailingId`; a reference of the module's own, which
+/// would hold the mailing), and its lists (the one linked and older ones) and its progress object
+/// go with it, each one only when nothing else live points to it (a dry run as the carrier says
+/// so); one still pointed to stays, and that is no error.
 pub fn on_deleted(host: &dyn Host, params: &Value) -> Result<Value, String> {
     if op_kind(params) != "delete" {
         return Ok(json!({}));
     }
     let id = str_param(params, "id").unwrap_or_default();
-    let mut ops = Vec::new();
+    let mut ops = crate::references::own_unlinks(host, &id)?;
+    if !ops.is_empty() {
+        host.order_as_system(&Value::Array(std::mem::take(&mut ops)))?;
+    }
     for t in [LIST, PROGRESS] {
         let w = format!("mailingId = '{id}'");
         for v in all_as_system(host, t, &w, 100)?.unwrap_or_default() {
             let frozen = v.get("frozen").and_then(Value::as_bool) == Some(true);
-            if !frozen && refs(&v, "mailings").is_empty() {
+            if !frozen && crate::references::unreferenced(host, &id_of(&v))? {
                 ops.push(json!({ "op": "delete", "id": id_of(&v) }));
             }
         }

@@ -2,7 +2,8 @@
 //!
 //! **Taking in** (`acceptList`): the list becomes an object of its own (`massmail:RecipientList`,
 //! in the room of the mailing, with the reading options in `options`), the mailing's `list` points
-//! to it, the list it pointed to before is deleted when nothing else points to it, and the module
+//! to it, the list it pointed to before is deleted when nothing else points to it (a dry run of
+//! the deletion as the carrier says so, see [`crate::references`]), and the module
 //! attaches `massmail:Preparing`. Only what the caller can mend is refused (rights, state, form);
 //! the content is read by the preparation. A list of at most [`SHORT_ROWS`] rows and
 //! [`SHORT_BYTES`] is prepared within the call.
@@ -655,12 +656,14 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
         sys.push(json!({ "op": "detach", "id": m.id, "type": PREPARING }));
     }
     sys.extend(start_ops(host, &m.id)?);
-    if let Some(old) = &m.list
-        && let Ok(v) = host.get_as_system(old)
-        && refs(&v, "mailings").iter().all(|x| *x == m.id)
-    {
-        sys.push(json!({ "op": "delete", "id": old }));
-    }
+    // the list it pointed to before, and older ones of the mailing, go, unless something else
+    // (another mailing, a document) still points to them
+    sys.extend(older_lists(
+        host,
+        &m.id,
+        std::slice::from_ref(&list),
+        m.list.as_deref(),
+    )?);
     order_expecting(host, &m.id, &version_of(&now), sys)?;
     let short = bytes.len() <= SHORT_BYTES && count_lines(&bytes, &opts) <= SHORT_ROWS;
     // an error of the module's own (the template, the sender) leaves the work to the drone, which
@@ -675,6 +678,37 @@ pub fn accept_list(host: &dyn Host, params: &Value) -> Result<Value, String> {
     Ok(
         json!({ "mailing": m.id, "list": list, "state": state::state(&view, None).key(), "prepared": prepared }),
     )
+}
+
+/// The deletes of the older lists of a mailing once another one is linked: its lists (by
+/// `mailingId`, and `also`, the one it pointed to before) but those in `keep`, not frozen, that
+/// nothing else live points to (a dry run of the deletion as the carrier says so).
+pub(crate) fn older_lists(
+    host: &dyn Host,
+    mailing: &str,
+    keep: &[String],
+    also: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let w = format!("mailingId = '{mailing}'");
+    let mut found = all_as_system(host, LIST, &w, 100)?.unwrap_or_default();
+    if let Some(a) = also
+        && !found.iter().any(|v| id_of(v) == a)
+        && let Ok(v) = host.get_as_system(a)
+    {
+        found.push(v);
+    }
+    let mut ops = Vec::new();
+    for v in found {
+        let old = id_of(&v);
+        if !keep.contains(&old)
+            && has(&v, LIST)
+            && v.get("frozen").and_then(Value::as_bool) != Some(true)
+            && crate::references::unreferenced(host, &old)?
+        {
+            ops.push(json!({ "op": "delete", "id": old }));
+        }
+    }
+    Ok(ops)
 }
 
 /// A cheap upper bound of the rows of a list for the short way: lines of a CSV, the whole list
