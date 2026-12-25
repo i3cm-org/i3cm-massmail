@@ -264,21 +264,33 @@ pub(crate) fn bad(param: &str, description: &str, hint: &str) -> String {
     )
 }
 
-/// A probe of `mail:deleteCampaign` that `mail` (0.16.1 and later) answered with `allowed: false`,
-/// as the error `mail` raised for it before (its `reason`, status 403); the probe itself otherwise.
+/// A probe of `mail:deleteCampaign` that `mail` (0.16.1 and later) did not answer with
+/// `allowed: true` while it says `allowed` at all (`false`, or anything not a boolean `true`):
+/// the error `mail` raised for it before (its `reason`, status 403; without a reason
+/// `rights.denied`, with the status this module gives it). The probe itself otherwise, also an
+/// answer without `allowed` (an older `mail`), the same rule as `watch` follows.
 pub(crate) fn probe_allowed(p: Value) -> Result<Value, String> {
-    if p.get("allowed") != Some(&json!(false)) {
-        return Ok(p);
+    match p.get("allowed") {
+        None => return Ok(p),
+        Some(a) if a.as_bool() == Some(true) => return Ok(p),
+        Some(_) => {}
     }
-    let id = p
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("rights.denied");
-    Err(
-        json!({ "error_id": id, "description": "mail refused the call for missing rights",
-        "params": { "mailing": p["mailing"], "mailbox": p["mailbox"] }, "status": 403 })
-        .to_string(),
-    )
+    let id = match p.get("reason").and_then(Value::as_str) {
+        Some(r) if !r.is_empty() => r,
+        _ => "rights.denied",
+    };
+    // the ids this module maps keep their status (`rights.denied`: 404); a reason of `mail`, 403
+    let status = match status(id) {
+        400 => 403,
+        s => s,
+    };
+    let mut e = json!({ "error_id": id, "description": "mail refused the call for missing rights",
+        "params": { "mailing": p["mailing"], "mailbox": p["mailbox"] }, "status": status });
+    if let Some(h) = p.get("hint").filter(|h| h.is_string()) {
+        e["hint"] = h.clone();
+        e["params"]["hint"] = h.clone();
+    }
+    Err(e.to_string())
 }
 
 /// The error id of an error as the kernel or a module passes it on.

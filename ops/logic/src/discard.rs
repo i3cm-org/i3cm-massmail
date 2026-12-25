@@ -303,8 +303,9 @@ const MAILBOXES: usize = 20;
 pub const RELEASE_SECTION: u64 = 50;
 
 /// `mail:deleteCampaign {probe: true}` for the mailing's campaign: `{campaign, releasable, open,
-/// sent, failed, more, deletable}`; writes nothing. Missing rights (`allowed: false`) fail the step,
-/// as the call did with older versions of `mail`.
+/// sent, failed, more, deletable}`; writes nothing. Missing rights (`allowed` present and not `true`)
+/// fail the step, as the call did with older versions of `mail`, before anything is released or
+/// deleted.
 fn probe(host: &dyn Host, campaign: &Value) -> Result<Value, String> {
     let mut p = campaign.clone();
     p["probe"] = json!(true);

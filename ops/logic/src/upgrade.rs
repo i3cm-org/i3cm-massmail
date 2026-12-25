@@ -314,7 +314,8 @@ pub(crate) fn settled(
         }
     }
     let probe = |mb: &str| -> Result<Value, String> {
-        // missing rights (`allowed: false`) fail as the call did with older versions of `mail`
+        // missing rights (`allowed` present and not `true`) are an error, which `one` keeps as the
+        // reason `error:<reason>` (the call refused with older versions of `mail` discarded the run)
         let p = crate::probe_allowed(host.call_as_system(
             "mail:deleteCampaign",
             &json!({ "mailbox": mb, "campaign": id, "probe": true }),

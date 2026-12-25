@@ -779,7 +779,11 @@ It makes the calls the hook leaves out:
 
 Every try writes the reason and the time anew, also while it makes progress (`rows`, `unsent`,
 `cancelling`). An error of the module's own (an answer of `mail` it cannot use) is kept as the
-reason `error:<error id>`. A call of `mail` that fails cannot be caught in the kernel: it discards
+reason `error:<error id>`, and so is a probe `mail` answers with `allowed` other than `true`
+(`error:<reason>`, `error:rights.denied` without one). What the try did before is kept: a
+campaign already cancelled (or, of a draft, already deleted) in another mailbox stays so, which is
+what the upgrade does to such a mailing anyway, and the next try goes on from there. Nothing
+further is deleted, and a mailing that is not brought over keeps its `status`. A call of `mail` that fails cannot be caught in the kernel: it discards
 that run, nothing of it is written, and the next run takes the next mailing, so one mailing whose
 calls keep failing keeps none of the others waiting.
 
@@ -818,11 +822,19 @@ deleted at `mail`. The next run of `watchUpgrade` then brings the mailing over.
   `mail:CampaignWrite`, and the campaign operations `pauseCampaign`, `resumeCampaign`,
   `cancelCampaign` and `deleteCampaign` (with `probe`). `requires` names the module, not a
   version, so the kernel does not check it; with a `mail` that lacks them the preparation fails.
-  The hourly check needs `mail` 0.16.1 or later, whose probe reports missing rights as
-  `allowed: false`: with an older `mail` a probe for a mailbox the carrier has no rights for
-  fails the whole run, so no run that asks it ever completes. `discard` and the upgrade of old
-  mailings treat `allowed: false` as the refusal it was before (the step fails with the
-  `reason`).
+  The hourly check needs `mail` 0.16.1 or later (first released as the pre-release
+  `v0.16.1-alpha.1`), whose probe reports a refusal for missing rights as data,
+  `{probe: true, allowed: false, reason, mailing, mailbox}` with perhaps a `hint` and without
+  the counters and `deletable` (the module reads `allowed` before anything else; an allowed
+  probe answers `allowed: true` beside them). Bad parameters (`mail.bad_params`) and errors of
+  the host or the kernel still fail the call, so they never pass as a refusal. With an older `mail` a probe for a
+  mailbox the carrier has no rights for fails the whole run, so no run that asks it ever
+  completes. `discard` takes an answer whose
+  `allowed` is not `true` (`false`, or not a boolean) as the refusal it was before: the step fails
+  with the `reason` as its error, and nothing of it is written (no mail released or deleted). In
+  the upgrade of old mailings (`watchUpgrade`, and `discard` of such a mailing) it does not fail the
+  run: the mailing waits with the reason `error:<reason>`, nothing more is deleted for it, and it
+  is tried again in its turn (see [the upgrade](#the-upgrade-from-030)).
 - **The closing task is ended by `confirmClose` only.** The module `tasks` refuses `done` and
   `cancelled` for a task with a role (`tasks.status_reserved`). A closed mailing nobody confirms
   stays closed and is not frozen.

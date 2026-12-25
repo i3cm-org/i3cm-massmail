@@ -4657,3 +4657,140 @@ fn a_probe_mail_answers_allowed_false_leaves_the_mailing_unconfirmed() {
     assert_eq!(r["ended"], 1, "{r}");
     assert_eq!(state_of(&h, &id), "ending");
 }
+
+#[test]
+fn a_probe_is_allowed_only_without_allowed_or_with_allowed_true() {
+    for p in [
+        json!({ "probe": true, "campaign": null }),
+        json!({ "probe": true, "allowed": true, "campaign": "c1", "releasable": 3 }),
+    ] {
+        assert_eq!(probe_allowed(p.clone()), Ok(p));
+    }
+    let status_of = |e: &str| serde_json::from_str::<Value>(e).unwrap()["status"].clone();
+    // a refusal carries no counters and no `deletable`
+    let e = probe_allowed(
+        json!({ "probe": true, "allowed": false, "reason": "mail.not_sender",
+        "mailing": "m1", "mailbox": "mb1", "hint": "ask for the right" }),
+    )
+    .unwrap_err();
+    assert_eq!(err_id(&e), "mail.not_sender");
+    assert_eq!(status_of(&e), json!(403));
+    assert_eq!(err_params(&e)["mailing"], json!("m1"));
+    assert_eq!(err_params(&e)["mailbox"], json!("mb1"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&e).unwrap()["hint"],
+        json!("ask for the right")
+    );
+    // without a reason: `rights.denied`, with the status the module maps it to
+    for allowed in [
+        json!(false),
+        json!("true"),
+        json!("false"),
+        json!(1),
+        json!(null),
+        json!({}),
+    ] {
+        let e = probe_allowed(json!({ "probe": true, "allowed": allowed, "releasable": 0 }))
+            .unwrap_err();
+        assert_eq!(err_id(&e), "rights.denied", "{allowed}");
+        assert_eq!(status_of(&e), json!(status("rights.denied")), "{allowed}");
+        assert_eq!(status_of(&e), json!(404), "{allowed}");
+    }
+}
+
+#[test]
+fn discarding_on_a_probe_not_allowed_fails_and_releases_and_deletes_nothing() {
+    for (answer, id_expected) in [
+        (
+            json!({ "probe": true, "allowed": false, "reason": "mail.not_sender", "mailing": "x", "mailbox": "mb1" }),
+            "mail.not_sender",
+        ),
+        // not a boolean, and without the counters: never read as nothing to release
+        (json!({ "probe": true, "allowed": "no" }), "rights.denied"),
+    ] {
+        let h = Fake::new();
+        let id = prepared(&h, &mailing_params(), &list_of(3));
+        for m in recipients_of(&h, &id).iter().take(1) {
+            h.edit(m, |o| {
+                let a = o.parts.get_mut(MAIL).unwrap();
+                a.insert("inWindow".into(), json!(true));
+                a.insert("sendStatus".into(), json!("cancelled"));
+            });
+        }
+        let mails = recipients_of(&h, &id);
+        let campaigns = h.of_type(CAMPAIGN);
+        assert!(!campaigns.is_empty());
+        h.run("discard", &json!({ "id": id, "then": "draft" }))
+            .unwrap();
+        h.as_("acct-drone");
+        h.calls.borrow_mut().clear();
+        h.answer("mail:deleteCampaign", Ok(answer.clone()));
+        let e = h.run("stepDiscard", &json!({ "id": id })).unwrap_err();
+        assert_eq!(err_id(&e), id_expected, "{answer}");
+        assert_eq!(
+            h.attrs(&id, DISCARDING)["phase"],
+            json!("cancel"),
+            "{answer}"
+        );
+        assert_eq!(recipients_of(&h, &id), mails, "{answer}");
+        assert_eq!(h.of_type(CAMPAIGN), campaigns, "{answer}");
+        // the probe was the only call of deleteCampaign: nothing released
+        let deletes = h.calls_of("mail:deleteCampaign");
+        assert_eq!(deletes.len(), 1, "{answer}");
+        assert_eq!(deletes[0]["probe"], json!(true), "{answer}");
+        // once mail allows it, discarding goes on to the end
+        while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+        assert!(recipients_of(&h, &id).is_empty());
+        assert!(h.of_type(CAMPAIGN).is_empty());
+        assert_eq!(state_of(&h, &id), "draft");
+    }
+}
+
+#[test]
+fn the_upgrade_on_a_probe_not_allowed_leaves_the_mailing_waiting_with_the_reason() {
+    for (answer, why) in [
+        (
+            json!({ "probe": true, "allowed": false, "reason": "mail.not_sender", "mailing": "oa", "mailbox": "mb2" }),
+            "error:mail.not_sender",
+        ),
+        (
+            json!({ "probe": true, "allowed": "no" }),
+            "error:rights.denied",
+        ),
+    ] {
+        let h = Fake::new();
+        legacy_with_queued(&h, "oa", "cancelled", 1);
+        // a second mailbox no mail names: probed after the campaign of the first was cancelled
+        h.edit("oa", |o| {
+            o.refs
+                .insert("mailbox".into(), vec!["mb1".into(), "mb2".into()]);
+        });
+        upgrade_only(&h);
+        h.calls.borrow_mut().clear();
+        h.answer("mail:deleteCampaign", Ok(answer.clone()));
+        h.advance(upgrade::WATCH_TURN_SECS);
+        h.run_as_system("watchUpgrade", &json!({})).unwrap();
+        let a = h.attrs("oa", MAILING);
+        assert_eq!(a["upgradeWaiting"], json!(why), "{answer}");
+        assert!(a["upgradeWaitingAt"].is_string());
+        assert_eq!(a["status"], json!("cancelled"), "{answer}");
+        // the cancel made before stays, nothing is deleted, nothing goes out
+        assert!(
+            h.calls_of("mail:cancelCampaign")
+                .iter()
+                .any(|c| c["mailbox"] == json!("mb1")),
+            "{answer}"
+        );
+        let deletes = h.calls_of("mail:deleteCampaign");
+        assert_eq!(deletes.len(), 1, "{answer}");
+        assert_eq!(deletes[0]["probe"], json!(true));
+        assert_eq!(deletes[0]["mailbox"], json!("mb2"));
+        assert!(h.view("oa-c").is_ok(), "{answer}");
+        assert!(h.view("oa-m0").is_ok(), "{answer}");
+        assert_eq!(h.send_all(&[]), 0);
+        // once mail allows it, the mailing comes over
+        h.advance(upgrade::WATCH_TURN_SECS);
+        h.run_as_system("watchUpgrade", &json!({})).unwrap();
+        assert!(h.attrs("oa", MAILING).get("status").is_none(), "{answer}");
+    }
+}

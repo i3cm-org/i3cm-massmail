@@ -2,9 +2,11 @@
 
 ## 0.4.1 (unreleased)
 
-Requires `mail` 0.16.1 or later: its `deleteCampaign` with `probe: true` reports missing rights
-as data (`allowed: false`, `reason`). With an older `mail`, a probe of `watch` for a mailbox the
-carrier has no rights for fails, and with it the whole run, as in 0.4.0.
+Requires `mail` 0.16.1 or later (first as the pre-release `v0.16.1-alpha.1`): its `deleteCampaign`
+with `probe: true` reports missing rights as data (`allowed: false`, `reason`, `mailing`,
+`mailbox`, perhaps `hint`; no counters and no `deletable` then, so `allowed` is read first).
+Bad parameters and errors of the host or the kernel still fail the call. With an older `mail`, the probe `watch` now makes (new in
+this version) fails for a mailbox the carrier has no rights for, and with it the whole run.
 
 ### Fixed
 
@@ -27,8 +29,10 @@ carrier has no rights for fails, and with it the whole run, as in 0.4.0.
   (it cannot see them as `mail` does); it checks only that the call is well formed and leaves
   the rights to `mail`: an answer `allowed: false` leaves the mailing as it is (`unconfirmed`)
   and, like every probe, counts against the three per run. An answer without `allowed` is taken
-  as before. `discard` and the upgrade of old mailings fail their step on `allowed: false`, as
-  they did on the refused call. Documented limit: a run that writes anything else asks nothing, so an installation whose
+  as before. `discard` fails its step on an answer whose `allowed` is not `true` (`false`, or not
+  a boolean), as it did on the refused call, and releases or deletes nothing. The upgrade of old
+  mailings no longer discards the whole run on it: the mailing waits with `upgradeWaiting:
+  "error:<reason>"`, nothing more is deleted for it, and it is tried again in its turn. Documented limit: a run that writes anything else asks nothing, so an installation whose
   `watch` writes in every run never confirms.
 - **The reason of a close follows from the mails alone:** `ended` when a mail was withdrawn (or a
   hand-over stopped half-way left mails without the order), else `sent`, the same for a cancelled
@@ -66,7 +70,10 @@ carrier has no rights for fails, and with it the whole run, as in 0.4.0.
   rights as `{probe: true, allowed: false, reason, mailing, mailbox}`, else with `allowed: true`.
   New tests: a probe without rights at `mail` leaves the mailing unconfirmed and costs a call;
   an answer without `allowed` is taken as before; `allowed: false` (or not a boolean) with
-  `campaign: null` ends nothing.
+  `campaign: null` ends nothing; the rule of `allowed` for `discard` and the upgrade (`true`,
+  `false`, absent, not a boolean); `discard` on `allowed: false` (or not a boolean) fails its
+  step and releases and deletes nothing; the upgrade on `allowed: false` leaves the mailing
+  waiting with `error:<reason>`, its campaign and mails in place.
 
 ## 0.4.0 (2026-12-25)
 
