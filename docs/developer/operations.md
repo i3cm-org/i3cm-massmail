@@ -317,8 +317,9 @@ refuses (`massmail.too_many_mailboxes`) before anything is written.
 5. Then `Prepared`, a `Preparing` that still hangs, and `Discarding` are detached, and `then` is
    done: `draft` leaves a draft, `prepare` attaches a new `Preparing` (when the mailing has a
    list), `delete` deletes the mailing; its list and its progress object go with it (hook
-   `onDeleted`). A task the mailing still carries (someone else's, or the module's own when it
-   was not yet taken off, or one without a role) is detached in the same order first, see
+   `onDeleted`). A task the mailing still carries (the module's own when it was not yet taken
+   off, or one without a role) is detached in the same order first; a task with the role of
+   another module stays and the delete fails, see
    [deleting objects that carry a task](#deleting-objects-that-carry-a-task).
 
 An error of `mail` in a step (`lock.held` or `version.changed` while the drone of `mail` holds the

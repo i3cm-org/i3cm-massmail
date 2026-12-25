@@ -255,8 +255,8 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
         "prepare" if m.list.is_some() => {
             ops.extend(start_ops(host, &m.id)?);
         }
-        // a task the mailing still carries (someone else's, which the module never writes) is
-        // taken off first: the kernel would ask `delete` on its marker
+        // a task the mailing still carries (the module's own, or one without a role) is taken
+        // off first: the kernel would ask `delete` on its marker
         "delete" => ops = crate::task::delete_ops(&m.view),
         _ => {}
     }
