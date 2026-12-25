@@ -3769,3 +3769,148 @@ fn the_page_keeps_only_the_mailings_still_listed() {
     assert_eq!(r["state"]["page"], json!([]));
     assert_eq!(r["state"]["done"], json!(1));
 }
+
+// ---------- hooks as the kernel runs them ----------
+
+/// Whether hook `op` ran for event `on` as the hook of type `t`.
+fn hook_ran(h: &Fake, op: &str, on: &str, t: &str) -> bool {
+    h.hook_runs
+        .borrow()
+        .iter()
+        .any(|(o, p)| o == op && p["on"] == json!(on) && p["type"] == json!(t))
+}
+
+#[test]
+fn mail_writes_the_mails_of_a_mailing_past_the_hook_of_the_row() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    let mail = recipients_of(&h, &id)[0].clone();
+    // mail's carrier updates a campaign mail and attaches and detaches its log: the kernel runs
+    // the hooks of every type of the mail, `massmail:Recipient` included
+    h.as_(MAIL_CARRIER);
+    h.client_order(json!([
+        { "op": "update", "id": mail, "types": { MAIL: { "inWindow": false, "sendStatus": "draft" } } },
+        { "op": "attach", "id": mail, "type": SEND_LOG, "values": { "outcome": "withdrawn" } },
+        { "op": "update", "id": mail, "types": { SEND_LOG: { "outcome": "withdrawn" } } },
+        { "op": "detach", "id": mail, "type": SEND_LOG },
+    ]))
+    .unwrap();
+    assert!(hook_ran(&h, "checkRecipient", "update", RECIPIENT));
+    assert!(hook_ran(&h, "checkRecipient", "attach", RECIPIENT));
+    // but the row, the order to send, the archive and the whole mail stay the module's
+    for ops in [
+        json!([{ "op": "update", "id": mail, "types": { RECIPIENT: { "values": "{}" } } }]),
+        json!([{ "op": "update", "id": mail, "types": { MAIL: { "inWindow": false }, RECIPIENT: { "line": 9 } } }]),
+        json!([{ "op": "attach", "id": mail, "type": SEND_ORDER, "values": {} }]),
+        json!([{ "op": "attach", "id": mail, "type": DEPOSIT_ORDER, "values": {} }]),
+        json!([{ "op": "detach", "id": mail, "type": RECIPIENT }]),
+        json!([{ "op": "delete", "id": mail }]),
+    ] {
+        let e = h.client_order(ops.clone()).unwrap_err();
+        assert_eq!(err_id(&e), "massmail.module_only", "{ops}");
+    }
+    assert!(h.exists(&mail) && h.carries(&mail, RECIPIENT));
+    // sending and ending go through the same hooks, as mail's carrier
+    approve(&h, &id, 3).unwrap();
+    hand_over_all(&h, &id);
+    assert_eq!(h.send_all(&["1"]), 3);
+    for m in recipients_of(&h, &id) {
+        assert!(!h.carries(&m, SEND_ORDER));
+        assert!(h.carries(&m, SEND_LOG));
+    }
+}
+
+#[test]
+fn the_send_order_is_attached_by_nobody_but_the_carrier() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(2));
+    approve(&h, &id, 2).unwrap();
+    let mail = recipients_of(&h, &id)[0].clone();
+    // approved, but attached by another account than the carrier: mail's own carrier, a person
+    for who in [MAIL_CARRIER, "acct-approver"] {
+        h.as_(who);
+        let e = h
+            .client_order(json!([{ "op": "attach", "id": mail, "type": SEND_ORDER, "values": {} }]))
+            .unwrap_err();
+        assert_eq!(err_id(&e), "massmail.module_only", "{who}");
+    }
+    assert!(!h.carries(&mail, SEND_ORDER));
+    hand_over_all(&h, &id);
+    assert!(h.carries(&mail, SEND_ORDER));
+}
+
+#[test]
+fn a_writer_changes_a_mailing_past_the_hooks_of_its_state() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    // the template of a prepared mailing: the update runs the hook of `Prepared` as well
+    h.as_("acct-author");
+    h.client_order(json!([{ "op": "update", "id": id, "types": { MAILING: { "subject": "Hello {{ vorname }}" } } }]))
+        .unwrap();
+    assert!(hook_ran(&h, "checkModuleOnly", "update", PREPARED));
+    assert_eq!(state_of(&h, &id), "changed");
+    // the part of the state itself stays the module's
+    let e = h
+        .client_order(json!([{ "op": "update", "id": id, "types": { PREPARED: { "total": 9 } } }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+    // prepared again, approved and handed over: `final` set at `Stopping` directly runs the hooks
+    // of `Approved` too
+    h.run("discard", &json!({ "id": id, "then": "prepare" }))
+        .unwrap();
+    h.as_("acct-drone");
+    while h.run("stepDiscard", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    prepare_all(&h, &id);
+    approve(&h, &id, 3).unwrap();
+    hand_over_all(&h, &id);
+    h.as_("acct-approver");
+    h.client_order(json!([{ "op": "attach", "id": id, "type": STOPPING, "values": { "at": "2026-12-24T12:00:00Z" } }]))
+        .unwrap();
+    h.client_order(json!([{ "op": "update", "id": id, "types": { STOPPING: { "final": true } } }]))
+        .unwrap();
+    assert!(hook_ran(&h, "checkModuleOnly", "update", APPROVED));
+    assert_eq!(state_of(&h, &id), "ending");
+    h.as_("acct-approver");
+    let e = h
+        .client_order(json!([{ "op": "update", "id": id, "types": { APPROVED: { "count": 1 } } }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+}
+
+#[test]
+fn the_task_follows_a_type_attached_or_detached_by_a_person() {
+    let h = Fake::new();
+    // detached: the author stops a failed preparation, the task to fix the list goes
+    let id = new_mailing(&h, &mailing_params());
+    let mut csv = String::from("to;vorname\na@example.org;A\n");
+    for i in 0..30 {
+        csv.push_str(&format!("x{i}@example.org;X\n"));
+    }
+    accept(&h, &id, &csv).unwrap();
+    h.as_("acct-drone");
+    h.run("stepPrepare", &json!({ "id": id })).unwrap();
+    assert_eq!(
+        task_of(&h, &id),
+        Some(("fix_list".into(), task::ROLE_AUTHOR.into()))
+    );
+    h.as_("acct-author");
+    h.client_order(json!([{ "op": "detach", "id": id, "type": PREPARING }]))
+        .unwrap();
+    assert!(hook_ran(&h, "syncTask", "detach", MAILING));
+    assert_eq!(state_of(&h, &id), "draft");
+    assert_eq!(task_of(&h, &id), None);
+    // attached: the author discards a checked mailing directly, the task to approve goes
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    assert_eq!(
+        task_of(&h, &id),
+        Some(("approve".into(), task::ROLE_APPROVER.into()))
+    );
+    h.as_("acct-author");
+    h.client_order(
+        json!([{ "op": "attach", "id": id, "type": DISCARDING, "values": { "then": "draft" } }]),
+    )
+    .unwrap();
+    assert!(hook_ran(&h, "syncTask", "attach", MAILING));
+    assert_eq!(state_of(&h, &id), "discarding");
+    assert_eq!(task_of(&h, &id), None);
+}

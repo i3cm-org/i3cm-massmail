@@ -72,7 +72,10 @@ export const profiles: Profile[] = [
    * mailing shows a failed preparation to the module as well), writes the state, the links of the
    * lists, the progress, the rows without a mail (`massmail:Row`), the part `massmail:Recipient` of
    * the mails and their order to send, and the tasks of mailings, after the checks of the
-   * operations. Holds the marker `create@mail:CampaignWrite` where the mails lie, so that `mail`
+   * operations. A mail is a document of `dms` and `mail:compose` creates its attachments: a right
+   * on `mail:Mail` does not cover the inherited part `dms:Document`, so the profile names
+   * `dms:Document` and `mail:MailAttachment` beside it (without them `mail` refuses every new
+   * mail of the carrier). Holds the marker `create@mail:CampaignWrite` where the mails lie, so that `mail`
    * lets it write the unsent mails of its campaigns. Reads mailboxes, campaigns, send logs, accounts
    * of persons and carriers in the room `root`, and makes mails through `mail:compose`.
    */
@@ -82,7 +85,7 @@ export const profiles: Profile[] = [
     { sign: "+", art: ["read"], types: ["massmail:Letterhead", "massmail:Asset", "massmail:Approval", "massmail:PreparingFailure", "massmail:DiscardingFailure", "massmail:HandOverFailure", "massmail:StoppingFailure"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Progress", "massmail:Delivery", "massmail:Row", "massmail:Preparing", "massmail:Prepared", "massmail:Discarding", "massmail:Approved", "massmail:HandOver", "massmail:Stopping", "massmail:Closed"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["tasks:Task"], room: "massmail" },
-    { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Recipient", "mail:Mail", "mail:SendOrder"], room: "root" },
+    { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Recipient", "mail:Mail", "mail:SendOrder", "dms:Document", "mail:MailAttachment"], room: "root" },
     { sign: "+", art: ["create"], types: ["mail:CampaignWrite"], room: "root" },
     { sign: "+", art: ["read"], types: ["mail:Mailbox", "mail:Campaign", "mail:SendLog", "base:PersonAccount", "base:Carrier"], room: "root" } ] },
 ];
@@ -176,9 +179,12 @@ export const schedules: ScheduleDef[] = [
  * - `checkModuleOnly` (before): the subtypes of the state, the rows without a mail and the
  *   progress are the module's, but
  *   a writer may detach `Preparing` and attach `Discarding`, and author and approver attach,
- *   detach and set `final` at `Stopping`.
- * - `checkRecipient` (before): `massmail:Recipient` is the module's; `mail:SendOrder` only by the
- *   module at an approved mailing; `mail:DepositOrder` never.
+ *   detach and set `final` at `Stopping`; an update that writes other types of the mailing
+ *   passes.
+ * - `checkRecipient` (before): `massmail:Recipient` is the module's; an update of a mail that
+ *   does not write it passes (`mail` sending or cancelling); `mail:SendOrder` only by the module
+ *   at an approved mailing; `mail:DepositOrder` never (seen through the `attach` hook, which runs
+ *   for every type of the mail).
  * - `checkApproval` (before update and delete; transaction on create): an approval is the
  *   module's and stands only with the `Approved` of its mailing.
  * - `syncTask` (after): the task follows the state.
@@ -187,6 +193,11 @@ export const schedules: ScheduleDef[] = [
  * - `checkTask`, `checkDeliveries` (transaction): the task fits the state; one mail or row
  *   without a mail per line, as many as the list has rows.
  * - `upgradeStock` (lifecycle `upgrade`): mailings of older versions into this form.
+ *
+ * How the kernel runs them: `update` and `delete` run the hooks of every type the object carries
+ * (`op.types` names what is written); attaching a type runs the `attach` hooks of every type of
+ * the object (`typeName` the type attached) and the `create` hooks of the type attached (`op.op`
+ * `attach`); detaching likewise `detach` and `delete` (`op.op` `detach`).
  */
 export const hooks: HookDef[] = [
   { type: "massmail:Mailing", on: "create", phase: "before", op: "checkMailing" },

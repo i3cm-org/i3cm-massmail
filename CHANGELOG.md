@@ -138,6 +138,16 @@ Against earlier states of this unreleased version:
   carries another row. The calls of `mail` and the order that writes the rows are one
   transaction: a portion whose order fails leaves no mail behind, so the module deletes nothing
   afterwards and takes no mail over.
+- **The carrier makes mails.** The profile `keeper` holds read, create, write and delete at
+  `dms:Document` and `mail:MailAttachment` in the room `root` beside `mail:Mail`: a right on
+  `mail:Mail` does not cover the inherited document part, and without it `mail` refused every new
+  mail of the carrier (`acceptList` failed with `mail.not_sender`).
+- **Hooks as the kernel runs them.** An update or delete runs the hooks of every type an object
+  carries. `checkRecipient` refused every update of a mail of a mailing by anyone but the
+  carrier, so `mail` could neither send nor cancel such a mail; it now refuses only an update that
+  writes `massmail:Recipient`. `checkModuleOnly` refused a writer's update of a prepared mailing
+  (its template) and `final` at `Stopping` set directly, through the hooks of the other subtypes
+  the mailing carries; an update that does not write the hooked type passes.
 - **Discarding works every mailbox of the campaign**: the one linked and every one a mail of the
   campaign names (kept at `Discarding.mailboxes`, new), so a mailing whose mailbox changed or was
   unlinked is discarded completely (`massmail.no_sender` no more) and a new preparation makes one

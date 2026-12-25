@@ -12,11 +12,16 @@
 //!   or `*`); writes of the caller are checked as `create@T` (create, attach), `write@T` (update,
 //!   link, unlink, content) and `delete@T` (delete, detach).
 //! - **Hooks** are read from `i3cm/module.ts` and run through [`crate::operation`]: `before`
-//!   (read only) and `after` for `create`, `update`, `delete`, `attach`, `detach`, `link`,
-//!   `unlink`, as the kernel gives them (an attach runs the `create` hooks of the type attached,
-//!   with `op` in the shape of a create; a detach its `delete` hooks; `attach` and `detach` hooks
-//!   run for every type of the object, with `typeName`), and `transaction` hooks once at the end of
-//!   a job with the list of changed objects. Depth 16.
+//!   (read only) and `after`, dispatched as the kernel (0.13.0) does: `create` runs the hooks of
+//!   the types it names; `update` and `delete` run the hooks of every type the object carries,
+//!   whatever types the operation names (`op.types` tells which it writes); an attach of `T` runs
+//!   first the `attach` hooks of every type of the object (`T` included, with `typeName`), then
+//!   the `create` hooks of `T` only, with `op` in the shape of a create (`{"op": "attach", "id",
+//!   "types": {T: values}}`); a detach likewise the `detach` hooks of every type, then the
+//!   `delete` hooks of `T` only (`op` `{"op": "detach", "id", "type"}`); `link` and `unlink` run
+//!   the hooks at both ends. The parts deleted with a whole run no hooks and get no entry of their
+//!   own. `transaction` hooks run once at the end of a job with the list of changed objects.
+//!   Depth 16.
 //! - **Jobs:** [`Fake::run`] runs an operation as one order of the kernel: when it fails, or any
 //!   order or call in it failed, everything it wrote is undone.
 //! - **mail:** `compose` with a finished `original` (`{ticket, sha256}`; without it, with a
@@ -31,8 +36,8 @@
 //!   with the marker `create@mail:CampaignWrite`, which the carrier holds unless a test takes it.
 //!   Objects of `massmail:Row` are part of their mailing: deleted and frozen with it.
 //! - **mail, campaigns:** `pauseCampaign`, `resumeCampaign`, `cancelCampaign` (in sections of
-//!   [`Fake::cancel_section`] mails: the order to send is detached and the send log says
-//!   `withdrawn`), `deleteCampaign` (releases the cancelled mails of older versions still in the
+//!   [`Fake::cancel_section`] mails: the order to send is detached, the send log says
+//!   `withdrawn` and the mail gets `sendStatus` `cancelled`, all as `mail`'s carrier), `deleteCampaign` (releases the cancelled mails of older versions still in the
 //!   send window, `inWindow`, first, 50 per call, answering `more` while some are left; then
 //!   `mail.campaign_in_use` while open mails of it exist; with `probe: true` it only answers
 //!   `{releasable, open, sent, failed, more, deletable}`) and the errors
@@ -40,7 +45,8 @@
 //!   take the mailing's `dispatcher`, a mailing with `status` `cancelled`, or the marker
 //!   `create@mail:CampaignWrite` (`mail.not_campaign_dispatcher`); every call for a campaign in
 //!   [`Fake::failing_campaigns`] fails. [`Fake::send_all`] plays the sending
-//!   drone: every mail with `mail:SendOrder` whose campaign is not paused is sent.
+//!   drone: every mail with `mail:SendOrder` whose campaign is not paused is sent, written as
+//!   `mail`'s carrier through the hooks.
 //! - **tasks:** one task per object (a second attach is `type.already_attached`), a status of
 //!   `open`, `done`, `cancelled`; a task with a `role` is never set `done` or `cancelled`
 //!   (`tasks.status_reserved`), and is not detached while an end of it is linked
@@ -978,7 +984,9 @@ impl Fake {
                 for t in types.keys() {
                     self.may_do("write", t)?;
                 }
-                let tnames: Vec<String> = types.keys().cloned().collect();
+                // as the kernel: an update runs the hooks of every type the object carries, not only
+                // of the types it names
+                let tnames = self.types_of(&id);
                 self.fire(
                     "before",
                     "update",
@@ -1031,17 +1039,20 @@ impl Fake {
                     None,
                     &json!({ "id": id, "op": op }),
                 )?;
-                // the parts of an object (`@partOf`, here `massmail:Row`) go with it
-                for child in self.parts_of(&id) {
-                    self.apply_op(&json!({ "op": "delete", "id": child }))?;
-                }
+                // the parts of an object (`@partOf`, here `massmail:Row`) go with it, as in the
+                // kernel without hooks of their own and without an entry for transaction hooks
+                let gone: Vec<String> = std::iter::once(id.clone())
+                    .chain(self.parts_of(&id))
+                    .collect();
                 self.note(&id, "delete", |c| c.deleted = true);
                 {
                     let mut k = self.k.borrow_mut();
-                    k.objects.remove(&id);
+                    for g in &gone {
+                        k.objects.remove(g);
+                    }
                     for other in k.objects.values_mut() {
                         for l in other.refs.values_mut() {
-                            l.retain(|x| *x != id);
+                            l.retain(|x| !gone.contains(x));
                         }
                         other.refs.retain(|_, l| !l.is_empty());
                     }
@@ -1079,19 +1090,21 @@ impl Fake {
                 let hop = json!({ "op": "attach", "id": id, "types": { t.clone(): values } });
                 let mut all: Vec<String> = o.parts.keys().cloned().collect();
                 all.push(t.clone());
+                // as the kernel: first the `attach` hooks of every type of the object, then the
+                // `create` hooks of the type attached
+                self.fire(
+                    "before",
+                    "attach",
+                    &all,
+                    None,
+                    &json!({ "id": id, "typeName": t, "op": hop }),
+                )?;
                 self.fire(
                     "before",
                     "create",
                     std::slice::from_ref(&t),
                     None,
                     &json!({ "id": id, "op": hop }),
-                )?;
-                self.fire(
-                    "before",
-                    "attach",
-                    &all,
-                    None,
-                    &json!({ "id": id, "typeName": t, "op": op }),
                 )?;
                 {
                     let mut k = self.k.borrow_mut();
@@ -1121,7 +1134,7 @@ impl Fake {
                     "attach",
                     &all,
                     None,
-                    &json!({ "id": id, "typeName": t, "op": op }),
+                    &json!({ "id": id, "typeName": t, "op": hop }),
                 )?;
                 Ok(None)
             }
@@ -1150,19 +1163,22 @@ impl Fake {
                     ));
                 }
                 let all: Vec<String> = o.parts.keys().cloned().collect();
-                self.fire(
-                    "before",
-                    "delete",
-                    std::slice::from_ref(&t),
-                    None,
-                    &json!({ "id": id, "op": op }),
-                )?;
+                let hop = json!({ "op": "detach", "id": id, "type": t });
+                // as the kernel: first the `detach` hooks of every type of the object, then the
+                // `delete` hooks of the type detached
                 self.fire(
                     "before",
                     "detach",
                     &all,
                     None,
-                    &json!({ "id": id, "typeName": t, "op": op }),
+                    &json!({ "id": id, "typeName": t, "op": hop }),
+                )?;
+                self.fire(
+                    "before",
+                    "delete",
+                    std::slice::from_ref(&t),
+                    None,
+                    &json!({ "id": id, "op": hop }),
                 )?;
                 self.note(&id, "detach", |c| {
                     c.detached.insert(t.clone());
@@ -1178,14 +1194,14 @@ impl Fake {
                     "delete",
                     std::slice::from_ref(&t),
                     None,
-                    &json!({ "id": id, "op": op }),
+                    &json!({ "id": id, "op": hop }),
                 )?;
                 self.fire(
                     "after",
                     "detach",
                     &all,
                     None,
-                    &json!({ "id": id, "typeName": t, "op": op }),
+                    &json!({ "id": id, "typeName": t, "op": hop }),
                 )?;
                 Ok(None)
             }
@@ -1240,9 +1256,21 @@ impl Fake {
                     .filter(|x| target.as_ref().is_none_or(|t| t == x))
                     .collect();
                 let types = self.types_of(&id);
+                // the reference of the end, for the hooks at the other end (as the kernel runs
+                // the hooks of both ends)
+                let reference = types
+                    .iter()
+                    .map(|t| format!("{t}.{end}"))
+                    .find(|r| back_end(r) != "back");
                 for other in others {
-                    let base = json!({ "id": id, "end": end, "other": other, "op": op });
+                    let base = json!({ "id": id, "end": end, "other": other, "reference": reference, "op": op });
+                    let otypes = self.types_of(&other);
+                    let back = reference.as_deref().map(back_end);
+                    let rbase = json!({ "id": other, "end": back, "other": id, "reference": reference, "op": op });
                     self.fire("before", "unlink", &types, Some(&end), &base)?;
+                    if let Some(b) = &back {
+                        self.fire("before", "unlink", &otypes, Some(b), &rbase)?;
+                    }
                     {
                         let mut k = self.k.borrow_mut();
                         let o = k.objects.get_mut(&id).unwrap();
@@ -1261,6 +1289,9 @@ impl Fake {
                     self.note(&id, "unlink", |_| {});
                     self.note(&other, "unlink", |_| {});
                     self.fire("after", "unlink", &types, Some(&end), &base)?;
+                    if let Some(b) = &back {
+                        self.fire("after", "unlink", &otypes, Some(b), &rbase)?;
+                    }
                 }
                 Ok(None)
             }
@@ -1717,6 +1748,9 @@ impl Fake {
             } else {
                 json!({ "op": "attach", "id": m, "type": SEND_LOG, "values": { "outcome": "withdrawn" } })
             });
+            // the cancel marker on the mail itself, as `mail` writes it (an update that names
+            // `mail:Mail` only)
+            ops.push(json!({ "op": "update", "id": m, "types": { MAIL: { "sendStatus": "cancelled" } } }));
             self.mail_write(Value::Array(ops))?;
         }
         Ok(json!({ "cancelled": n, "more": open.len() > n }))
@@ -1856,15 +1890,22 @@ impl Fake {
             } else {
                 "sent"
             };
-            self.edit(&m, |o| {
-                o.parts.remove(SEND_ORDER);
-                let mut l = Map::new();
-                l.insert("outcome".into(), json!(outcome));
-                o.parts.insert(SEND_LOG.into(), l);
-                if outcome == "sent" {
-                    o.frozen = true;
-                }
-            });
+            // as `mail`'s carrier, through the hooks: the order to send goes, the log and the
+            // status of the mail say what happened
+            let log = if self.carries(&m, SEND_LOG) {
+                json!({ "op": "update", "id": m, "types": { SEND_LOG: { "outcome": outcome } } })
+            } else {
+                json!({ "op": "attach", "id": m, "type": SEND_LOG, "values": { "outcome": outcome } })
+            };
+            self.mail_write(json!([
+                { "op": "detach", "id": m, "type": SEND_ORDER },
+                log,
+                { "op": "update", "id": m, "types": { MAIL: { "sendStatus": outcome } } },
+            ]))
+            .expect("mail sends a mail of a campaign");
+            if outcome == "sent" {
+                self.edit(&m, |o| o.frozen = true);
+            }
             n += 1;
         }
         n

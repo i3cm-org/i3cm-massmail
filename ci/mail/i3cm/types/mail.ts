@@ -58,3 +58,9 @@ export class DepositOrder {
 export class CampaignWrite {
   note?: string;
 }
+
+/** An attachment of a mail: named in the rights of the carrier only (stand-in). */
+@ns("mail")
+export class MailAttachment {
+  filename?: string;
+}

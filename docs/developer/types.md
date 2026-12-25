@@ -249,7 +249,7 @@ stores the finished message with `mail:compose` (`original`, `campaign` the id o
 `key` the line, the recipients as `to`, `cc` and `bcc`; `mail` keeps the line as the mail's
 `campaignKey`) and attaches this part. Only a built mail carries it; a row that becomes no mail
 is a [`massmail:Row`](#massmailrow). Only the module writes it (hook
-`checkRecipient`). The same hook lets only the module attach `mail:SendOrder` to such a mail, and
+`checkRecipient`); `mail` updates the rest of the mail (sending, cancelling) as before. The same hook lets only the module attach `mail:SendOrder` to such a mail, and
 nobody `mail:DepositOrder`.
 
 | Attribute | Type | Meaning |

@@ -1,5 +1,12 @@
 //! The hooks of the module (`i3cm/module.ts`).
 //!
+//! The kernel (0.13.0) dispatches object hooks so: `create` runs the hooks of the types it names;
+//! `update` and `delete` the hooks of every type the object carries (`op.types` tells which it
+//! writes); attaching `T` runs the `attach` hooks of every type of the object (with `typeName`
+//! `T`) and the `create` hooks of `T` only (`op.op` `attach`); detaching `T` the `detach` hooks of
+//! every type and the `delete` hooks of `T` only (`op.op` `detach`); `link` and `unlink` the hooks
+//! at both ends. Parts deleted with their whole run no hooks.
+//!
 //! Object hooks, phase `before` (read only, may refuse):
 //! - `checkMailing`: what a writer of a mailing may change. Template, mailbox, letterhead and list
 //!   change only in a draft, after a failed preparation, or while the mailing is prepared and not
@@ -9,15 +16,21 @@
 //!   A mailing with prepared mails is not deleted (`massmail.has_deliveries`: discard it with
 //!   `then: "delete"`), an approved one never.
 //! - `checkModuleOnly`: the subtypes of the state and the rows without a mail (`massmail:Row`) are
-//!   written by the module only, with these exceptions: a writer of the mailing may detach `Preparing` (the preparation
+//!   written by the module only. An update that does not write the hooked type passes (the kernel
+//!   runs the `update` hooks of every type the mailing carries: a writer changing the template of
+//!   a prepared mailing runs the hook of `Prepared`; `checkMailing` decides). Exceptions: a writer of the mailing may detach `Preparing` (the preparation
 //!   stops; prepared mails are discarded) and attach `Discarding` (with `then` and nothing else;
 //!   `then: "delete"` only who may delete the mailing);
 //!   `Stopping` is
 //!   attached, detached and set `final` by whoever may (profiles `author` and `approver`), but an
 //!   ending is not undone. Deleting the whole mailing passes (see `checkMailing`).
-//! - `checkRecipient`: `massmail:Recipient` is the module's; `mail:SendOrder` is attached to a mail
-//!   of a mailing only by the module, and only once the mailing is approved; `mail:DepositOrder`
-//!   never (a prepared mail does not go to the archive).
+//! - `checkRecipient`: `massmail:Recipient` is the module's (created, attached, written, detached
+//!   and deleted with its mail by the carrier only; an update of the mail that does not write
+//!   `massmail:Recipient`, such as `mail` sending or cancelling it, passes); `mail:SendOrder` is
+//!   attached to a mail of a mailing only by the module, and only once the mailing is approved;
+//!   `mail:DepositOrder` never (a prepared mail does not go to the archive). The kernel runs the
+//!   `attach` hooks of every type of the mail, so the hook on `massmail:Recipient` sees the order
+//!   to send attached.
 //! - `checkApproval` (`update`, `delete`): only the module changes or deletes an approval.
 //!
 //! Object hooks, phase `after` (as the carrier):
@@ -62,6 +75,16 @@ fn on(params: &Value) -> String {
 
 fn values_of<'a>(params: &'a Value, t: &str) -> Option<&'a Map<String, Value>> {
     params.pointer("/op/types")?.get(t)?.as_object()
+}
+
+/// Whether the operation a hook runs for names type `t` (`op.types` of a create, update or
+/// attach). The kernel runs the `update` and `delete` hooks of every type an object carries, so
+/// a hook on `T` sees updates that write other types of the object as well.
+fn names_type(params: &Value, t: &str) -> bool {
+    params
+        .pointer("/op/types")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key(t))
 }
 
 fn fixed(id: &str, s: State) -> String {
@@ -185,6 +208,11 @@ pub fn check_module_only(host: &dyn Host, params: &Value) -> Result<Value, Strin
     let t = str_param(params, "type").unwrap_or_default();
     let id = str_param(params, "id").unwrap_or_default();
     let op = op_kind(params);
+    // an update of the object that does not write `t` (the template of a prepared mailing, its
+    // task, `final` of `Stopping`): the hook of `t` runs only because the object carries it
+    if op == "update" && !names_type(params, &t) {
+        return Ok(json!({}));
+    }
     // deleting the whole mailing: `checkMailing` decides
     if op == "delete" && t != PROGRESS && t != ROW {
         return Ok(json!({}));
@@ -267,7 +295,17 @@ fn mailing_of_mail(host: &dyn Host, mail: &Value) -> Result<Option<Value>, Strin
 }
 
 /// `checkRecipient` (before `create`, `update`, `delete` of `massmail:Recipient`, and before
-/// `attach` of any type to a mail carrying it).
+/// `attach` and `detach` of any type at a mail carrying it).
+///
+/// The kernel runs the `update` and `delete` hooks of every type a mail carries, so this hook sees
+/// every update of a mail of a mailing, also the writes of `mail` itself (sending, cancelling,
+/// releasing the send window) and of persons on other types. Only an update that writes
+/// `massmail:Recipient` is refused; `mail` guards the rest of its campaign mails itself
+/// (`mail:CampaignWrite`). A whole delete of such a mail stays the carrier's: `mail` deletes no
+/// campaign mail (cancelling and deleting a campaign detach the order to send and update the
+/// mails, as `mail`'s own carrier), the module deletes them when it discards. Detaching any type
+/// passes (`mail` takes back the order to send); detaching `massmail:Recipient` itself runs its
+/// `delete` hooks and is the carrier's.
 pub fn check_recipient(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let system = host.is_system()?;
     let id = str_param(params, "id").unwrap_or_default();
@@ -296,6 +334,9 @@ pub fn check_recipient(host: &dyn Host, params: &Value) -> Result<Value, String>
         return Ok(json!({}));
     }
     if on(params) == "detach" || system {
+        return Ok(json!({}));
+    }
+    if on(params) == "update" && !names_type(params, RECIPIENT) {
         return Ok(json!({}));
     }
     Err(error(
