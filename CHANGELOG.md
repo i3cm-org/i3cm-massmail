@@ -8,8 +8,19 @@
   `sending` (or `stopped`) for good. The schedule `watch` reads the campaign of every sending or
   stopped mailing: when it is cancelled or gone, the mailing ends as if stopped with `final`
   (`Stopping` with `final` while mails still carry the order, and the operations drone withdraws
-  them; otherwise it is closed at once with `reason: "ended"`). Nothing more is sent. `watch`
-  answers `ended` as well.
+  them; otherwise it is closed at once). Nothing more is sent. `watch` answers `ended` as well.
+- **`watch` never ends a mailing on a campaign it merely does not find.** The carrier's read of a
+  campaign comes back empty also where its rights do not reach (a private mailbox's room); a
+  campaign not found is confirmed with `mail` itself (`mail:deleteCampaign` with `probe: true`,
+  `campaign: null`), asked only where the carrier may ask, after the other work of a run and only
+  in a run that wrote nothing else (a failing call aborts the whole order), at most three times
+  per run. Unconfirmed, the mailing stays as it is; `watch` counts it in `unconfirmed`. A failing
+  read of a campaign decides nothing. A mailing with no mail at `mail` is never ended for want of
+  a campaign.
+- **The reason of a close follows from the mails alone:** `ended` when a mail was withdrawn (or a
+  hand-over stopped half-way left mails without the order), else `sent`, the same for a cancelled
+  and a deleted campaign, sending or stopped. A campaign cancelled after all its mails went out
+  closes the mailing as `sent`.
 
 ### Changed
 
@@ -26,6 +37,12 @@
   are taken back also without a campaign, a cancelled campaign holds its mails back and may still
   be paused and resumed. New tests: the order to send at a closed mailing and at a mail whose
   mailing is missing is refused.
+- The test double can hide objects from every query of the module, the carrier's included, while
+  `mail` still finds them, and can fail the queries of a type. New tests: a failing campaign read
+  and a campaign out of the carrier's sight leave the mailing as it is; a campaign `mail`
+  confirms gone ends a sending and a stopped mailing; `mail` is asked only in a run that wrote
+  nothing else; a stopped mailing watched and resumed goes on; a mailing of no mail, stopped, is
+  not ended. The test of the keeper's rights reads the profile's entries instead of its lines.
 
 ## 0.4.0 (2026-12-25)
 

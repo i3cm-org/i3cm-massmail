@@ -34,7 +34,7 @@ subtypes attached to it, see [the state](#the-state-of-a-mailing).
 | `resume` | `id` | `{mailing, state}`: detaches `massmail:Stopping` in the caller's identity |
 | `stepCancel` | `id`, optional `portion` | `{more, tx, portion, cancelled}`: one section of ending a mailing *(system)*; every call may be repeated |
 | `confirmClose` | `id` | `{mailing, closedAt, closedBy}`: the author confirms [the closing task](#tasks) of a closed mailing; the module ends the task and writes `Closed.closedAt` and `closedBy` *(system)*. The hourly check freezes the mailing afterwards |
-| `watch` | optional `max` (the most mailings the run writes; at most 200, the default) | the module's [hourly check](#the-hourly-check-watch), run by the kernel as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{visited, closed, frozen, tasks, ended, left, unfreezable}` |
+| `watch` | optional `max` (the most mailings the run writes; at most 200, the default) | the module's [hourly check](#the-hourly-check-watch), run by the kernel as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{visited, closed, frozen, tasks, ended, left, unfreezable, unconfirmed}` |
 | `watchUpgrade` | none | the schedule (every five minutes, one mailing per run) for the mailings of an older version [the upgrade](#the-upgrade-from-030) left waiting, run as the carrier `system`; anyone else gets `massmail.module_only`. Answers `{migrated, waiting}` |
 
 `upgradeStock` and the handlers of the hooks are operations too, marked `hookOnly`: no request
@@ -418,7 +418,8 @@ already, without `final`, answers the state and writes nothing.
 
 A campaign cancelled or deleted at `mail` past the module ends the mailing the same way: the
 [hourly check](#the-hourly-check-watch) notices it and sets `final` (or closes the mailing at
-once when no mail still carries the order). Cancelling at `mail` takes the orders back; the mails
+once when no mail still carries the order); a deleted campaign only once `mail` itself confirms
+it gone. Cancelling at `mail` takes the orders back; the mails
 themselves stay `draft` at `mail`, their send log says `withdrawn`.
 
 A stop holds back only what has not gone out yet. Pausing and cancelling are the campaign
@@ -592,17 +593,29 @@ The module declares one schedule, `watch`, every hour, as the carrier. It does w
 happen:
 
 - An approved mailing whose hand-over is done, that is not stopped, and none of whose mails still
-  carries the order to send, is closed: `massmail:Closed` with `reason: "sent"` and the numbers
-  counted over its mails and rows without a mail (`mails`, `handed`, `sent`, `failed`, `cancelled`, `skippedRows`,
+  carries the order to send, is closed: `massmail:Closed` with the numbers counted over its mails
+  and rows without a mail (`mails`, `handed`, `sent`, `failed`, `cancelled`, `skippedRows`,
   `errorRows`).
 - An approved mailing, sending or stopped, whose campaign was cancelled or deleted at `mail`
   without the module (by an account that may write the campaigns there, `mail:CampaignWrite`)
   ends as if it had been stopped with `final`, and nothing more is sent. While mails of it still
   carry the order to send, `massmail:Stopping` is attached with `final` (or gets `final`); the
   mailing is `ending`, and the operations drone withdraws the rest with `stepCancel` and closes it
-  with `reason: "ended"`. Without such mails it is closed at once with `reason: "ended"` and the
-  numbers. A sending mailing whose campaign is gone and none of whose mails was withdrawn sent all
-  its mails: it is closed with `reason: "sent"`.
+  with `reason: "ended"`. Without such mails it is closed at once with the numbers.
+- The reason of a close by the hourly check follows from the mails alone, the same rule in every
+  case: `ended` when a mail of the mailing was withdrawn (or a hand-over stopped half-way left
+  mails without the order), else `sent`. A campaign cancelled after all mails had gone out closes
+  the mailing as `sent`.
+- A cancelled campaign is seen in the carrier's read of the campaign. A campaign the carrier does
+  not find is never taken as deleted on that read alone: it may lie in a room the carrier's rights
+  do not reach (a private mailbox's room, say). The module then asks `mail` itself, with
+  `mail:deleteCampaign` and `probe: true`, which only looks and reads the campaign as `mail`; only
+  the answer `campaign: null` ends the mailing. Asked only where the carrier reads the mailbox and
+  may create `mail:Mail` and `mail:CampaignWrite` in its room. Otherwise, or while `mail` still
+  finds the campaign, the mailing stays as it is and is counted in `unconfirmed`. A read of the
+  campaign that fails decides nothing either. Two cases need no campaign and are not asked: a
+  mailing with no mail at `mail` (all rows left out) never had one, and a sending mailing none of
+  whose mails carries the order closes by its mails alone.
 - A closed mailing gets its closing task; once its author confirmed it (`confirmClose`), the
   mailing is frozen.
 - A prepared mailing that is not approved, and one with an error of its list, get the task that
@@ -616,12 +629,16 @@ wait for the next run. Only mailings whose listed form shows work are visited: o
 sending or stopped (its campaign is read at `mail`, one query), a closed one that is confirmed or whose task is not in step, a checked one (the
 fingerprint of its inputs is read on the visit), and any other not approved whose task is not in
 step. A confirmed mailing that cannot be frozen (a failure of the kernel or open work of another
-module hangs on it; filter `freezable`) is skipped and counted, so that the others go on. More
+module hangs on it; filter `freezable`) is skipped and counted, so that the others go on. A call
+that fails aborts the whole order, so `mail` is asked about a campaign only after the other work
+of a run, only in a run that wrote nothing else, at most three times per run, and no more once a
+mailing was ended on its answer; the others are asked in a later run. More
 than 20000 open mailings of one kind are an error (`massmail.too_many_open`): close or delete old
-mailings. The answer is `{visited, closed, frozen, tasks, ended, left, unfreezable}`: mailings
-looked at, closed, frozen, with a task brought in step, ended because their campaign went at
-`mail` (set ending, or closed at once and then counted in `closed` too), left for the next run,
-and confirmed but not to be frozen. The mailings of an older version the upgrade left waiting have a schedule of their own,
+mailings. The answer is `{visited, closed, frozen, tasks, ended, left, unfreezable,
+unconfirmed}`: mailings looked at, closed, frozen, with a task brought in step, ended (set ending,
+or closed with `reason: "ended"` and then counted in `closed` too), left for the next run,
+confirmed but not to be frozen, and those whose campaign the carrier did not find while `mail`
+did not confirm it gone in this run. The mailings of an older version the upgrade left waiting have a schedule of their own,
 `watchUpgrade` (see [the upgrade](#the-upgrade-from-030)). So a mailing is closed up to an hour after `mail` sent its last
 mail, or later when many mailings are open.
 

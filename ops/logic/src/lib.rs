@@ -83,6 +83,9 @@ pub const SEND_ORDER: &str = "mail:SendOrder";
 pub const DEPOSIT_ORDER: &str = "mail:DepositOrder";
 pub const SEND_LOG: &str = "mail:SendLog";
 pub const CAMPAIGN: &str = "mail:Campaign";
+/// The marker right of a mailing module's carrier at `mail`: it may write the unsent mails of
+/// its campaigns and cancel, delete and probe their campaigns.
+pub const CAMPAIGN_WRITE: &str = "create@mail:CampaignWrite";
 
 pub const LINK_APPROVAL: &str = "massmail:Approval.mailing";
 pub const LINK_APPROVED: &str = "massmail:Approved.approval";

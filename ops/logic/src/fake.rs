@@ -10,7 +10,9 @@
 //!   them; transaction hooks as the carrier.
 //! - **Rights:** everything is allowed except what [`Fake::deny`] names for an account (`art@type`
 //!   or `*`); writes of the caller are checked as `create@T` (create, attach), `write@T` (update,
-//!   link, unlink, content) and `delete@T` (delete, detach).
+//!   link, unlink, content) and `delete@T` (delete, detach). Objects in [`Fake::veiled`] are
+//!   found by no query of the module, the carrier's included (as in a room its rights do not
+//!   reach), while `mail` finds them; a query of a type in [`Fake::failing_queries`] fails.
 //! - **Hooks** are read from `i3cm/module.ts` and run through [`crate::operation`]: `before`
 //!   (read only) and `after`, dispatched as the kernel (0.13.0-alpha.1) does: `create` runs the hooks of
 //!   the types it names; `update` and `delete` run the hooks of every type the object carries,
@@ -119,9 +121,6 @@ const COMPOSE_BUILD: [&str; 7] = [
     "attachments",
 ];
 
-/// The marker right of a mailing module's carrier to write an unsent mail of a campaign.
-pub(crate) const CAMPAIGN_WRITE: &str = "create@mail:CampaignWrite";
-
 /// Open mails `deleteCampaign` reads (and counts) at most.
 pub const OPEN_READ: usize = 100;
 
@@ -186,6 +185,11 @@ pub(crate) struct Fake {
     /// Objects nobody of the module reads, the carrier included: references to them are left out
     /// of every view.
     pub unreadable: RefCell<BTreeSet<String>>,
+    /// Objects the module's queries do not find, the carrier's included (a room its rights do
+    /// not reach); `mail` finds them.
+    pub veiled: RefCell<BTreeSet<String>>,
+    /// Types every query of the module for which fails (`query.failed`).
+    pub failing_queries: RefCell<BTreeSet<String>>,
     clock: RefCell<DateTime<Utc>>,
     /// Milliseconds the clock moves on at every reading.
     pub tick: RefCell<i64>,
@@ -384,6 +388,8 @@ impl Fake {
             denied: RefCell::new(BTreeMap::new()),
             hidden: RefCell::new(BTreeSet::new()),
             unreadable: RefCell::new(BTreeSet::new()),
+            veiled: RefCell::new(BTreeSet::new()),
+            failing_queries: RefCell::new(BTreeSet::new()),
             clock: RefCell::new(Utc.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap()),
             tick: RefCell::new(0),
             calls: RefCell::new(vec![]),
@@ -1380,6 +1386,7 @@ impl Fake {
         let limit = f.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
         let after = f.get("after").and_then(Value::as_str).map(String::from);
         let hidden = self.hidden.borrow().clone();
+        let veiled = self.veiled.borrow().clone();
         let k = self.k.borrow();
         let mut found: Vec<Value> = k
             .objects
@@ -1387,6 +1394,7 @@ impl Fake {
             .filter(|(id, o)| {
                 o.parts.contains_key(&t)
                     && (system || !hidden.contains(*id))
+                    && !veiled.contains(*id)
                     && after.as_ref().is_none_or(|a| *id > a)
             })
             .filter(|(_, o)| {
@@ -1415,6 +1423,19 @@ impl Fake {
     }
 
     // ---------- mail ----------
+
+    /// A query of a type in [`Fake::failing_queries`] fails; a read aborts no order.
+    fn query_fails(&self, t: &str) -> Result<(), String> {
+        if self.failing_queries.borrow().contains(t) {
+            return Err(kerr(
+                "query.failed",
+                503,
+                "the query failed",
+                json!({ "type": t }),
+            ));
+        }
+        Ok(())
+    }
 
     fn campaign_of(&self, mailbox: &str, campaign: &str) -> Option<String> {
         self.k
@@ -1988,6 +2009,7 @@ impl Host for Fake {
     }
 
     fn query(&self, t: &str, f: &Value) -> Result<Value, String> {
+        self.query_fails(t)?;
         Ok(self.query_in(t, f, self.who() == CARRIER))
     }
 
@@ -2014,6 +2036,7 @@ impl Host for Fake {
     }
 
     fn query_as_system(&self, t: &str, f: &Value) -> Result<Value, String> {
+        self.query_fails(t)?;
         Ok(self.query_in(t, f, true))
     }
 
