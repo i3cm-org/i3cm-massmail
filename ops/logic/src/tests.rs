@@ -4,6 +4,7 @@ use serde_json::{Map, Value, json};
 
 use crate::fake::*;
 use crate::state::State;
+use crate::watch::MAX_PROBES;
 use crate::*;
 
 fn err_id(e: &str) -> String {
@@ -4253,13 +4254,13 @@ fn watch_leaves_a_mailing_whose_campaign_it_does_not_see_while_mail_has_it() {
     assert!(probes.iter().all(|p| p["probe"] == json!(true)));
     assert_eq!(h.of_type(CAMPAIGN).len(), 2);
     // whoever may not ask mail is not asked: nothing is decided
-    h.deny(CARRIER, CAMPAIGN_WRITE);
+    h.deny_at(CARRIER, MAIL_ROOM, &format!("create@{MAIL}"));
     let r = h.run_as_system("watch", &json!({})).unwrap();
     assert_eq!(r["unconfirmed"], 2, "{r}");
     assert_eq!(h.calls_of("mail:deleteCampaign").len(), 2);
     assert_eq!(state_of(&h, &open), "sending");
     // its mails all out, the sending one closes by its mails alone, unasked
-    h.denied.borrow_mut().clear();
+    h.denied_at.borrow_mut().clear();
     assert_eq!(h.send_all(&[]), 3);
     let r = h.run_as_system("watch", &json!({})).unwrap();
     assert_eq!(r["closed"], 1, "{r}");
@@ -4393,4 +4394,229 @@ fn a_stopped_mailing_without_mails_is_not_ended_for_want_of_a_campaign() {
     let r = h.run_as_system("watch", &json!({})).unwrap();
     assert_eq!(r["closed"], 1, "{r}");
     assert_eq!(h.attrs(&id, CLOSED)["reason"], json!("sent"));
+}
+
+/// `n` sending mailings, approved a minute apart (so that `watch` works them in this order).
+fn sending_in_turn(h: &Fake, n: usize, mails: usize) -> Vec<String> {
+    (0..n)
+        .map(|_| {
+            h.advance(60);
+            sending(h, mails)
+        })
+        .collect()
+}
+
+#[test]
+fn watch_makes_at_most_max_probes_calls_in_a_run() {
+    let h = Fake::new();
+    let ids = sending_in_turn(&h, 4, 1);
+    for id in &ids {
+        veil_campaign(&h, id);
+    }
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["unconfirmed"], 4, "{r}");
+    assert_eq!(h.calls_of("mail:deleteCampaign").len(), MAX_PROBES);
+    for id in &ids {
+        assert_eq!(state_of(&h, id), "sending");
+    }
+}
+
+#[test]
+fn a_failing_probe_aborts_the_run_and_decides_nothing() {
+    let h = Fake::new();
+    let id = sending(&h, 2);
+    drop_campaign(&h, &id);
+    h.failing_campaigns.borrow_mut().insert(id.clone());
+    let e = h.run_as_system("watch", &json!({})).unwrap_err();
+    assert_eq!(err_id(&e), "lock.held");
+    assert_eq!(state_of(&h, &id), "sending");
+    assert_eq!(h.of_type(SEND_ORDER).len(), 2);
+    h.failing_campaigns.borrow_mut().clear();
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["ended"], 1, "{r}");
+    assert_eq!(state_of(&h, &id), "ending");
+}
+
+#[test]
+fn watch_asks_no_further_once_a_probe_ended_a_mailing() {
+    let h = Fake::new();
+    let ids = sending_in_turn(&h, 2, 1);
+    for id in &ids {
+        drop_campaign(&h, id);
+    }
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["ended"], 1, "{r}");
+    assert_eq!(r["unconfirmed"], 1, "{r}");
+    assert_eq!(h.calls_of("mail:deleteCampaign").len(), 1);
+    let states: Vec<String> = ids.iter().map(|id| state_of(&h, id)).collect();
+    assert!(states.contains(&"ending".to_string()), "{states:?}");
+    assert!(states.contains(&"sending".to_string()), "{states:?}");
+    // the next run asks for the other (the ending one is no longer asked about)
+    h.advance(3600);
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["ended"], 1, "{r}");
+    for id in &ids {
+        assert_eq!(state_of(&h, id), "ending");
+    }
+}
+
+#[test]
+fn only_the_answer_campaign_null_of_a_probe_ends_a_mailing() {
+    let h = Fake::new();
+    let id = sending(&h, 2);
+    drop_campaign(&h, &id);
+    for answer in [
+        json!({ "probe": true, "campaign": "c9", "deletable": false }),
+        json!({ "campaign": null }),
+        json!({ "probe": true }),
+        json!({ "probe": true, "campaign": 7 }),
+    ] {
+        h.answer("mail:deleteCampaign", Ok(answer.clone()));
+        let r = h.run_as_system("watch", &json!({})).unwrap();
+        assert_eq!(r["ended"], 0, "{answer} {r}");
+        assert_eq!(r["unconfirmed"], 1, "{answer} {r}");
+        assert_eq!(state_of(&h, &id), "sending", "{answer}");
+    }
+    assert_eq!(h.calls_of("mail:deleteCampaign").len(), 4);
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["ended"], 1, "{r}");
+    assert_eq!(state_of(&h, &id), "ending");
+}
+
+#[test]
+fn a_mailing_stopped_half_way_through_its_hand_over_closes_as_ended() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(120));
+    approve(&h, &id, 120).unwrap();
+    h.as_("acct-drone");
+    assert_eq!(
+        h.run("stepHandOver", &json!({ "id": id })).unwrap()["more"],
+        json!(true)
+    );
+    h.as_("acct-author");
+    let handed = h.of_type(SEND_ORDER).len();
+    assert!(handed > 0 && handed < 120, "{handed}");
+    assert_eq!(h.send_all(&[]), handed);
+    h.run("stop", &json!({ "id": id })).unwrap();
+    assert_eq!(state_of(&h, &id), "stopped");
+    assert!(h.carries(&id, HANDOVER));
+    drop_campaign(&h, &id);
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["closed"], 1, "{r}");
+    assert_eq!(r["ended"], 1, "{r}");
+    let c = h.attrs(&id, CLOSED);
+    assert_eq!(c["reason"], json!("ended"));
+    assert_eq!(c["sent"], json!(handed));
+    assert_eq!(c["cancelled"], 0);
+}
+
+#[test]
+fn mailings_never_confirmed_do_not_keep_a_deleted_campaign_from_being_confirmed() {
+    // four whose campaign mail still has (each costs a call), then one really deleted: the start
+    // of the list moves on every hour, so it is asked within ceil(5 / MAX_PROBES) runs
+    let h = Fake::new();
+    let ids = sending_in_turn(&h, 5, 1);
+    for id in &ids[..4] {
+        veil_campaign(&h, id);
+    }
+    drop_campaign(&h, &ids[4]);
+    let bound = ids.len().div_ceil(MAX_PROBES);
+    let mut runs = 0;
+    while state_of(&h, &ids[4]) != "ending" {
+        assert!(runs < bound, "not confirmed within {bound} runs");
+        let before = h.calls_of("mail:deleteCampaign").len();
+        h.run_as_system("watch", &json!({})).unwrap();
+        assert!(h.calls_of("mail:deleteCampaign").len() - before <= MAX_PROBES);
+        runs += 1;
+        h.advance(3600);
+    }
+    for id in &ids[..4] {
+        assert_eq!(state_of(&h, id), "sending");
+    }
+
+    // four the carrier may not ask about (a deleted mailbox, a mailbox in a room where it holds
+    // no rights at `mail`) spend nothing: the deleted one is confirmed in the first run
+    let h = Fake::new();
+    h.put(
+        "mb-private",
+        "r-private",
+        MAILBOX,
+        json!({ "name": "Private", "account": "me@example.org" }),
+    );
+    h.deny_at(CARRIER, "r-private", &format!("create@{MAIL}"));
+    let ids = sending_in_turn(&h, 5, 1);
+    for (i, id) in ids[..4].iter().enumerate() {
+        let mb = if i % 2 == 0 { "mb-gone" } else { "mb-private" };
+        h.edit(id, |o| {
+            o.refs.insert("mailbox".into(), vec![mb.into()]);
+        });
+    }
+    drop_campaign(&h, &ids[4]);
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["ended"], 1, "{r}");
+    assert_eq!(r["unconfirmed"], 4, "{r}");
+    assert_eq!(h.calls_of("mail:deleteCampaign").len(), 1);
+    assert_eq!(state_of(&h, &ids[4]), "ending");
+}
+
+#[test]
+fn watch_asks_its_rights_at_the_room_the_mailbox_points_to() {
+    let mail_art = format!("create@{MAIL}");
+    let setup = || {
+        let h = Fake::new();
+        let id = sending(&h, 2);
+        // the mailbox lies in one room and points to another: mail asks at the one it points to
+        h.edit("mb1", |o| {
+            o.refs.insert("room".into(), vec!["r-home".into()]);
+        });
+        drop_campaign(&h, &id);
+        (h, id)
+    };
+    // no rights where it lies, all where it points to: asked, and ended
+    let (h, id) = setup();
+    h.deny_at(CARRIER, MAIL_ROOM, &mail_art);
+    h.deny_at(CARRIER, MAIL_ROOM, CAMPAIGN_WRITE);
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["ended"], 1, "{r}");
+    assert_eq!(state_of(&h, &id), "ending");
+    // all rights where it lies, none where it points to: not asked (mail would refuse)
+    let (h, id) = setup();
+    h.deny_at(CARRIER, "r-home", &mail_art);
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["unconfirmed"], 1, "{r}");
+    assert!(h.calls_of("mail:deleteCampaign").is_empty());
+    assert_eq!(state_of(&h, &id), "sending");
+    // without the marker there, the dispatcher of the mailing still asks, as mail lets it
+    let (h, id) = setup();
+    h.deny_at(CARRIER, "r-home", CAMPAIGN_WRITE);
+    h.deny_at(CARRIER, "r-home", "create@mail:SendRight");
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["ended"], 1, "{r}");
+    assert_eq!(state_of(&h, &id), "ending");
+    // neither marker, nor dispatcher, nor sender: not asked
+    let (h, id) = setup();
+    h.deny_at(CARRIER, "r-home", CAMPAIGN_WRITE);
+    h.deny_at(CARRIER, "r-home", "create@mail:SendRight");
+    h.edit(&id, |o| {
+        o.parts
+            .get_mut(MAILING)
+            .unwrap()
+            .insert("dispatcher".into(), json!("acct-approver"));
+    });
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["unconfirmed"], 1, "{r}");
+    assert!(h.calls_of("mail:deleteCampaign").is_empty());
+    assert_eq!(state_of(&h, &id), "sending");
+    // the sender of the mailbox asks without being the dispatcher
+    let (h, id) = setup();
+    h.deny_at(CARRIER, "r-home", CAMPAIGN_WRITE);
+    h.edit(&id, |o| {
+        o.parts
+            .get_mut(MAILING)
+            .unwrap()
+            .insert("dispatcher".into(), json!("acct-approver"));
+    });
+    let r = h.run_as_system("watch", &json!({})).unwrap();
+    assert_eq!(r["ended"], 1, "{r}");
+    assert_eq!(state_of(&h, &id), "ending");
 }

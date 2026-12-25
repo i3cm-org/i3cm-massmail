@@ -610,9 +610,13 @@ happen:
   not find is never taken as deleted on that read alone: it may lie in a room the carrier's rights
   do not reach (a private mailbox's room, say). The module then asks `mail` itself, with
   `mail:deleteCampaign` and `probe: true`, which only looks and reads the campaign as `mail`; only
-  the answer `campaign: null` ends the mailing. Asked only where the carrier reads the mailbox and
-  may create `mail:Mail` and `mail:CampaignWrite` in its room. Otherwise, or while `mail` still
-  finds the campaign, the mailing stays as it is and is counted in `unconfirmed`. A read of the
+  the answer `campaign: null` ends the mailing. The module asks only where `mail` would grant the
+  call, checking the rights as `mail` does: the carrier reads the mailbox as a mailbox, and at the
+  room of the mailbox (the room it points to, its `room` reference; without one, every room it
+  lies in, since `mail` then takes the first that is not one of its work rooms) it may create
+  `mail:Mail` and either `mail:CampaignWrite`, or is the mailing's `dispatcher`, or may create
+  `mail:SendRight`. Otherwise, or while `mail` still finds the campaign, the mailing stays as it
+  is and is counted in `unconfirmed`. A read of the
   campaign that fails decides nothing either. Two cases need no campaign and are not asked: a
   mailing with no mail at `mail` (all rows left out) never had one, and a sending mailing none of
   whose mails carries the order closes by its mails alone.
@@ -631,8 +635,16 @@ fingerprint of its inputs is read on the visit), and any other not approved whos
 step. A confirmed mailing that cannot be frozen (a failure of the kernel or open work of another
 module hangs on it; filter `freezable`) is skipped and counted, so that the others go on. A call
 that fails aborts the whole order, so `mail` is asked about a campaign only after the other work
-of a run, only in a run that wrote nothing else, at most three times per run, and no more once a
-mailing was ended on its answer; the others are asked in a later run. More
+of a run, only in a run that wrote nothing else and before its 6 seconds are up, with at most
+three calls per run (a mailing the carrier may not ask about costs none), and no more once a
+mailing was ended on its answer; the others are asked in a later run. The mailings to confirm are
+taken oldest first, but the list starts at another place every hour (three places on, counted
+round), so mailings that are never confirmed (their campaign lies where only `mail` sees it) do
+not keep the others from being asked: with a run every hour, each of `n` such mailings is among
+the first asked within `ceil(n / 3)` runs. **Limit:** a run that writes anything else (a close,
+a freeze, a task) asks nothing, so an installation whose hourly check writes in every run never
+confirms a missing campaign; its mailings stay `sending` or `stopped` and are counted in
+`unconfirmed` until a quiet run comes, or someone stops them with `final`. More
 than 20000 open mailings of one kind are an error (`massmail.too_many_open`): close or delete old
 mailings. The answer is `{visited, closed, frozen, tasks, ended, left, unfreezable,
 unconfirmed}`: mailings looked at, closed, frozen, with a task brought in step, ended (set ending,

@@ -13,10 +13,19 @@
   campaign comes back empty also where its rights do not reach (a private mailbox's room); a
   campaign not found is confirmed with `mail` itself (`mail:deleteCampaign` with `probe: true`,
   `campaign: null`), asked only where the carrier may ask, after the other work of a run and only
-  in a run that wrote nothing else (a failing call aborts the whole order), at most three times
-  per run. Unconfirmed, the mailing stays as it is; `watch` counts it in `unconfirmed`. A failing
+  in a run that wrote nothing else (a failing call aborts the whole order), with at most three
+  calls per run. Unconfirmed, the mailing stays as it is; `watch` counts it in `unconfirmed`. A failing
   read of a campaign decides nothing. A mailing with no mail at `mail` is never ended for want of
   a campaign.
+- **Every missing campaign is confirmed in time.** Only calls actually made count against the
+  three per run: a mailing the carrier may not ask about (a private or deleted mailbox) costs
+  none. The list of mailings to confirm starts three places further on every hour, so mailings
+  that are never confirmed no longer keep a deleted campaign behind them from being asked. The
+  rights are checked as `mail` checks them for `deleteCampaign`: at the room the mailbox points
+  to (else every room it lies in), `create` of `mail:Mail` and the marker `mail:CampaignWrite`,
+  the mailing's dispatcher or `mail:SendRight`, so a call the module makes is not refused for
+  rights. Documented limit: a run that writes anything else asks nothing, so an installation whose
+  `watch` writes in every run never confirms.
 - **The reason of a close follows from the mails alone:** `ended` when a mail was withdrawn (or a
   hand-over stopped half-way left mails without the order), else `sent`, the same for a cancelled
   and a deleted campaign, sending or stopped. A campaign cancelled after all its mails went out
@@ -43,6 +52,13 @@
   confirms gone ends a sending and a stopped mailing; `mail` is asked only in a run that wrote
   nothing else; a stopped mailing watched and resumed goes on; a mailing of no mail, stopped, is
   not ended. The test of the keeper's rights reads the profile's entries instead of its lines.
+- The test double knows the room of a mailbox (its `room` reference, else where it lies) and
+  rights refused at one room, and checks `cancelCampaign` and `deleteCampaign` there as `mail`
+  does. New tests: at most three calls per run; a failing call aborts the run and decides
+  nothing; no further call once one ended a mailing; only `campaign: null` in a probe ends one;
+  a mailing stopped half-way through its hand-over closes as `ended`; four mailings never
+  confirmed do not keep a deleted campaign from being confirmed; the rights are asked at the room
+  the mailbox points to.
 
 ## 0.4.0 (2026-12-25)
 

@@ -9,8 +9,8 @@
 //!   what the code writes and reads `as_system`. Hooks run in the identity of the write that fired
 //!   them; transaction hooks as the carrier.
 //! - **Rights:** everything is allowed except what [`Fake::deny`] names for an account (`art@type`
-//!   or `*`); writes of the caller are checked as `create@T` (create, attach), `write@T` (update,
-//!   link, unlink, content) and `delete@T` (delete, detach). Objects in [`Fake::veiled`] are
+//!   or `*`), and what [`Fake::deny_at`] refuses at one room only; writes of the caller are
+//!   checked as `create@T` (create, attach), `write@T` (update, link, unlink, content) and `delete@T` (delete, detach). Objects in [`Fake::veiled`] are
 //!   found by no query of the module, the carrier's included (as in a room its rights do not
 //!   reach), while `mail` finds them; a query of a type in [`Fake::failing_queries`] fails.
 //! - **Hooks** are read from `i3cm/module.ts` and run through [`crate::operation`]: `before`
@@ -46,8 +46,11 @@
 //!   `mail.campaign_in_use` while open mails of it exist; with `probe: true` it only answers
 //!   `{releasable, open, sent, failed, more, deletable}`) and the errors
 //!   `mail.campaign_cancelled`, `mail.campaign_busy`, `mail.campaign_paused` (given with [`Fake::answer`]). `cancelCampaign` and `deleteCampaign`
-//!   take the mailing's `dispatcher`, a mailing with `status` `cancelled`, or the marker
-//!   `create@mail:CampaignWrite` (`mail.not_campaign_dispatcher`); every call for a campaign in
+//!   are asked at the room of the mailbox (its `room` reference, else where it lies): who may not
+//!   create mails there gets `mail.not_sender`; then they take the mailing's `dispatcher`, a
+//!   mailing with `status` `cancelled`, the marker `create@mail:CampaignWrite` there, and for
+//!   `deleteCampaign` also `create@mail:SendRight` there (`mail.not_campaign_dispatcher`); every
+//!   call for a campaign in
 //!   [`Fake::failing_campaigns`] fails. [`Fake::send_all`] plays the sending
 //!   drone: every mail with `mail:SendOrder` whose campaign is not paused is sent, written as
 //!   `mail`'s carrier through the hooks.
@@ -180,6 +183,8 @@ pub(crate) struct Fake {
     ident: RefCell<Vec<String>>,
     /// Rights refused: account → arts (`art@type` or `*`).
     pub denied: RefCell<BTreeMap<String, BTreeSet<String>>>,
+    /// Rights refused at one room only: (account, room, art) ([`Fake::deny_at`]).
+    pub denied_at: RefCell<BTreeSet<(String, String, String)>>,
     /// Objects the caller cannot read.
     pub hidden: RefCell<BTreeSet<String>>,
     /// Objects nobody of the module reads, the carrier included: references to them are left out
@@ -386,6 +391,7 @@ impl Fake {
             k: RefCell::new(Kernel::default()),
             ident: RefCell::new(vec!["acct-author".into()]),
             denied: RefCell::new(BTreeMap::new()),
+            denied_at: RefCell::new(BTreeSet::new()),
             hidden: RefCell::new(BTreeSet::new()),
             unreadable: RefCell::new(BTreeSet::new()),
             veiled: RefCell::new(BTreeSet::new()),
@@ -481,6 +487,33 @@ impl Fake {
             .entry(account.into())
             .or_default()
             .insert(art.into());
+    }
+
+    /// Refuse `art` to `account` at the room `room` only (as `may` asked at that room answers).
+    pub fn deny_at(&self, account: &str, room: &str, art: &str) {
+        self.denied_at
+            .borrow_mut()
+            .insert((account.into(), room.into(), art.into()));
+    }
+
+    /// Whether `account` may do `art` at the room `room`.
+    fn allowed_at(&self, account: &str, room: &str, art: &str) -> bool {
+        self.allowed(account, art)
+            && !self
+                .denied_at
+                .borrow()
+                .contains(&(account.into(), room.into(), art.into()))
+    }
+
+    /// The room of a mailbox as `mail` takes it: the room it points to (`references.room`), else
+    /// the room it lies in (the fake knows no work rooms of `mail`).
+    pub fn mailbox_home(&self, mailbox: &str) -> Option<String> {
+        let o = self.get_obj(mailbox).ok()?;
+        o.parts.get(MAILBOX)?;
+        o.refs
+            .get("room")
+            .and_then(|r| r.first().cloned())
+            .or(Some(o.room))
     }
 
     pub fn answer(&self, op: &str, answer: Result<Value, String>) {
@@ -1718,23 +1751,40 @@ impl Fake {
         Ok(json!({ k: v, "campaign": c }))
     }
 
-    /// As `mail`: `cancelCampaign` and `deleteCampaign` (the probe too) take the mailing's
-    /// `dispatcher`, a mailing whose `status` is `cancelled`, or who holds
-    /// `create@mail:CampaignWrite` (the mailing module's carrier); else
+    /// As `mail`: `cancelCampaign` and `deleteCampaign` (the probe too) are asked at the room of
+    /// the mailbox ([`Fake::mailbox_home`]; a mailbox the fake does not know is asked nowhere):
+    /// who may not create mails there is refused (`mail.not_sender`); then they take the mailing's
+    /// `dispatcher`, a mailing whose `status` is `cancelled`, who holds
+    /// `create@mail:CampaignWrite` there (the mailing module's carrier) and reads the mailing, and
+    /// for `deleteCampaign` who may send from the mailbox (`create@mail:SendRight` there); else
     /// `mail.not_campaign_dispatcher`.
-    fn campaign_right(&self, p: &Value) -> Result<(), String> {
+    fn campaign_right(&self, op: &str, p: &Value) -> Result<(), String> {
         let who = self.who();
-        if self.allowed(&who, CAMPAIGN_WRITE) {
+        let campaign = p["campaign"].as_str().unwrap_or_default();
+        let room = p["mailbox"].as_str().and_then(|m| self.mailbox_home(m));
+        let at = |art: &str| match &room {
+            Some(r) => self.allowed_at(&who, r, art),
+            None => self.allowed(&who, art),
+        };
+        if room.is_some() && !at(&format!("create@{MAIL}")) {
+            return Err(kerr(
+                "mail.not_sender",
+                403,
+                "you may not queue mails in this mailbox",
+                json!({ "mailbox": p["mailbox"] }),
+            ));
+        }
+        let readable = room.is_none() || self.get(campaign).is_ok_and(|v| has(&v, MAILING));
+        if at(CAMPAIGN_WRITE) && readable {
             return Ok(());
         }
-        let campaign = p["campaign"].as_str().unwrap_or_default();
         let ok = self.get_obj(campaign).ok().is_some_and(|o| {
             o.parts.get(MAILING).is_some_and(|a| {
                 a.get("dispatcher").and_then(Value::as_str) == Some(who.as_str())
                     || a.get("status").and_then(Value::as_str) == Some("cancelled")
             })
         });
-        if ok {
+        if ok || (op == "mail:deleteCampaign" && room.is_some() && at("create@mail:SendRight")) {
             return Ok(());
         }
         Err(kerr(
@@ -1958,7 +2008,7 @@ impl Fake {
             )));
         }
         if matches!(op, "mail:cancelCampaign" | "mail:deleteCampaign") {
-            self.campaign_right(params).map_err(|e| self.fail(e))?;
+            self.campaign_right(op, params).map_err(|e| self.fail(e))?;
         }
         let r = match op {
             "mail:compose" => {
@@ -2077,7 +2127,7 @@ impl Host for Fake {
         if who != CARRIER && self.hidden.borrow().contains(id) {
             return Ok(false);
         }
-        Ok(self.allowed(&who, art))
+        Ok(self.allowed_at(&who, id, art))
     }
 
     fn call(&self, op: &str, params: &Value) -> Result<Value, String> {
