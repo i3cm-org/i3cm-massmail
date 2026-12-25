@@ -60,7 +60,7 @@ this version) fails for a mailbox the carrier has no rights for, and with it the
   `massmail:Mailing` and `massmail:RecipientList`), which also lets the upgrade freeze the
   finished mailings of an older version it closes. Before it freezes a mailing, `watch` now asks
   the kernel whether the carrier may freeze the whole mailing (`may` with `freeze`, which the
-  kernel answers as the freeze checks it: no block, nothing that is never frozen on it or its
+  kernel answers with the rights and the never-frozen types as the freeze checks them: no block, nothing that is never frozen on it or its
   parts, and `freeze` on every type it carries, also one the carrier cannot read). A mailing the
   kernel says no for is counted in `unfreezable` and asked again in the next run; the others go
   on. `watch` no longer reads the filter `freezable` for this.

@@ -671,7 +671,8 @@ sending or stopped (its campaign is read at `mail`, one query), a closed one tha
 fingerprint of its inputs is read on the visit), and any other not approved whose task is not in
 step. A refused freeze would abort the whole run, so before it freezes a confirmed mailing the
 module asks the kernel whether the carrier may freeze the whole object (`may` with `freeze`).
-The kernel answers as the freeze itself checks: nothing that is never frozen on the mailing or
+The kernel answers with the rights and the never-frozen types as the freeze checks them (not an
+office session or a lock held at that moment, which a mailing does not have): nothing that is never frozen on the mailing or
 one of its parts (a failure of the kernel, open work of another module), no block, and `freeze`
 on every type the mailing carries itself, also one the carrier cannot read (not on the types a
 type requires, nor on its parts). The profile `keeper` gives `freeze` on `massmail:Mailing`,
