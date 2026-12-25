@@ -331,10 +331,11 @@ pub fn watch(host: &dyn Host, params: &Value) -> Result<Value, String> {
                         continue;
                     }
                     // a refused freeze would abort the whole run, so the kernel is asked first, for
-                    // the whole object, rights and never-frozen types as the freeze checks them: something that is never frozen on
-                    // it or a part (a failure, open work of another module), a block, or a type it
-                    // carries that the carrier may not freeze (also one it cannot read). Such a
-                    // mailing is skipped, so that the others go on, and asked again next run
+                    // the whole object, rights and never-frozen types as the freeze checks them:
+                    // something that is never frozen on it or a part (a failure, open work of
+                    // another module), a block, or a type it carries that the carrier may not
+                    // freeze (also one it cannot read). Such a mailing is skipped, so that the
+                    // others go on, and asked again next run
                     if !host.may(id, "freeze")? {
                         unfreezable += 1;
                         continue;
