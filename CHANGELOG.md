@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.4.1 (unreleased)
+## 0.4.1 (2026-12-25)
+
+Tested with kernel 0.13.0-alpha.4, `dms` 0.7.0-alpha.13, `mail` 0.16.2-alpha.1 and `tasks`
+0.8.0-alpha.2 (install `tasks` before `dms`).
 
 Requires `mail` 0.16.1 or later (first as the pre-release `v0.16.1-alpha.1`): its `deleteCampaign`
 with `probe: true` reports missing rights as data (`allowed: false`, `reason`, `mailing`,
