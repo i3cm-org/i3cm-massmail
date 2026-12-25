@@ -5708,9 +5708,14 @@ fn the_answer_of_the_kernel_is_read_by_its_names() {
         ]
     );
     assert_eq!((b.total, b.more_hidden), (2, true));
-    // the transaction is named per blocker only; a lower bound of the total is passed on
+    // the transaction is named per blocker only; a lower bound of the total stays in the way
     assert!(b.to_value().get("transaction").is_none());
-    assert_eq!(b.to_value()["totalCapped"], json!(true));
+    assert!(b.total_capped && !b.is_empty());
+    let mut c =
+        read(&json!({ "blockers": [], "total": 0, "more_hidden": false, "total_capped": true }));
+    assert!(!c.is_empty());
+    c.total_capped = false;
+    assert!(c.is_empty());
     // all hidden: still in the way; a person's own settings among them is said so
     let b =
         read(&json!({ "blockers": [], "total": 0, "more_hidden": true, "hidden_settings": true }));
@@ -5894,4 +5899,64 @@ fn a_clone_of_a_mailing_carries_no_state_of_its_source() {
     let mut types = draft.clone();
     types[PREPARED] = json!({});
     assert!(hook(types, Value::Null).is_ok());
+}
+
+#[test]
+fn a_row_of_an_older_version_the_kernel_would_not_delete_does_not_hold_the_upgrade() {
+    let h = Fake::new();
+    h.put(
+        "old4",
+        MODULE_ROOM,
+        MAILING,
+        json!({ "name": "draft", "subject": "s", "body": "b", "status": "draft" }),
+    );
+    h.put(
+        "o4d0",
+        MODULE_ROOM,
+        DELIVERY,
+        json!({ "mailingId": "old4", "line": 2 }),
+    );
+    let refused = kerr("object.frozen", 409, "frozen", json!({}));
+    *h.blockers_error.borrow_mut() = Some(refused);
+    upgrade_only(&h);
+    assert_eq!(
+        h.attrs("old4", MAILING)["upgradeWaiting"],
+        json!("error:object.frozen")
+    );
+    assert!(h.exists("o4d0"));
+}
+
+#[test]
+fn a_probe_at_a_waiting_cancelled_mailing_asks_nothing() {
+    let h = Fake::new();
+    legacy_with_queued(&h, "oc2", "cancelled", 1);
+    upgrade_only(&h);
+    assert_eq!(h.attrs("oc2", MAILING)["upgradeWaiting"], json!("pending"));
+    h.blocker_questions.borrow_mut().clear();
+    let p = h
+        .run("discard", &json!({ "id": "oc2", "probe": true }))
+        .unwrap();
+    assert_eq!(p["state"], json!("upgrade_pending"));
+    assert_eq!(p["allowed"], json!(true));
+    assert!(h.blocker_questions.borrow().is_empty());
+}
+
+#[test]
+fn a_mail_of_a_mailing_is_never_cloned() {
+    let h = Fake::new();
+    let params = |from: Value| {
+        json!({ "on": "create", "phase": "before", "type": RECIPIENT, "id": "mc1",
+            "clonedFrom": from, "op": { "op": "create", "types": { RECIPIENT: { "mailingId": "m1", "line": 2 } } } })
+    };
+    let e = h.run("checkRecipient", &params(json!("m0"))).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+    let e = h
+        .run_as_system("checkRecipient", &params(json!("m0")))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+    // the module's own create is no clone
+    assert!(
+        h.run_as_system("checkRecipient", &params(Value::Null))
+            .is_ok()
+    );
 }

@@ -26,7 +26,7 @@ subtypes attached to it, see [the state](#the-state-of-a-mailing).
 | `progress` | `id` | [the state](#progress) of the mailing, its numbers, the last work and the task |
 | `skip` | `id`, `line`; optional `reason` (at most 200 characters, default `author`) | `{mailing, line, skipped: true, changed, state}`: [leaves a row out](#leaving-rows-out) of a prepared mailing; its mail is deleted *(system)* |
 | `unskip` | `id`, `line` | `{mailing, line, skipped: false, changed, state}`, with `error` when the row cannot be built: [takes a row in again](#leaving-rows-out) and stores its mail *(system)* |
-| `discard` | `id`; optional `then` (`draft`, default; `prepare`; `delete`), `probe` (`true`: write nothing, only ask) | `{mailing, state}`: starts [removing the prepared mails](#discarding) *(system)*; refused with `massmail.referenced` while [live references](#references-protect-what-is-deleted) point to what it would delete. With `probe: true`: `{mailing, probe: true, allowed, blockers, total, moreHidden}`, nothing written. At a mailing of an older version the upgrade left waiting (not approved) it tries that mailing once more as the upgrade does and brings it over (`then` does not apply); while it still waits it answers `{mailing, state: "upgrade_pending", upgradeWaiting}`. With `probe: true` there it writes nothing either and answers `{mailing, probe: true, state: "upgrade_pending", allowed, blockers, total, moreHidden}` for its rows and the mails of its campaign that never went out |
+| `discard` | `id`; optional `then` (`draft`, default; `prepare`; `delete`), `probe` (`true`: write nothing, only ask) | `{mailing, state}`: starts [removing the prepared mails](#discarding) *(system)*; refused with `massmail.referenced` while [live references](#references-protect-what-is-deleted) point to what it would delete. With `probe: true`: `{mailing, probe: true, allowed, blockers, total, moreHidden}`, nothing written. At a mailing of an older version the upgrade left waiting (not approved) it tries that mailing once more as the upgrade does and brings it over (`then` does not apply); while it still waits it answers `{mailing, state: "upgrade_pending", upgradeWaiting}`. With `probe: true` there it writes nothing either and answers `{mailing, probe: true, state: "upgrade_pending", allowed, blockers, total, moreHidden}` for its rows and the mails of its campaign that never went out (a cancelled one is closed as it is and deletes nothing: nothing in the way) |
 | `stepDiscard` | `id`; optional `tx`, `portion` | `{more, tx, portion, phase}`: the next step of discarding *(system)*; the last answer carries `phase: "done"` and `then` |
 | `approve` | `id`, `count` (the number of mails that will go out), `fingerprint` (`Prepared.fingerprint` as shown) | `{mailing, approval, state}`: the [approval](#approving) of a person (the operation is declared `humanOnly`); creates the `massmail:Approval` in the caller's identity and attaches `massmail:Approved` and `massmail:HandOver` *(system)* |
 | `stepHandOver` | `id`; optional `tx`, `portion` | `{more, tx, portion, progress}`: the next portion of the [hand-over](#handing-over) *(system)* |
@@ -354,7 +354,10 @@ So the module asks the kernel first, as its carrier: what would hold these objec
 deleted now (the kernel's host function `blockers`; it only reads and runs no hook). Ask first,
 then delete: a reference made in between is still refused at the end of the order, and the
 whole step is undone. A delete the kernel would refuse for another reason (a frozen object, say)
-answers that error at the question already, and nothing is written. An object that is gone
+answers that error at the question already, and nothing is written. A reference made between
+the question and the delete is refused by the kernel at the end of the order with its own error
+`object.referenced`, which names the holders as the carrier sees them; for a step of the drone
+that error may reach the failure kept at the mailing. An object that is gone
 already (the kernel does not find it) is left out and not deleted again. A refusal the kernel
 would give for something the carrier cannot read (`blockers.unavailable`) counts as references in
 the way that are all hidden: `moreHidden: true`, nothing named.
@@ -398,6 +401,14 @@ preparation) with the kernel's `object.referenced`, and nothing of it is written
 upgrade from an older version asks before it deletes the rows and the mails of a draft: while a
 live reference points to one of them the mailing waits (reason `referenced`), and the upgrade
 goes on with the others.
+
+**A clone of a mailing starts as a draft.** With a kernel that clones objects, the create hook
+of a mailing that gets `clonedFrom` refuses a clone that carries a type of the state
+(`massmail:Preparing`, `Prepared`, `Discarding`, `Approved`, `HandOver`, `Stopping`, `Closed`) or
+an attribute of an older version (`status` and the others listed at the mailing), with
+`massmail.module_only`, also for the module's carrier; and a mail carrying `massmail:Recipient`
+is never cloned (`massmail.module_only`): it would be a mail outside the approval of its mailing.
+A kernel without cloning never gives `clonedFrom`, and nothing changes.
 
 What the module itself refers to holds nothing extra: a row left out names its reason as text
 (`skipped`), not as a reference, and a mail made by the module refers to the campaign only, not to
@@ -865,7 +876,8 @@ brings a mailing over only where nothing at `mail` needs a call: an approved mai
 unfrozen mails can still go out (it reads at most 200 of them; with more, `counting`), a cancelled one without an unfrozen mail, a draft without any
 mail. Every other keeps its `status`, gets a reason at `upgradeWaiting` (`pending`, or what its
 mails show: `queued:<mail>`, `no_mailbox:<mail>`, `counting`; `referenced` for a draft whose rows
-a live reference from outside points to: nothing of it is deleted then) and the time at
+a live reference from outside points to, `error:<error id>` for one whose rows the kernel would
+not delete for another reason, a frozen row say: nothing of it is deleted then) and the time at
 `upgradeWaitingAt`, and is left to the schedule `watchUpgrade`. A later upgrade leaves a mailing
 that waits as it is.
 

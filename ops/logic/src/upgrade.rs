@@ -114,7 +114,8 @@ fn finish(host: &dyn Host, view: &Value, a: &Map<String, Value>) -> Result<(), S
 pub const REFERENCED: &str = "referenced";
 
 /// A draft; answers whether it is done (rows left: not yet), or the reason it waits
-/// ([`REFERENCED`]: nothing is deleted while a live reference from outside points to a row).
+/// (what [`refused`] answers: nothing is deleted while a live reference from outside points to a
+/// row, or the kernel would refuse the delete for another reason).
 fn draft(host: &dyn Host, view: &Value) -> Result<Result<bool, String>, String> {
     let id = id_of(view);
     let rows = host.query_as_system(
@@ -124,8 +125,8 @@ fn draft(host: &dyn Host, view: &Value) -> Result<Result<bool, String>, String> 
     let (rows, _) = items(&rows);
     if !rows.is_empty() {
         let ids: Vec<String> = rows.iter().map(id_of).collect();
-        if !crate::references::probe_delete(host, &ids)?.is_empty() {
-            return Ok(Err(REFERENCED.into()));
+        if let Some(why) = refused(host, &ids) {
+            return Ok(Err(why));
         }
         let ops: Vec<Value> = rows.iter().flat_map(task::delete_ops).collect();
         host.order_as_system(&Value::Array(ops))?;
@@ -172,12 +173,35 @@ fn draft(host: &dyn Host, view: &Value) -> Result<Result<bool, String>, String> 
     Ok(Ok(true))
 }
 
+/// Why the rows or mails `ids` are not deleted now: [`REFERENCED`] while a live reference from
+/// outside points to one of them, `error:<error id>` when the kernel would refuse the delete for
+/// another reason (a frozen row, say). The question only reads, so its refusal is a reason to
+/// wait, never one that fails the lifecycle hook at the same mailing on every try.
+fn refused(host: &dyn Host, ids: &[String]) -> Option<String> {
+    match crate::references::probe_delete(host, ids) {
+        Ok(b) if b.is_empty() => None,
+        Ok(_) => Some(REFERENCED.into()),
+        Err(e) => Some(format!(
+            "error:{}",
+            error_id_of(&e).unwrap_or_else(|| "unknown".into())
+        )),
+    }
+}
+
 /// What `discard` of a mailing of an older version left waiting would delete, asked without
 /// writing (`discard` with `probe`): its rows and the mails of its campaign that never went out.
 pub(crate) fn probe_waiting(
     host: &dyn Host,
     v: &Value,
 ) -> Result<crate::references::Blocked, String> {
+    // a cancelled one is closed as it is: nothing of it is deleted
+    if part(v, MAILING)
+        .and_then(|a| attr_str(a, "status"))
+        .as_deref()
+        == Some("cancelled")
+    {
+        return Ok(crate::references::Blocked::default());
+    }
     let id = id_of(v);
     let max = 2 * crate::mailing::MAX_ROWS;
     let too_many = || {
@@ -288,9 +312,9 @@ fn campaign_mails_max(
 
 /// Deletes up to [`DELETE_MAX`] mails of a campaign that never went out and that nothing holds
 /// ([`unsent`]), 50 per order, reading at most [`COUNT_MAX`] candidates; answers the reason to
-/// wait: [`UNSENT`] when more of them are left, [`REFERENCED`] (nothing deleted) while a live
-/// reference from outside points to one of them.
-fn delete_unsent(host: &dyn Host, id: &str) -> Result<Option<&'static str>, String> {
+/// wait: [`UNSENT`] when more of them are left, else what [`refused`] answers (nothing
+/// deleted).
+fn delete_unsent(host: &dyn Host, id: &str) -> Result<Option<String>, String> {
     let w = format!(
         "campaign = '{id}' and _frozen = false and (sendStatus = 'draft' or sendStatus = 'failed')"
     );
@@ -311,8 +335,8 @@ fn delete_unsent(host: &dyn Host, id: &str) -> Result<Option<&'static str>, Stri
         }
     }
     let now = &found[..found.len().min(DELETE_MAX)];
-    if !crate::references::probe_delete(host, now)?.is_empty() {
-        return Ok(Some(REFERENCED));
+    if let Some(why) = refused(host, now) {
+        return Ok(Some(why));
     }
     for part in now.chunks(50) {
         let ops: Vec<Value> = part
@@ -321,7 +345,7 @@ fn delete_unsent(host: &dyn Host, id: &str) -> Result<Option<&'static str>, Stri
             .collect();
         host.order_as_system(&Value::Array(ops))?;
     }
-    Ok((found.len() > DELETE_MAX).then_some(UNSENT))
+    Ok((found.len() > DELETE_MAX).then(|| UNSENT.to_string()))
 }
 
 /// Whether nothing of a mailing of an older version can go out at `mail` any more, so that its
@@ -385,7 +409,7 @@ pub(crate) fn settled(
     }
     // the mails of a draft that never went out: deleted, they keep the campaign from going
     if renew && let Some(why) = delete_unsent(host, &id)? {
-        return Ok(Err(why.into()));
+        return Ok(Err(why));
     }
     let Some(now) = read(host)? else {
         return Ok(Err("counting".into()));
@@ -571,7 +595,8 @@ fn without_mail(host: &dyn Host, v: &Value) -> Result<Outcome, String> {
         _ if !any_mail(host, &id, false)? => match draft(host, v)? {
             Ok(true) => return Ok(Outcome::Done),
             Ok(false) => return Ok(Outcome::Rows("rows".into())),
-            // a row a live reference from outside points to: left waiting, the upgrade goes on
+            // a row a live reference from outside points to, or one the kernel would not delete
+            // for another reason: left waiting, the upgrade goes on
             Err(why) => why,
         },
         _ => PENDING.into(),

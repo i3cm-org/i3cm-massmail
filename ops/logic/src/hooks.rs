@@ -384,6 +384,15 @@ pub fn check_recipient(host: &dyn Host, params: &Value) -> Result<Value, String>
         }
         return Ok(json!({}));
     }
+    // a clone of a mail of a mailing is refused, the carrier's too: it would be a mail outside
+    // the approval of the mailing
+    if on(params) == "create" && params.get("clonedFrom").is_some_and(|c| !c.is_null()) {
+        return Err(error(
+            "massmail.module_only",
+            "a mail of a mailing is not cloned",
+            json!({ "id": id, "hint": "prepare the mailing anew, or write a mail of its own" }),
+        ));
+    }
     if host.is_system()? {
         return Ok(json!({}));
     }

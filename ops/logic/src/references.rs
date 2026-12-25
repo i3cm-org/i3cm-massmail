@@ -13,7 +13,8 @@
 //! `{blockers: [{object, type, field, target}], total, more_hidden}`, perhaps with `transaction`
 //! (per blocker, when an open transaction holds it), `hidden_settings` (one of the hidden ones
 //! is held by a person's own settings; passed on as `hiddenSettings`) and `total_capped` (`total`
-//! is a lower bound; passed on as `totalCapped`). An id the carrier cannot read, or one deleted
+//! is a lower bound: in the way whatever is subtracted; to the caller it shows as `moreHidden`,
+//! since more are counted than named). An id the carrier cannot read, or one deleted
 //! before this order, answers `object.not_found` with its `id`: it is taken as gone, left out of
 //! the question and of the delete. A refusal that would name something the carrier cannot read
 //! answers `blockers.unavailable`: taken as references that are all hidden. Ask first, then
@@ -62,7 +63,7 @@ pub(crate) struct Blocked {
 
 impl Blocked {
     pub fn is_empty(&self) -> bool {
-        self.blockers.is_empty() && self.total == 0 && !self.more_hidden
+        self.blockers.is_empty() && self.total == 0 && !self.more_hidden && !self.total_capped
     }
 
     fn add(&mut self, other: Blocked) {
@@ -87,7 +88,9 @@ impl Blocked {
     /// set `moreHidden`, so that the caller learns no number of what it cannot see.
     pub fn for_caller(self, host: &dyn Host) -> Result<Blocked, String> {
         let mut out = Blocked {
-            more_hidden: self.more_hidden || self.total > self.blockers.len() as u64,
+            more_hidden: self.more_hidden
+                || self.total_capped
+                || self.total > self.blockers.len() as u64,
             transaction: None,
             hidden_settings: self.hidden_settings,
             gone: self.gone.clone(),
@@ -125,15 +128,12 @@ impl Blocked {
         }
     }
 
-    /// `{blockers, total, moreHidden}`, with `transaction` when a blocker named one,
-    /// `hiddenSettings` and `totalCapped` when set.
+    /// `{blockers, total, moreHidden}`, with `transaction` when a blocker named one and
+    /// `hiddenSettings` when set.
     pub fn to_value(&self) -> Value {
         let mut v = json!({ "blockers": self.blockers, "total": self.total, "moreHidden": self.more_hidden });
         if let Some(t) = &self.transaction {
             v["transaction"] = t.clone();
-        }
-        if self.total_capped {
-            v["totalCapped"] = json!(true);
         }
         if self.hidden_settings {
             v["hiddenSettings"] = json!(true);
@@ -195,6 +195,10 @@ pub(crate) fn probe_with_mailing(
     let mut b = probe_delete(host, ids)?;
     let unnamed = own.saturating_sub(b.own_named);
     b.total = b.total.saturating_sub(unnamed);
+    // a lower bound counts the approvals perhaps not at all: still in the way
+    if b.total_capped {
+        b.total = b.total.max(1);
+    }
     Ok(b)
 }
 

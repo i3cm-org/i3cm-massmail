@@ -28,13 +28,19 @@ delete the campaign). Nothing of existing data is changed.
   is left out; a refusal about something the carrier cannot read counts as hidden references. The module never unlinks a reference of another module
   or the origin of a clone; it is resolved there, and then tried again. A reference made between
   the question and the delete is refused by the kernel at the end of the order, and the step is
-  undone.
+  undone; the kernel's own error then (`object.referenced`) names the holders as the carrier sees
+  them, and for a step of the drone it may reach the failure kept at the mailing.
 - **`discard` takes `probe: true`**: it writes nothing and answers `{mailing, probe: true,
   allowed, blockers, total, moreHidden}`; also at a mailing of an older version left waiting
   (with `state: "upgrade_pending"`, for its rows and the mails that never went out).
 - **The upgrade from an older version is not held up by a reference.** A draft of an older
   version whose rows, or mails that never went out, a live reference from outside points to
-  waits (reason `referenced`) and nothing of it is deleted; the upgrade goes on with the others.
+  waits (reason `referenced`, or `error:<error id>` when the kernel would not delete a row for
+  another reason) and nothing of it is deleted; the upgrade goes on with the others.
+- **A clone of a mailing starts as a draft.** For a kernel that clones: a clone (create with
+  `clonedFrom`) that carries a type of the state or an attribute of an older version is refused
+  (`massmail.module_only`), also for the carrier, and so is a clone of a mail carrying
+  `massmail:Recipient`. A kernel without cloning never gives `clonedFrom`.
 - **Lists go only when nothing else points to them.** When a list is replaced (by `acceptList`
   or linked directly) every other list taken in for the mailing is deleted, and when a mailing is deleted
   its lists and progress object go with it, each only when the kernel says nothing else live points
