@@ -586,8 +586,12 @@ which is repeatable, and a portion of deleting moves its place (`Stopping.after`
 deleted.
 
 **One portion is one order of the kernel.** Within it the module writes one order per mail and
-then the work type; the first is bound to the version of the mailing the step read. It is written
-completely or not at all. A portion that lost a race with another write fails with a passing
+then the work type. The kernel checks an expected version only for an object an order locks, so
+the first of them holds the mailing (`hold`, which writes nothing) at the version the step read,
+and the closing order names that version again (except after deleting rows, which are parts of
+the mailing and give it a new version; the hold binds it then). A write of the mailing committed
+in between (a stop, an approval) refuses the step with `version.changed`, and nothing of it is
+written. It is written completely or not at all. A portion that lost a race with another write fails with a passing
 conflict of the kernel (`version.changed`, `order.retry`, `lock.held`) and is repeated. Repeating
 a call never makes a mail twice.
 
@@ -1024,8 +1028,12 @@ deleted at `mail`. The next run of `watchUpgrade` then brings the mailing over.
   `mailingId`, page by page): up to 5000 for the largest list. Every other order looks up only the
   lines it records.
 - **A section of `mail` is `mail`'s.** `stepCancel` and the steps of discarding call
-  `mail:cancelCampaign` and `mail:deleteCampaign` once per mailbox and call; how much a call does
-  (50 mails) is `mail`'s, not bounded by the time of the step.
+  `mail:cancelCampaign` and `mail:deleteCampaign` once per mailbox and call; each call does up to
+  50 mails, as `mail` decides, not bounded by the time of the step.
+- **Transaction hooks are not clocked.** The time of a step counts the orders the module writes;
+  transaction hooks of other modules (if any) for the mails of a portion run after the module
+  returns, at the end of the order. If they are slow, a step can still run past the kernel's time limit;
+  it then writes nothing and is repeated.
 
 - **No transaction over several calls.** Module code has no transaction of its own that spans
   several calls yet. So the preparation and the hand-over run portion by portion, each portion one

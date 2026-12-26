@@ -270,11 +270,7 @@ pub fn step_cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
             values["after"] = json!(a);
         }
         let ops = vec![json!({ "op": "update", "id": mid, "types": { STOPPING: values } })];
-        if ran == 0 {
-            order_expecting(host, &mid, &version, ops)?;
-        } else {
-            host.order_as_system(&Value::Array(ops))?;
-        }
+        order_expecting(host, &mid, &version, ops)?;
         return Ok(
             json!({ "more": true, "tx": "", "portion": portion, "cancelled": cancelled, "unsent": unsent }),
         );
@@ -283,11 +279,7 @@ pub fn step_cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let mails = n.get("mails").and_then(Value::as_u64).unwrap_or(0) + unsent;
     n.insert("mails".into(), json!(mails));
     let ops = close_ops(host, &view, "ended", &n);
-    if ran == 0 {
-        order_expecting(host, &mid, &version, ops)?;
-    } else {
-        host.order_as_system(&Value::Array(ops))?;
-    }
+    order_expecting(host, &mid, &version, ops)?;
     let mut a = json!({ "more": false, "tx": "", "portion": portion, "cancelled": cancelled });
     if deleting || unsent > 0 {
         a["unsent"] = json!(unsent);
@@ -300,7 +292,7 @@ pub const UNSENT_PORTION: usize = 25;
 
 /// Of the mails `ids`, those no live reference from outside holds (asked as the carrier), and not
 /// gone already: a reference named for one keeps that one; with references not named (hidden,
-/// beyond those named), each is asked about alone.
+/// beyond those named, or named without their target), each is asked about alone.
 fn deletable(host: &dyn Host, ids: &[String]) -> Result<Vec<String>, String> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -313,7 +305,9 @@ fn deletable(host: &dyn Host, ids: &[String]) -> Result<Vec<String>, String> {
             .cloned()
             .collect());
     }
-    if b.more_hidden || b.total_capped || b.total > b.blockers.len() as u64 {
+    // a blocker without its target (a part of the mail, say) cannot be told to a mail either
+    let untold = b.blockers.iter().any(|r| r["target"].as_str().is_none());
+    if untold || b.more_hidden || b.total_capped || b.total > b.blockers.len() as u64 {
         // not all of them named: asked one by one
         let mut out = Vec::new();
         for i in ids.iter().filter(|i| !b.gone.contains(i)) {

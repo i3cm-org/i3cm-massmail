@@ -107,8 +107,16 @@ impl Blocked {
             return Ok(self);
         }
         let mine = ask_as_caller(host, &self.asked)?;
+        // the carrier sees everything in the way and names it all: what the caller's question
+        // counts as hidden beyond that is the module's own (an approval's link to its mailing the
+        // caller does not read), or among the carrier's names, which are checked below
+        let carrier_named = !self.more_hidden
+            && !self.total_capped
+            && self.total <= self.blockers.len() as u64
+            && !mine.unasked
+            && !self.asked.is_empty();
         let mut out = Blocked {
-            more_hidden: mine.more_hidden
+            more_hidden: (mine.more_hidden && !carrier_named)
                 || mine.total_capped
                 || self.total_capped
                 || mine.total > mine.blockers.len() as u64,

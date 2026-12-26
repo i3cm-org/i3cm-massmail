@@ -36,7 +36,9 @@ mailing that carries the module's task needs `tasks` 0.8.0-alpha.4 or later (it 
   and rows made so far, and late portions of a long list ran out of time.
 - **The steps that write per mail stop in time.** `stepHandOver`, `stepDiscard` (its mails and
   rows) and `stepCancel` write one order per mail and start no further one once 3 seconds have
-  passed since the call began (at least one per call), answering `more: true` while work is left;
+  passed since the call began (at least one per call), answering `more: true` while work is left
+  (the first of those orders holds the mailing at the version the step read, and the closing
+  order names it again, so a write committed in between refuses the step);
   `stepDiscard` calls `mail` per mailbox likewise. Every write at `mail` runs `mail`'s hooks, and a
   hand-over of 50 mails in one call ran past the kernel's 10 seconds. `watch` starts new work for
   4 seconds (6 before), and the upgrade's settling of one mailing stops its calls of `mail` after

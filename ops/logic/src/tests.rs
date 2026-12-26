@@ -6503,3 +6503,37 @@ fn the_last_call_of_a_long_preparation_marks_it_prepared_and_counts() {
     assert_eq!(err_id(&e), "massmail.mails_mismatch");
     h.as_("acct-author");
 }
+
+#[test]
+fn a_write_committed_between_the_read_of_a_step_and_its_orders_refuses_the_step() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(6));
+    approve(&h, &id, 6).unwrap();
+    h.as_("acct-drone");
+    // a stop, say, commits right after the step read the mailing
+    *h.race_after_get.borrow_mut() = Some(id.clone());
+    let e = h.run("stepHandOver", &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "version.changed");
+    assert!(h.of_type(SEND_ORDER).is_empty(), "nothing handed over");
+    // tried again, it goes on
+    hand_over_all(&h, &id);
+    assert_eq!(h.of_type(SEND_ORDER).len(), 6);
+    // as the kernel: an order that does not lock the mailing is not bound by its version
+    let h2 = Fake::new();
+    let id2 = prepared(&h2, &mailing_params(), &list_of(2));
+    let mail = recipients_of(&h2, &id2)[0].clone();
+    let v = crate::mailing::version_of(&h2.view(&id2).unwrap());
+    h2.edit(&id2, |_| {});
+    h2.job(|| {
+        h2.order_as_system(&json!({ "ops": [{ "op": "hold", "id": mail }],
+            "expectVersions": { (id2.as_str()): v.clone() } }))
+    })
+    .unwrap();
+    let e = h2
+        .job(|| {
+            h2.order_as_system(&json!({ "ops": [{ "op": "hold", "id": id2 }],
+                "expectVersions": { (id2.as_str()): v } }))
+        })
+        .unwrap_err();
+    assert_eq!(err_id(&e), "version.changed");
+}

@@ -294,10 +294,12 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
             let mut ops = vec![set_phase("mails")];
             let done = progress_done(host, &m.id)? + ran as u64;
             ops.extend(progress_ops(host, &m, "discard", done, 0)?);
-            if ran == 0 {
-                order_expecting(host, &m.id, &version, ops)?;
-            } else {
+            // bound to the version read once more; a row deleted is a part of the mailing and
+            // gave it a new version in this order, so then the hold of the first order binds it
+            if list[..ran].iter().any(|v| has(v, ROW)) {
                 host.order_as_system(&Value::Array(ops))?;
+            } else {
+                order_expecting(host, &m.id, &version, ops)?;
             }
             return Ok(step("mails"));
         }

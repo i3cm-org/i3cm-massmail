@@ -251,8 +251,9 @@ pub(crate) fn order_expecting(
 
 /// The time a step of the operations drone spends at most on the writes of a portion, counted
 /// from the start of the call (the kernel ends a call, the end of its order included, after 10
-/// seconds). Every write of `mail` runs `mail`'s hooks in the same order (about a second per mail
-/// when handed over on a busy host), so a portion stops starting new ones once it is spent.
+/// seconds). A write at `mail` runs `mail`'s hooks of each operation within that order call
+/// (about a second per mail when handed over on a busy host), so a portion stops starting new
+/// ones once it is spent. Transaction hooks run after the module returns and are not clocked.
 pub const STEP_MS: i64 = 3000;
 
 /// Whether `ms` milliseconds have not passed since `began`.
@@ -261,9 +262,11 @@ pub(crate) fn in_time(host: &dyn Host, began: chrono::DateTime<chrono::Utc>, ms:
 }
 
 /// Runs `groups` as orders of the carrier, one after the other, while [`STEP_MS`] have not passed
-/// since `began`, at least one: the first bound to the version `version` of `id` read before
-/// (a write in between refuses it), the others in the same order of the call. Answers how many
-/// ran.
+/// since `began`, at least one. The kernel checks an expected version only for an object the
+/// order locks, so the first order holds the mailing `id` (`hold`: locked until the end of the
+/// call's order, nothing written) bound to the version `version` read before: a write committed
+/// in between refuses it (`version.changed`). The closing order of the step names the version
+/// again ([`order_expecting`]). Answers how many ran.
 pub(crate) fn orders_in_time(
     host: &dyn Host,
     id: &str,
@@ -277,7 +280,9 @@ pub(crate) fn orders_in_time(
             break;
         }
         if n == 0 {
-            order_expecting(host, id, version, g)?;
+            let mut ops = vec![json!({ "op": "hold", "id": id })];
+            ops.extend(g);
+            order_expecting(host, id, version, ops)?;
         } else {
             host.order_as_system(&Value::Array(g))?;
         }

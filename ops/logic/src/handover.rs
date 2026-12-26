@@ -267,11 +267,7 @@ pub fn step_hand_over(host: &dyn Host, params: &Value) -> Result<Value, String> 
         attr_u64(p, "total").saturating_sub(attr_u64(p, "skippedRows"))
     });
     ops.extend(progress_ops(host, &m, "handover", done, total)?);
-    if ran == 0 {
-        order_expecting(host, &m.id, &version, ops)?;
-    } else {
-        host.order_as_system(&Value::Array(ops))?;
-    }
+    order_expecting(host, &m.id, &version, ops)?;
     Ok(
         json!({ "more": more, "tx": "", "portion": n, "progress": { "done": done, "total": total } }),
     )

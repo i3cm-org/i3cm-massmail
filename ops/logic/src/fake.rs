@@ -275,6 +275,9 @@ pub(crate) struct Fake {
     pub caller_blocker_questions: RefCell<Vec<Vec<String>>>,
     /// The type and `where` of every query as the carrier.
     pub system_queries: RefCell<Vec<(String, String)>>,
+    /// An object whose next read as the carrier is followed by a change of another order (its
+    /// version moves on), as when a write commits between a step's read and its orders.
+    pub race_after_get: RefCell<Option<String>>,
     /// `blockers` answers that nothing holds anything (as when a reference is made between the
     /// question and the delete).
     pub blind_blockers: RefCell<bool>,
@@ -536,6 +539,7 @@ impl Fake {
             blocker_questions: RefCell::new(vec![]),
             caller_blocker_questions: RefCell::new(vec![]),
             system_queries: RefCell::new(vec![]),
+            race_after_get: RefCell::new(None),
             blind_blockers: RefCell::new(false),
             blockers_error: RefCell::new(None),
             system_gets: RefCell::new(Vec::new()),
@@ -1196,8 +1200,22 @@ impl Fake {
             ),
             _ => (vec![], None),
         };
+        // as the kernel: an expected version is checked only for an object the order locks (one
+        // it writes, or holds with `hold`)
+        let locked: BTreeSet<String> = list
+            .iter()
+            .flat_map(|op| {
+                ["id", "from", "to"]
+                    .iter()
+                    .filter_map(|k| op.get(*k).and_then(Value::as_str).map(String::from))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         if let Some(e) = expect {
             for (id, v) in e {
+                if !locked.contains(&id) {
+                    continue;
+                }
                 let have = self.get_obj(&id)?.version;
                 if Some(have) != v.as_i64() {
                     return Err(kerr(
@@ -1714,6 +1732,11 @@ impl Fake {
                     o.version += 1;
                 }
                 self.note(&id, "content", |_| {});
+                Ok(None)
+            }
+            // locks the object until the order ends, writes nothing, runs no hook
+            "hold" => {
+                self.get_obj(&id)?;
                 Ok(None)
             }
             "freeze" => {
@@ -2503,7 +2526,16 @@ impl Host for Fake {
 
     fn get_as_system(&self, id: &str) -> Result<Value, String> {
         self.system_gets.borrow_mut().push(id.to_string());
-        self.view(id)
+        let v = self.view(id);
+        let hit = self.race_after_get.borrow().as_deref() == Some(id);
+        if hit {
+            // another order commits a change of the object right after this read
+            *self.race_after_get.borrow_mut() = None;
+            if let Some(o) = self.k.borrow_mut().objects.get_mut(id) {
+                o.version += 1;
+            }
+        }
+        v
     }
 
     fn query_as_system(&self, t: &str, f: &Value) -> Result<Value, String> {
