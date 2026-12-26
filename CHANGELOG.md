@@ -16,7 +16,10 @@ with 0.7 the last portion of a preparation by the drone fails). Nothing of exist
 changed.
 
 Objects of the module are cloned as the kernel 0.13.0-beta.1 clones (`{"op": "clone"}`, with the
-decorators `@noClone` and `@notClonable`): a clone of a mailing is a draft, see below.
+decorators `@noClone` and `@notClonable`): a clone of a mailing is a draft, see below. Cloning a
+mailing that carries the module's task needs `tasks` 0.8.0-alpha.4 or later (it marks
+`tasks:Task` `@noClone`, so the clone has no task); with an older `tasks` such a clone is refused
+(`rights.denied` or `tasks.role_reserved`).
 
 ### Changed
 
@@ -24,9 +27,27 @@ decorators `@noClone` and `@notClonable`): a clone of a mailing is a draft, see 
   portion starts no further row once 4 seconds have passed since the call began (at least one row
   per portion), and a list prepared within `acceptList` leaves the rest to the drone then: the
   kernel bounds the whole order in time, and a portion of 25 slow mails could run past it.
-- **The check of one mail or row per line reads less.** At the end of an order that records mails
-  or rows, the module reads one of them per mailing to learn its mailing, not each of them; the
-  check is the same.
+- **The check of one mail or row per line costs the same at every size.** At the end of an order
+  that records mails or rows, the hook `checkDeliveries` looks up only the lines of that order
+  (a query for those lines), not every mail and row of the mailing; the count of mails and rows is
+  taken once, when the mailing is marked prepared (and at `skip` and `unskip`). A list of more than
+  500 rows is marked prepared in a call of `stepPrepare` of its own after the last portion of
+  rows (that portion answers `more: true` with all rows done). Before, every portion read all mails
+  and rows made so far, and late portions of a long list ran out of time.
+- **The steps that write per mail stop in time.** `stepHandOver`, `stepDiscard` (its mails and
+  rows) and `stepCancel` write one order per mail and start no further one once 3 seconds have
+  passed since the call began (at least one per call), answering `more: true` while work is left;
+  `stepDiscard` calls `mail` per mailbox likewise. Every write at `mail` runs `mail`'s hooks, and a
+  hand-over of 50 mails in one call ran past the kernel's 10 seconds. `watch` starts new work for
+  4 seconds (6 before), and the upgrade's settling of one mailing stops its calls of `mail` after
+  3 seconds and waits for the next run.
+- **Ending deletes the mails never handed over.** After the campaign is cancelled, `stepCancel`
+  deletes the mails that were prepared but never got the order to send (a mailing ended before or
+  during its hand-over), in portions, so that the campaign can go at `mail`; a mail a live
+  reference holds is left. `Stopping` gets `unsent` (the number deleted, counted in the close's
+  `mails`) and `after`, both written by the module only; `stepCancel` answers `unsent`. `watch`
+  ends such a mailing the same way when its campaign is gone at `mail`. Before, the mailing closed
+  and its prepared mails kept the campaign open.
 - **Discarding deletes nothing that a live reference from outside points to.** `discard` asks
   for everything it would delete (the mails of the campaign that are neither frozen nor sent, the
   rows without a mail, and with `then: "delete"` the mailing); `stepDiscard` asks again in its
@@ -44,6 +65,16 @@ decorators `@noClone` and `@notClonable`): a clone of a mailing is a draft, see 
 - **`discard` takes `probe: true`**: it writes nothing and answers `{mailing, probe: true,
   allowed, blockers, total, moreHidden}`; also at a mailing of an older version left waiting
   (with `state: "upgrade_pending"`, for its rows and the mails that never went out).
+- **`discard` asks about a sample.** `discard` and its first step ask about the first 100 mails
+  (then rows) they would delete, and the mailing, not about all of them; the probe says
+  `more: true` when there is more. The steps ask about every portion before they delete it, so a
+  reference beyond the sample stops discarding there. Before, a mailing with 5000 mails could not
+  be discarded or probed in time.
+- **What holds is named to whoever reads it.** When something is in the way, the module asks
+  `blockers` once more in the caller's identity and names what the caller reads, also a holder
+  the carrier does not read (a person's task in a room of another module). `mayUnlink` at a
+  clone's reference is true when the caller may write one type of the clone (ending the link
+  needs no more).
 - **The upgrade from an older version is not held up by a reference.** A draft of an older
   version whose rows, or mails that never went out, a live reference from outside points to
   waits (reason `referenced`, or `error:<error id>` when the kernel would not delete a row for

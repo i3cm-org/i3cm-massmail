@@ -258,7 +258,8 @@ export class HandOver {
 
 /**
  * A stopped mailing: its campaign at `mail` is paused since `at`. With `final` it ends: the mails
- * not yet sent are withdrawn (`stepCancel`) and the mailing is closed.
+ * not yet sent are withdrawn (`stepCancel`), the mails never handed over are deleted (`unsent`
+ * counts them, `after` is the cursor; both written by the module) and the mailing is closed.
  */
 @ns("massmail")
 @requires(Mailing)
@@ -269,6 +270,8 @@ export class HandOver {
 export class Stopping {
   at!: DateTime;
   final?: boolean;
+  after?: string;
+  unsent?: Int;
 }
 
 /**

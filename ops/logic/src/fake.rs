@@ -222,6 +222,9 @@ pub(crate) struct Fake {
     pub denied_at: RefCell<BTreeSet<(String, String, String)>>,
     /// Objects the caller cannot read.
     pub hidden: RefCell<BTreeSet<String>>,
+    /// Objects the carrier cannot read while the caller may (a person's own object in a room the
+    /// carrier does not reach): `blockers` as the carrier counts them as hidden only.
+    pub carrier_blind: RefCell<BTreeSet<String>>,
     /// Objects nobody of the module reads, the carrier included: references to them are left out
     /// of every view.
     pub unreadable: RefCell<BTreeSet<String>>,
@@ -268,6 +271,10 @@ pub(crate) struct Fake {
     in_job: RefCell<usize>,
     /// Every question `blockers`: its ids.
     pub blocker_questions: RefCell<Vec<Vec<String>>>,
+    /// The ids of every `blockers` question in a caller's identity.
+    pub caller_blocker_questions: RefCell<Vec<Vec<String>>>,
+    /// The type and `where` of every query as the carrier.
+    pub system_queries: RefCell<Vec<(String, String)>>,
     /// `blockers` answers that nothing holds anything (as when a reference is made between the
     /// question and the delete).
     pub blind_blockers: RefCell<bool>,
@@ -421,6 +428,20 @@ pub(crate) fn matches(w: &str, a: &Map<String, Value>) -> bool {
                 let (_, fw) = named_filter(name.strip_prefix("massmail:").unwrap_or(name));
                 return matches(&fw, a);
             }
+            // `f in (a, b)`: one of the values (texts quoted, numbers bare)
+            if let Some((f, vals)) = t.split_once(" in (") {
+                let have = a.get(f.trim());
+                return vals.trim_end_matches(')').split(',').any(|v| {
+                    let v = v.trim();
+                    match v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
+                        Some(x) => have.and_then(Value::as_str) == Some(x),
+                        None => v
+                            .parse::<i64>()
+                            .ok()
+                            .is_some_and(|n| have.and_then(Value::as_i64) == Some(n)),
+                    }
+                });
+            }
             for (suffix, want) in [(".exists(", true), (".empty(", false)] {
                 if let Some(f) = t.trim_end_matches(')').strip_suffix(suffix) {
                     return present(a.get(f.trim())) == want;
@@ -489,6 +510,7 @@ impl Fake {
             denied: RefCell::new(BTreeMap::new()),
             denied_at: RefCell::new(BTreeSet::new()),
             hidden: RefCell::new(BTreeSet::new()),
+            carrier_blind: RefCell::new(BTreeSet::new()),
             unreadable: RefCell::new(BTreeSet::new()),
             unreadable_types: RefCell::new(BTreeSet::new()),
             veiled: RefCell::new(BTreeSet::new()),
@@ -512,6 +534,8 @@ impl Fake {
             deleted: RefCell::new(BTreeSet::new()),
             in_job: RefCell::new(0),
             blocker_questions: RefCell::new(vec![]),
+            caller_blocker_questions: RefCell::new(vec![]),
+            system_queries: RefCell::new(vec![]),
             blind_blockers: RefCell::new(false),
             blockers_error: RefCell::new(None),
             system_gets: RefCell::new(Vec::new()),
@@ -851,7 +875,19 @@ impl Fake {
     /// `set`: `{blockers: [{object, type, field, target}], total, more_hidden}` (at most 100; a
     /// holder in [`Fake::unreadable`] only sets `more_hidden`).
     fn holders(&self, set: &BTreeSet<String>) -> Value {
-        let unreadable = self.unreadable.borrow();
+        self.holders_as(set, None)
+    }
+
+    /// As [`Fake::holders`], as `who` would see them (`None`: the kernel's own refusal, which
+    /// hides only [`Fake::unreadable`]): the carrier does not see [`Fake::carrier_blind`], any
+    /// other identity not [`Fake::hidden`].
+    fn holders_as(&self, set: &BTreeSet<String>, who: Option<&str>) -> Value {
+        let mut unreadable = self.unreadable.borrow().clone();
+        match who {
+            Some(CARRIER) => unreadable.extend(self.carrier_blind.borrow().iter().cloned()),
+            Some(_) => unreadable.extend(self.hidden.borrow().iter().cloned()),
+            None => {}
+        }
         let k = self.k.borrow();
         let (mut shown, mut hidden) = (Vec::new(), false);
         for (holder, o) in &k.objects {
@@ -2429,7 +2465,40 @@ impl Host for Fake {
         for id in ids {
             set.extend(self.whole_parts(id));
         }
-        Ok(self.holders(&set))
+        Ok(self.holders_as(&set, Some(CARRIER)))
+    }
+
+    fn blockers(&self, ids: &[String]) -> Result<Value, String> {
+        let who = self.who();
+        if who == CARRIER {
+            return self.blockers_as_system(ids);
+        }
+        self.caller_blocker_questions
+            .borrow_mut()
+            .push(ids.to_vec());
+        if let Some(e) = self.blockers_error.borrow().clone() {
+            return Err(e);
+        }
+        if *self.blind_blockers.borrow() {
+            return Ok(json!({ "blockers": [], "total": 0, "more_hidden": false }));
+        }
+        // an id the caller cannot read is unknown to it
+        if let Some(id) = ids.iter().find(|i| {
+            (!self.exists(i) && !self.deleted.borrow().contains(*i))
+                || self.hidden.borrow().contains(*i)
+        }) {
+            return Err(kerr(
+                "object.not_found",
+                404,
+                "object not found",
+                json!({ "id": id }),
+            ));
+        }
+        let mut set: BTreeSet<String> = ids.iter().cloned().collect();
+        for id in ids {
+            set.extend(self.whole_parts(id));
+        }
+        Ok(self.holders_as(&set, Some(who.as_str())))
     }
 
     fn get_as_system(&self, id: &str) -> Result<Value, String> {
@@ -2438,6 +2507,13 @@ impl Host for Fake {
     }
 
     fn query_as_system(&self, t: &str, f: &Value) -> Result<Value, String> {
+        self.system_queries.borrow_mut().push((
+            t.to_string(),
+            f.get("where")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ));
         self.query_fails(t)?;
         Ok(self.query_in(t, f, true))
     }

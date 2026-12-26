@@ -166,10 +166,18 @@ pub(crate) fn close_ops(
 }
 
 /// `stepCancel {id, portion?}`: one section of ending a mailing, by the operations drone (profile
-/// `handover`) or the carrier: `mail:cancelCampaign` once; when it answers `more: false`, the
-/// mailing is closed with reason `ended`. Answers `{more, tx: "", portion, cancelled}`; every call
-/// may be repeated.
+/// `handover`) or the carrier: `mail:cancelCampaign` once per call until it answers `more: false`;
+/// then the mails never handed over (no order to send, no send log; prepared, but never given to
+/// `mail`) are deleted, a portion of at most [`UNSENT_PORTION`] per call, one order per mail, and
+/// no further one once [`STEP_MS`](mailing::STEP_MS) have passed since the call started (at least
+/// one), so that the campaign can go at `mail` (`mail:deleteCampaign` refuses while one is open).
+/// A mail a live reference from outside holds stays (and keeps the campaign). The cursor and the
+/// number deleted are kept at `Stopping` (`after`, `unsent`). Then the mailing is closed with
+/// reason `ended`; `mails` counts the deleted ones too. Answers `{more, tx: "", portion,
+/// cancelled}` (and `unsent`, the number deleted so far, once deleting started); every call may be
+/// repeated.
 pub fn step_cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let began = host.now();
     let id = id_param(params, "give the id of the mailing")?;
     if !may_work(host, &id, STOPPING)? {
         return Err(mailing::not_a_mailing(&id));
@@ -177,27 +185,153 @@ pub fn step_cancel(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let view = host
         .get_as_system(&id)
         .map_err(|_| mailing::not_a_mailing(&id))?;
-    // nothing of a section is written by the module (`mail` withdraws), so a repeated call is
-    // harmless: the portion of the call is answered as it came, 1 for a call that starts a run
+    // a section of `mail` writes nothing of the module, and a portion of deleting moves the
+    // cursor with the mails it deleted, so a repeated call is harmless: the portion of the call
+    // is answered as it came, 1 for a call that starts a run
     let portion = params.get("portion").and_then(Value::as_u64).unwrap_or(1);
     if state::state(&view, None) != State::Ending {
         return Ok(json!({ "more": false, "tx": "", "portion": portion }));
     }
     let mid = id_of(&view);
-    let mailbox = refs(&view, "mailbox")
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    let r = host.call_as_system(
-        "mail:cancelCampaign",
-        &json!({ "mailbox": mailbox, "campaign": mid }),
-    )?;
-    let cancelled = r.get("cancelled").cloned().unwrap_or(json!(0));
-    if r.get("more").and_then(Value::as_bool) == Some(true) {
-        return Ok(json!({ "more": true, "tx": "", "portion": portion, "cancelled": cancelled }));
+    let version = version_of(&view);
+    let st = part(&view, STOPPING).cloned().unwrap_or_default();
+    let deleting = st.get("unsent").is_some_and(|v| !v.is_null());
+    let mut cancelled = json!(0);
+    if !deleting {
+        let mailbox = refs(&view, "mailbox")
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let r = host.call_as_system(
+            "mail:cancelCampaign",
+            &json!({ "mailbox": mailbox, "campaign": mid }),
+        )?;
+        cancelled = r.get("cancelled").cloned().unwrap_or(json!(0));
+        if r.get("more").and_then(Value::as_bool) == Some(true) {
+            return Ok(
+                json!({ "more": true, "tx": "", "portion": portion, "cancelled": cancelled }),
+            );
+        }
     }
-    let n = counts(host, &mid)?;
+    let mut unsent = attr_u64(&st, "unsent");
+    // the mails never handed over, read page by page from the place kept, up to a portion, while
+    // the time lasts; `after` is where the next call goes on, `rest` whether there may be more
+    let mut after = attr_str(&st, "after");
+    let mut free: Vec<String> = Vec::new();
+    let mut rest = !deleting;
+    let mut pages = 0;
+    while (deleting || pages > 0 || mailing::in_time(host, began, mailing::STEP_MS))
+        && (pages == 0 || mailing::in_time(host, began, mailing::STEP_MS))
+    {
+        let mut f = json!({ "where": format!("mailingId = '{mid}'"), "limit": 200 });
+        if let Some(a) = &after {
+            f["after"] = json!(a);
+        }
+        let (list, next) = items(&host.query_as_system(RECIPIENT, &f)?);
+        pages += 1;
+        let mut page = Vec::new();
+        let mut full = false;
+        for v in &list {
+            if free.len() + page.len() >= UNSENT_PORTION {
+                full = true;
+                break;
+            }
+            after = Some(id_of(v));
+            if !has(v, SEND_ORDER)
+                && !has(v, SEND_LOG)
+                && v.get("frozen").and_then(Value::as_bool) != Some(true)
+            {
+                page.push(id_of(v));
+            }
+        }
+        free.extend(deletable(host, &page)?);
+        rest = full || (next.is_some() && !list.is_empty());
+        if !rest || free.len() >= UNSENT_PORTION {
+            break;
+        }
+    }
+    let ran = mailing::orders_in_time(
+        host,
+        &mid,
+        &version,
+        free.iter()
+            .map(|m| vec![json!({ "op": "delete", "id": m })])
+            .collect(),
+        began,
+    )?;
+    unsent += ran as u64;
+    let cut = ran < free.len();
+    if cut || rest {
+        if cut {
+            after = Some(free[ran - 1].clone());
+        }
+        let mut values = json!({ "unsent": unsent });
+        if let Some(a) = after {
+            values["after"] = json!(a);
+        }
+        let ops = vec![json!({ "op": "update", "id": mid, "types": { STOPPING: values } })];
+        if ran == 0 {
+            order_expecting(host, &mid, &version, ops)?;
+        } else {
+            host.order_as_system(&Value::Array(ops))?;
+        }
+        return Ok(
+            json!({ "more": true, "tx": "", "portion": portion, "cancelled": cancelled, "unsent": unsent }),
+        );
+    }
+    let mut n = counts(host, &mid)?;
+    let mails = n.get("mails").and_then(Value::as_u64).unwrap_or(0) + unsent;
+    n.insert("mails".into(), json!(mails));
     let ops = close_ops(host, &view, "ended", &n);
-    order_expecting(host, &mid, &version_of(&view), ops)?;
-    Ok(json!({ "more": false, "tx": "", "portion": portion, "cancelled": cancelled }))
+    if ran == 0 {
+        order_expecting(host, &mid, &version, ops)?;
+    } else {
+        host.order_as_system(&Value::Array(ops))?;
+    }
+    let mut a = json!({ "more": false, "tx": "", "portion": portion, "cancelled": cancelled });
+    if deleting || unsent > 0 {
+        a["unsent"] = json!(unsent);
+    }
+    Ok(a)
+}
+
+/// Mails never handed over that ending deletes per call at most.
+pub const UNSENT_PORTION: usize = 25;
+
+/// Of the mails `ids`, those no live reference from outside holds (asked as the carrier), and not
+/// gone already: a reference named for one keeps that one; with references not named (hidden,
+/// beyond those named), each is asked about alone.
+fn deletable(host: &dyn Host, ids: &[String]) -> Result<Vec<String>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let b = crate::references::probe_delete(host, ids)?;
+    if b.is_empty() {
+        return Ok(ids
+            .iter()
+            .filter(|i| !b.gone.contains(i))
+            .cloned()
+            .collect());
+    }
+    if b.more_hidden || b.total_capped || b.total > b.blockers.len() as u64 {
+        // not all of them named: asked one by one
+        let mut out = Vec::new();
+        for i in ids.iter().filter(|i| !b.gone.contains(i)) {
+            let one = crate::references::probe_delete(host, std::slice::from_ref(i))?;
+            if one.is_empty() && one.gone.is_empty() {
+                out.push(i.clone());
+            }
+        }
+        return Ok(out);
+    }
+    let held: Vec<String> = b
+        .blockers
+        .iter()
+        .filter_map(|r| r["target"].as_str().map(String::from))
+        .collect();
+    Ok(ids
+        .iter()
+        .filter(|i| !b.gone.contains(i) && !held.contains(i))
+        .cloned()
+        .collect())
 }

@@ -164,10 +164,12 @@ ending is work of the drone ([0029](decisions/0029-stopping-is-a-subtype.md)).
 | Size of the recipient list | 16 MiB |
 | List prepared within `acceptList` | at most 25 rows and 256 KiB, as far as 4 s allow (the rest is left to the drone) |
 | Rows per portion of `stepPrepare` | 25; fewer once the mails of the portion reach 8 MiB or 4 s have passed since the call began, at least one |
-| Mails deleted per call of `stepDiscard` | 25 |
-| Mails handed over per portion of `stepHandOver` | 50 |
+| Mails deleted per call of `stepDiscard` | 25; fewer once 3 s have passed since the call began, at least one |
+| Mails handed over per portion of `stepHandOver` | 50; fewer once 3 s have passed since the call began, at least one |
+| Mails never handed over deleted per call of `stepCancel` | 25; fewer once 3 s have passed since the call began, at least one |
+| Mails and rows `discard` asks about before it starts | 100 (the steps ask about every portion) |
 | Attempts of failed work before the kernel attaches the failure type | 3 |
-| Mailings one run of `watch` writes, and the time it works | 200, 6 s |
+| Mailings one run of `watch` writes, and the time it starts new work | 200, 4 s |
 | Open mailings of one kind `watch` lists | 20000 |
 | Mailings per section of the upgrade, old rows deleted per call and mailing | 10, 200 |
 | Size of one mail (`maxMailSizeKb`) | default and at most 2 MiB, counted as `mail` counts it: the base64 length of HTML, text, images and attachments |

@@ -224,12 +224,15 @@ attaches it, the last portion detaches it.
 
 Subtype of a stopped mailing: its campaign at `mail` is paused. A processing type: three attempts,
 failure type `massmail:StoppingFailure`; not frozen. The author and an approver attach it (`stop`
-or directly), set `final`, and detach it while it is not `final` (`resume` or directly).
+or directly) with `at` and `final` only, set `final`, and detach it while it is not `final`
+(`resume` or directly).
 
 | Attribute | Type | Meaning |
 |---|---|---|
 | `at` | datetime | Since when |
-| `final` | boolean? | The mailing ends: the mails not yet sent are withdrawn (`stepCancel`) and the mailing is closed. Not undone |
+| `final` | boolean? | The mailing ends: the mails not yet sent are withdrawn (`stepCancel`), the mails never handed over are deleted, and the mailing is closed. Not undone |
+| `unsent` | int? | The mails never handed over that ending deleted so far (counted in `Closed.mails`). Written by the module only |
+| `after` | string? | Where deleting them goes on (a mail id). Written by the module only |
 
 ## `massmail:Closed`
 

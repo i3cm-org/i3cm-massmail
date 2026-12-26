@@ -47,6 +47,11 @@ impl massmail_logic::Host for Kernel<'_> {
         parse(self.system()?.blockers(ids)?)
     }
 
+    /// The kernel's `blockers` in the caller's identity.
+    fn blockers(&self, ids: &[String]) -> Result<Value, String> {
+        parse(self.0.blockers(ids)?)
+    }
+
     fn get_as_system(&self, id: &str) -> Result<Value, String> {
         parse(self.system()?.get(id)?)
     }

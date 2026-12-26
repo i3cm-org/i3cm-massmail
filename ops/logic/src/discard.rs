@@ -17,8 +17,10 @@
 //! 3. `mails`: the mails of the mailing's campaign that are not frozen, whatever mailbox they
 //!    name (also one stored without its row; while some are counted in the window only the
 //!    others), and then its rows without a mail (`massmail:Row`) are deleted, a portion of
-//!    [`PORTION`] per call; mails left in the window are released then, once no other mail of
-//!    the mailbox is open (else `massmail.campaign_open`);
+//!    [`PORTION`] per call at most, one order each, and no further one once
+//!    [`STEP_MS`](mailing::STEP_MS) have passed since the call started (at least one); mails left
+//!    in the window are released then, once no other mail of the mailbox is open (else
+//!    `massmail.campaign_open`);
 //! 4. `campaign`: once the probe says the campaign can be deleted (`deletable`; else
 //!    `massmail.campaign_open`, and the drone tries again later), `mail:deleteCampaign` until it
 //!    answers `more: false`; the campaign is gone then (without a campaign there is nothing to do);
@@ -32,9 +34,10 @@
 //!
 //! **Nothing is deleted while a live reference from outside points to it** (a link from a
 //! document to one of the mails, say, or a clone of the mailing). The module asks the kernel
-//! first, as the carrier ([`crate::references`]): `discard` for everything it would delete (the mails
-//! of the campaign that are neither frozen nor sent, the rows without a mail, and with `then:
-//! "delete"` the mailing), the first step (`cancel`) once more for all of it, every step of
+//! first, as the carrier ([`crate::references`]): `discard` for a bounded sample of what it would
+//! delete (the first [`SAMPLE`] mails of the campaign that are neither frozen nor sent, then the
+//! rows without a mail, and with `then: "delete"` the mailing; its probe says `more: true` when
+//! there is more than that), the first step (`cancel`) once more for the same, every step of
 //! `mails` for its portion, and the step that deletes the mailing for that. With references in
 //! the way it writes nothing and answers `massmail.referenced` with them (`discard` names those
 //! the caller may read; a step, whose error stays at the mailing for everyone who reads it, names
@@ -167,6 +170,7 @@ pub fn discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// `stepDiscard {id, tx?, portion?}`: the next step of discarding, by the operations drone
 /// (profile `preparer`) or the carrier. Answers `{more, tx: "", phase}`.
 pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let began = host.now();
     let id = id_param(params, "give the id of the mailing")?;
     if !may_work(host, &id, DISCARDING)? {
         return Err(mailing::not_a_mailing(&id));
@@ -214,14 +218,19 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
     let step = |phase: &str| json!({ "more": true, "tx": "", "portion": n, "phase": phase });
     let then = attr_str(&d, "then").unwrap_or_else(|| "draft".into());
     if phase == "cancel" {
-        // the first step asks once more for everything it will delete, before anything is
-        // cancelled or deleted
+        // the first step asks once more for the sample `discard` asked about, before anything
+        // is cancelled or deleted
         let blocked = blockers(host, &m, then == "delete")?;
         if !blocked.is_empty() {
             return Err(crate::references::referenced(&m.id, &blocked.unnamed()));
         }
+        // one call per mailbox, while the time of the step lasts (the rest in the next step)
         let mut again = false;
-        for mb in &boxes {
+        for (i, mb) in boxes.iter().enumerate() {
+            if i > 0 && !mailing::in_time(host, began, mailing::STEP_MS) {
+                again = true;
+                break;
+            }
             again |= more(&host.call_as_system("mail:cancelCampaign", &campaign(mb))?);
         }
         if again {
@@ -269,10 +278,11 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
                 .filter(|v| !blocked.gone.contains(&id_of(v)))
                 .collect();
             // a row that carries a task is deleted with the task detached first; a mail is
-            // deleted as it is (the carrier writes no tasks in the rooms of the mailboxes)
-            let mut ops: Vec<Value> = list
+            // deleted as it is (the carrier writes no tasks in the rooms of the mailboxes); one
+            // order each (a mail's runs `mail`'s hooks), while the time of the step lasts
+            let groups: Vec<Vec<Value>> = list
                 .iter()
-                .flat_map(|v| {
+                .map(|v| {
                     if has(v, ROW) {
                         crate::task::delete_ops(v)
                     } else {
@@ -280,10 +290,15 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
                     }
                 })
                 .collect();
-            ops.push(set_phase("mails"));
-            let done = progress_done(host, &m.id)? + list.len() as u64;
+            let ran = mailing::orders_in_time(host, &m.id, &version, groups, began)?;
+            let mut ops = vec![set_phase("mails")];
+            let done = progress_done(host, &m.id)? + ran as u64;
             ops.extend(progress_ops(host, &m, "discard", done, 0)?);
-            order_expecting(host, &m.id, &version, ops)?;
+            if ran == 0 {
+                order_expecting(host, &m.id, &version, ops)?;
+            } else {
+                host.order_as_system(&Value::Array(ops))?;
+            }
             return Ok(step("mails"));
         }
         if let Some((mb, p)) = probes.iter().find(|(_, p)| attr_u64_v(p, "releasable") > 0) {
@@ -309,9 +324,18 @@ pub fn step_discard(host: &dyn Host, params: &Value) -> Result<Value, String> {
             }
         }
         let mut again = false;
-        for (mb, p) in probes.iter().filter(|(_, p)| !p["campaign"].is_null()) {
+        for (i, (mb, p)) in probes
+            .iter()
+            .filter(|(_, p)| !p["campaign"].is_null())
+            .enumerate()
+        {
             if p.get("deletable").and_then(Value::as_bool) != Some(true) {
                 return Err(campaign_open(&m.id, p));
+            }
+            // one call per mailbox, while the time of the step lasts
+            if i > 0 && !mailing::in_time(host, began, mailing::STEP_MS) {
+                again = true;
+                break;
             }
             again |= more(&delete_campaign(mb)?);
         }
@@ -449,16 +473,20 @@ fn to_delete(host: &dyn Host, m: &Loaded, window: bool) -> Result<Vec<Value>, St
 /// Mails a step reads at most to find those to delete.
 const READ_MAX: usize = 2000;
 
-/// The references from outside in the way of discarding a mailing, as the carrier sees them: to
-/// the mails of its campaign that are neither frozen nor sent, to its rows without a mail, and
-/// with `mailing` to the mailing (its rows go with it then).
+/// The references from outside in the way of discarding a mailing, as the carrier sees them, for
+/// a bounded sample of what it would delete: the first [`SAMPLE`] mails of its campaign that are
+/// neither frozen nor sent, then (with room left) its rows without a mail, and with `mailing` the
+/// mailing (its rows go with it then). `sample` is set when there is more than that: the steps ask
+/// about every portion before they delete it.
 fn blockers(
     host: &dyn Host,
     m: &Loaded,
     mailing: bool,
 ) -> Result<crate::references::Blocked, String> {
     let w = format!("campaign = '{}' and _frozen = false", m.id);
-    let mails = all_as_system(host, MAIL, &w, DISCARD_MAX)?.ok_or_else(|| too_many(&m.id))?;
+    let (mails, next) =
+        items(&host.query_as_system(MAIL, &json!({ "where": w, "limit": SAMPLE }))?);
+    let mut more = next.is_some() && !mails.is_empty();
     let mut ids: Vec<String> = mails
         .iter()
         .filter(|v| {
@@ -471,24 +499,27 @@ fn blockers(
         .collect();
     if mailing {
         ids.push(m.id.clone());
-        return crate::references::probe_with_mailing(host, &ids, &m.id);
+        let mut b = crate::references::probe_with_mailing(host, &ids, &m.id)?;
+        b.sample = more;
+        return Ok(b);
     }
-    let w = format!("mailingId = '{}'", m.id);
-    let rows = all_as_system(host, ROW, &w, DISCARD_MAX)?.ok_or_else(|| too_many(&m.id))?;
-    ids.extend(rows.iter().map(id_of));
-    crate::references::probe_delete(host, &ids)
+    if more || mails.len() >= SAMPLE {
+        more = true;
+    } else {
+        let f =
+            json!({ "where": format!("mailingId = '{}'", m.id), "limit": SAMPLE - mails.len() });
+        let (rows, next) = items(&host.query_as_system(ROW, &f)?);
+        more = next.is_some() && !rows.is_empty();
+        ids.extend(rows.iter().map(id_of));
+    }
+    let mut b = crate::references::probe_delete(host, &ids)?;
+    b.sample = more;
+    Ok(b)
 }
 
-/// The most mails (and rows) of a mailing discarding asks about: twice the longest list.
-const DISCARD_MAX: usize = 2 * crate::mailing::MAX_ROWS;
-
-fn too_many(id: &str) -> String {
-    error(
-        "massmail.too_many_open",
-        "the campaign has more mails than discarding asks about",
-        json!({ "id": id, "max": DISCARD_MAX, "hint": "withdraw and delete the mails of the campaign at mail first" }),
-    )
-}
+/// Mails (and rows) `discard` and the first step ask about at most; the steps ask about the rest
+/// portion by portion.
+pub const SAMPLE: usize = 100;
 
 fn progress_done(host: &dyn Host, id: &str) -> Result<u64, String> {
     Ok(mailing::progress_of(host, id)?

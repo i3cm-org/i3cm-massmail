@@ -6,8 +6,10 @@
 //! `massmail:Approved` (linked to the approval) and `massmail:HandOver`, and freezes the list.
 //!
 //! `stepHandOver` (operations drone, profile `handover`) gives every mail of the mailing (rows
-//! left out or not built have none) the order `mail:SendOrder`, a portion of [`PORTION`] mails
-//! per call, going by id from where the last portion ended (`HandOver.after`). It checks first
+//! left out or not built have none) the order `mail:SendOrder`, a portion of at most [`PORTION`]
+//! mails per call, one order per mail, and no further mail once
+//! [`STEP_MS`](crate::mailing::STEP_MS) have passed since the call started (at least one), going
+//! by id from where the last portion ended (`HandOver.after`). It checks first
 //! that the approval still fits the preparation (`massmail.approval_mismatch`, final). With
 //! `Stopping` and `final` it ends without handing anything further over. The last portion detaches `HandOver`.
 
@@ -18,7 +20,7 @@ use crate::prepare::may_work;
 use crate::state::{self, State};
 use crate::*;
 
-/// Mails handed over per call.
+/// Mails handed over per call at most.
 pub const PORTION: usize = 50;
 
 fn human_required(id: &str) -> String {
@@ -179,6 +181,7 @@ pub(crate) fn approval_fits(host: &dyn Host, view: &Value) -> Result<bool, Strin
 /// (profile `handover`) or by the carrier. Answers `{more, tx: "", portion, progress: {done,
 /// total}}`, `portion` counted as for `stepPrepare`.
 pub fn step_hand_over(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    let began = host.now();
     let id = id_param(params, "give the id of the mailing")?;
     if !may_work(host, &id, HANDOVER)? {
         return Err(mailing::not_a_mailing(&id));
@@ -219,20 +222,41 @@ pub fn step_hand_over(host: &dyn Host, params: &Value) -> Result<Value, String> 
         f["after"] = json!(after);
     }
     let (list, next) = items(&host.query_as_system(RECIPIENT, &f)?);
+    // one order per mail (each runs `mail`'s hooks), while the time of the portion lasts
+    let todo: Vec<(usize, Vec<Value>)> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| {
+            !(has(v, SEND_ORDER)
+                || has(v, SEND_LOG)
+                || v.get("frozen").and_then(Value::as_bool) == Some(true))
+        })
+        .map(|(i, v)| {
+            (
+                i,
+                vec![json!({ "op": "attach", "id": id_of(v), "type": SEND_ORDER, "values": {} })],
+            )
+        })
+        .collect();
+    let at: Vec<usize> = todo.iter().map(|(i, _)| *i).collect();
+    let ran = mailing::orders_in_time(
+        host,
+        &m.id,
+        &version,
+        todo.into_iter().map(|(_, g)| g).collect(),
+        began,
+    )?;
+    let done = attr_u64(&h, "done") + ran as u64;
+    // cut short: the next portion goes on after the last mail handed over
+    let cut = ran < at.len();
+    let more = cut || (next.is_some() && !list.is_empty());
     let mut ops = Vec::new();
-    for v in &list {
-        if has(v, SEND_ORDER)
-            || has(v, SEND_LOG)
-            || v.get("frozen").and_then(Value::as_bool) == Some(true)
-        {
-            continue;
-        }
-        ops.push(json!({ "op": "attach", "id": id_of(v), "type": SEND_ORDER, "values": {} }));
-    }
-    let done = attr_u64(&h, "done") + ops.len() as u64;
-    let more = next.is_some() && !list.is_empty();
     if more {
-        let last = list.last().map(id_of).unwrap_or_default();
+        let last = if cut {
+            id_of(&list[at[ran - 1]])
+        } else {
+            list.last().map(id_of).unwrap_or_default()
+        };
         ops.push(json!({ "op": "update", "id": m.id, "types": { HANDOVER: {
             "after": last, "done": done, "portion": attr_u64(&h, "portion") + 1,
             "runBase": crate::prepare::run_base(params, &h), "tx": "" } } }));
@@ -243,7 +267,11 @@ pub fn step_hand_over(host: &dyn Host, params: &Value) -> Result<Value, String> 
         attr_u64(p, "total").saturating_sub(attr_u64(p, "skippedRows"))
     });
     ops.extend(progress_ops(host, &m, "handover", done, total)?);
-    order_expecting(host, &m.id, &version, ops)?;
+    if ran == 0 {
+        order_expecting(host, &m.id, &version, ops)?;
+    } else {
+        host.order_as_system(&Value::Array(ops))?;
+    }
     Ok(
         json!({ "more": more, "tx": "", "portion": n, "progress": { "done": done, "total": total } }),
     )

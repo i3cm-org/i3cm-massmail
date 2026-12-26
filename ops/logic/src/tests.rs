@@ -4520,13 +4520,23 @@ fn a_mailing_stopped_half_way_through_its_hand_over_closes_as_ended() {
     assert_eq!(state_of(&h, &id), "stopped");
     assert!(h.carries(&id, HANDOVER));
     drop_campaign(&h, &id);
+    // its campaign gone, the mailing ends: the mails never handed over are deleted, then it closes
     let r = h.run_as_system("watch", &json!({})).unwrap();
-    assert_eq!(r["closed"], 1, "{r}");
-    assert_eq!(r["ended"], 1, "{r}");
+    assert_eq!(
+        (r["closed"].clone(), r["ended"].clone()),
+        (json!(0), json!(1)),
+        "{r}"
+    );
+    assert_eq!(state_of(&h, &id), "ending");
+    h.as_("acct-drone");
+    while h.run("stepCancel", &json!({ "id": id })).unwrap()["more"] == json!(true) {}
+    h.as_("acct-author");
     let c = h.attrs(&id, CLOSED);
     assert_eq!(c["reason"], json!("ended"));
     assert_eq!(c["sent"], json!(handed));
     assert_eq!(c["cancelled"], 0);
+    assert_eq!(c["mails"], json!(120));
+    assert_eq!(recipients_of(&h, &id).len(), handed);
 }
 
 #[test]
@@ -5470,8 +5480,18 @@ fn an_open_clone_keeps_its_source_until_its_origin_is_unlinked_at_the_clone() {
         p["blockers"],
         json!([{ "object": "cl1", "type": MAILING, "field": "clonedFrom", "target": id, "clone": true, "mayUnlink": true }])
     );
-    // who may not write the clone is told so
+    // who may write one type of the clone may end the link there, also without the right on
+    // every type of it (a part the author does not write)
     h.deny_at("acct-author", "cl1", "write");
+    let p = h
+        .run(
+            "discard",
+            &json!({ "id": id, "then": "delete", "probe": true }),
+        )
+        .unwrap();
+    assert_eq!(p["blockers"][0]["mayUnlink"], json!(true));
+    // who may not write the clone is told so
+    h.deny_at("acct-author", "cl1", &format!("write@{MAILING}"));
     let e = h
         .run("discard", &json!({ "id": id, "then": "delete" }))
         .unwrap_err();
@@ -6005,24 +6025,34 @@ fn a_short_list_is_left_to_the_drone_once_the_time_is_up() {
 }
 
 #[test]
-fn the_check_of_the_lines_reads_one_mail_per_mailing_not_each() {
+fn the_check_of_the_lines_reads_only_what_the_order_recorded() {
     let h = Fake::new();
     let id = new_mailing(&h, &mailing_params());
     accept(&h, &id, &list_of(60)).unwrap();
     h.as_("acct-drone");
     h.run("stepPrepare", &json!({ "id": id })).unwrap();
     h.system_gets.borrow_mut().clear();
+    h.system_queries.borrow_mut().clear();
     h.run("stepPrepare", &json!({ "id": id })).unwrap();
     h.as_("acct-author");
     let mails = recipients_of(&h, &id);
     assert_eq!(mails.len(), 50);
-    let read = h
+    // each mail of this portion once at most
+    let read: Vec<String> = h
         .system_gets
         .borrow()
         .iter()
         .filter(|g| mails.contains(g))
-        .count();
-    assert_eq!(read, 1);
+        .cloned()
+        .collect();
+    assert!(read.len() <= prepare::PORTION_ROWS, "{}", read.len());
+    // and the mails and rows of the mailing only for the lines of the order
+    let whole = format!("mailingId = '{id}'");
+    for (t, w) in h.system_queries.borrow().iter() {
+        if t == RECIPIENT || t == ROW {
+            assert!(w != &whole, "{t}: {w}");
+        }
+    }
     // the check still refuses a line recorded twice
     let dup = mails[30].clone();
     let line = h.attrs(&dup, RECIPIENT)["line"].clone();
@@ -6219,4 +6249,257 @@ fn a_mailing_that_keeps_an_old_list_as_content_is_not_cloned() {
         err_id(&h.run("checkMailing", &p).unwrap_err()),
         "massmail.module_only"
     );
+}
+
+// ---------- time budgets and bounded questions ----------
+
+#[test]
+fn a_portion_of_the_hand_over_stops_once_its_time_is_spent() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(6));
+    approve(&h, &id, 6).unwrap();
+    h.as_("acct-drone");
+    // every reading of the clock moves it on by the whole time of a portion
+    *h.tick.borrow_mut() = mailing::STEP_MS;
+    let r = h.run("stepHandOver", &json!({ "id": id })).unwrap();
+    assert_eq!(r["more"], json!(true));
+    assert_eq!(r["progress"]["done"], json!(1));
+    assert_eq!(h.of_type(SEND_ORDER).len(), 1, "at least one, no more");
+    let mut calls = 1;
+    while h.run("stepHandOver", &json!({ "id": id })).unwrap()["more"] == json!(true) {
+        calls += 1;
+        assert!(calls < 20);
+    }
+    *h.tick.borrow_mut() = 0;
+    // one call per mail: five answered more, the sixth not
+    assert_eq!(calls, 5);
+    assert_eq!(h.of_type(SEND_ORDER).len(), 6);
+    assert!(!h.carries(&id, HANDOVER));
+    // with time left a portion goes on to its bound
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(6));
+    approve(&h, &id, 6).unwrap();
+    h.as_("acct-drone");
+    let r = h.run("stepHandOver", &json!({ "id": id })).unwrap();
+    assert_eq!(r["more"], json!(false));
+    assert_eq!(h.of_type(SEND_ORDER).len(), 6);
+}
+
+#[test]
+fn a_step_of_discarding_deletes_mails_while_its_time_lasts() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(4));
+    h.run("discard", &json!({ "id": id })).unwrap();
+    *h.tick.borrow_mut() = mailing::STEP_MS;
+    let phases = discard_steps(&h, &id);
+    *h.tick.borrow_mut() = 0;
+    // one mail per step of `mails`
+    assert_eq!(
+        phases.iter().filter(|p| *p == "mails").count(),
+        4,
+        "{phases:?}"
+    );
+    assert!(recipients_of(&h, &id).is_empty());
+    assert_eq!(state_of(&h, &id), "draft");
+}
+
+#[test]
+fn discard_asks_about_a_sample_and_the_steps_about_the_rest() {
+    let h = Fake::new();
+    let n = discard::SAMPLE + 20;
+    let id = prepared(&h, &mailing_params(), &list_of(n));
+    let mut mails = recipients_of(&h, &id);
+    mails.sort();
+    assert_eq!(mails.len(), n);
+    // a reference to a mail beyond the sample
+    let last = mails.last().unwrap().clone();
+    foreign_reference(&h, "doc1", &last);
+    h.blocker_questions.borrow_mut().clear();
+    let p = h
+        .run("discard", &json!({ "id": id, "probe": true }))
+        .unwrap();
+    assert_eq!(p["allowed"], json!(true));
+    assert_eq!(p["more"], json!(true));
+    assert!(
+        h.blocker_questions
+            .borrow()
+            .iter()
+            .all(|q| q.len() <= discard::SAMPLE)
+    );
+    // one within it is named
+    foreign_reference(&h, "doc2", &mails[0]);
+    let p = h
+        .run("discard", &json!({ "id": id, "probe": true }))
+        .unwrap();
+    assert_eq!(p["allowed"], json!(false));
+    assert_eq!(p["blockers"][0]["object"], json!("doc2"));
+    unlink_source(&h, "doc2");
+    // discarding starts; the step that reaches the mail beyond the sample stops there
+    h.run("discard", &json!({ "id": id })).unwrap();
+    let mut refused = None;
+    for _ in 0..40 {
+        match discard_step(&h, &id) {
+            Ok(r) if r["more"] == json!(true) => {}
+            Ok(_) => break,
+            Err(e) => {
+                refused = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(err_id(&refused.unwrap()), "massmail.referenced");
+    assert!(h.exists(&last));
+    unlink_source(&h, "doc1");
+    discard_steps(&h, &id);
+    assert!(recipients_of(&h, &id).is_empty());
+    assert_eq!(state_of(&h, &id), "draft");
+}
+
+#[test]
+fn a_reference_the_carrier_cannot_read_is_named_to_the_caller_who_reads_it() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    let mails = recipients_of(&h, &id);
+    // a person's task in a room the carrier does not reach
+    foreign_reference(&h, "task1", &mails[1]);
+    h.carrier_blind.borrow_mut().insert("task1".into());
+    let p = h
+        .run("discard", &json!({ "id": id, "probe": true }))
+        .unwrap();
+    assert_eq!(p["allowed"], json!(false));
+    assert_eq!(p["blockers"][0]["object"], json!("task1"));
+    assert_eq!(
+        (p["total"].clone(), p["moreHidden"].clone()),
+        (json!(1), json!(false))
+    );
+    let e = h.run("discard", &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.referenced");
+    assert_eq!(err_params(&e)["blockers"][0]["object"], json!("task1"));
+    // one the caller cannot read either stays hidden
+    h.hidden.borrow_mut().insert("task1".into());
+    let p = h
+        .run("discard", &json!({ "id": id, "probe": true }))
+        .unwrap();
+    assert_eq!(p["allowed"], json!(false));
+    assert_eq!(
+        (p["blockers"].clone(), p["moreHidden"].clone()),
+        (json!([]), json!(true))
+    );
+    // with nothing in the way the caller is not asked at all
+    h.hidden.borrow_mut().remove("task1");
+    unlink_source(&h, "task1");
+    h.caller_blocker_questions.borrow_mut().clear();
+    let p = h
+        .run("discard", &json!({ "id": id, "probe": true }))
+        .unwrap();
+    assert_eq!(p["allowed"], json!(true));
+    assert!(h.caller_blocker_questions.borrow().is_empty());
+}
+
+#[test]
+fn ending_before_the_hand_over_deletes_the_mails_never_handed_over() {
+    let h = Fake::new();
+    let n = stop::UNSENT_PORTION + 5;
+    let id = prepared(&h, &mailing_params(), &list_of(n));
+    approve(&h, &id, n as u64).unwrap();
+    let mails = recipients_of(&h, &id);
+    // one is held by a reference from outside: it stays
+    foreign_reference(&h, "doc1", &mails[2]);
+    h.as_("acct-approver");
+    h.run("stop", &json!({ "id": id, "final": true })).unwrap();
+    h.as_("acct-drone");
+    let mut steps = 0;
+    loop {
+        let r = h.run("stepCancel", &json!({ "id": id })).unwrap();
+        steps += 1;
+        assert!(steps < 10);
+        if r["more"] != json!(true) {
+            assert_eq!(r["unsent"], json!(n - 1));
+            break;
+        }
+    }
+    assert!(steps >= 2, "in portions");
+    h.as_("acct-author");
+    assert_eq!(recipients_of(&h, &id), vec![mails[2].clone()]);
+    let c = h.attrs(&id, CLOSED);
+    assert_eq!(c["reason"], json!("ended"));
+    assert_eq!(
+        (c["mails"].clone(), c["handed"].clone()),
+        (json!(n), json!(0))
+    );
+    assert!(!h.carries(&id, STOPPING));
+    // a person cannot write the module's numbers at the stopping
+    let other = prepared(&h, &mailing_params(), &list_of(2));
+    approve(&h, &other, 2).unwrap();
+    h.as_("acct-approver");
+    let e = h
+        .client_order(json!([{ "op": "attach", "id": other, "type": STOPPING,
+            "values": { "at": "2026-12-01T00:00:00Z", "final": true, "unsent": 9 } }]))
+        .unwrap_err();
+    assert_eq!(err_id(&e), "massmail.module_only");
+}
+
+#[test]
+fn ending_deletes_the_mails_never_handed_over_while_its_time_lasts() {
+    let h = Fake::new();
+    let id = prepared(&h, &mailing_params(), &list_of(3));
+    approve(&h, &id, 3).unwrap();
+    h.as_("acct-approver");
+    h.run("stop", &json!({ "id": id, "final": true })).unwrap();
+    h.as_("acct-drone");
+    *h.tick.borrow_mut() = mailing::STEP_MS;
+    let mut steps = 0;
+    while h.run("stepCancel", &json!({ "id": id })).unwrap()["more"] == json!(true) {
+        steps += 1;
+        assert!(steps < 20);
+    }
+    *h.tick.borrow_mut() = 0;
+    // the section of `mail` spends the time of the first step; then one mail per step
+    assert!(steps >= 3, "{steps}");
+    h.as_("acct-author");
+    assert!(recipients_of(&h, &id).is_empty());
+    assert_eq!(h.attrs(&id, CLOSED)["mails"], json!(3));
+    // the campaign can go at `mail`
+    let r = h
+        .job(|| {
+            h.call_as_system(
+                "mail:deleteCampaign",
+                &json!({ "mailbox": "mb1", "campaign": id, "probe": true }),
+            )
+        })
+        .unwrap();
+    assert_eq!(r["deletable"], json!(true), "{r}");
+}
+
+#[test]
+fn the_last_call_of_a_long_preparation_marks_it_prepared_and_counts() {
+    let h = Fake::new();
+    let n = prepare::APART_ROWS + 1;
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(n)).unwrap();
+    let answers = prepare_all(&h, &id);
+    let last = answers.last().unwrap();
+    let before = &answers[answers.len() - 2];
+    // the portion before wrote the last rows and said more; the last call wrote none
+    assert_eq!(before["more"], json!(true));
+    assert_eq!(before["progress"]["done"], json!(n));
+    assert_eq!(last["more"], json!(false));
+    assert_eq!(state_of(&h, &id), "checked");
+    assert_eq!(recipients_of(&h, &id).len(), n);
+    // a count that does not fit refuses the call that marks it prepared
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    accept(&h, &id, &list_of(n)).unwrap();
+    h.as_("acct-drone");
+    loop {
+        let r = h.run("stepPrepare", &json!({ "id": id })).unwrap();
+        if r["progress"]["done"] == json!(n) {
+            break;
+        }
+    }
+    let one = recipients_of(&h, &id)[0].clone();
+    h.k.borrow_mut().objects.remove(&one);
+    let e = h.run("stepPrepare", &json!({ "id": id })).unwrap_err();
+    assert_eq!(err_id(&e), "massmail.mails_mismatch");
+    h.as_("acct-author");
 }

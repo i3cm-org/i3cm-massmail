@@ -166,6 +166,9 @@ pub trait Host {
     /// (its rights; read only, no hooks, the open order untouched): `{blockers: [{object, type,
     /// field, target}], total, more_hidden, transaction?}` (see [`references`]).
     fn blockers_as_system(&self, ids: &[String]) -> Result<Value, String>;
+    /// The same in the caller's identity: only holders the caller may read are named (the others
+    /// count in `more_hidden`), and an id the caller cannot read answers `object.not_found`.
+    fn blockers(&self, ids: &[String]) -> Result<Value, String>;
     /// `get` as the carrier `system`.
     fn get_as_system(&self, id: &str) -> Result<Value, String>;
     /// `query` as the carrier `system`.

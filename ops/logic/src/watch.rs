@@ -55,8 +55,10 @@ use crate::*;
 
 /// The most mailings one run writes.
 pub const MAX_PER_RUN: usize = 200;
-/// The time one run works, in milliseconds, well within the time limit of an operation.
-pub const BUDGET_MS: i64 = 6000;
+/// The time one run starts new work, in milliseconds, well within the time limit of an operation
+/// (10 seconds, the end of the order included): the work started last may take up to
+/// [`STEP_MS`](crate::mailing::STEP_MS) of its own (the upgrade's settling of one mailing).
+pub const BUDGET_MS: i64 = 4000;
 /// The most open mailings of one kind a run lists.
 pub const MAX_LISTED: usize = 20000;
 /// The most campaigns one run asks `mail` about (`mail:deleteCampaign` with `probe`).
@@ -215,7 +217,10 @@ fn settle(
     let version = crate::mailing::version_of(view);
     let num = |k: &str| n.get(k).and_then(Value::as_u64).unwrap_or(0);
     let gone = matches!(c, Campaign::Cancelled | Campaign::Missing);
-    if num("open") > 0 {
+    // mails a hand-over stopped half-way never gave the order: ending deletes them, so that the
+    // campaign can go at `mail`
+    let unhanded = has(view, HANDOVER) && num("handed") < num("mails");
+    if num("open") > 0 || (gone && unhanded) {
         if !gone {
             return Ok(Settled::Nothing);
         }

@@ -25,7 +25,12 @@
 //! (an approval's link to its mailing, unlinked by `onDeleted`) are left out of the answer here.
 //!
 //! Answers of this module name them the same way, at most [`SHOWN`], with `total` and
-//! `moreHidden`; a reference of a clone also carries `clone: true`.
+//! `moreHidden`; a reference of a clone also carries `clone: true` and `mayUnlink` (whether the
+//! caller may write the clone, on one of its types, which ending the link needs). The carrier's
+//! answer decides whether anything is in the way; when something is, the same question is asked
+//! once more in the caller's identity ([`Host::blockers`]) to name what the caller reads (the
+//! carrier does not read everything a person reads: a task of the person in a room of another
+//! module, say), together with the carrier's names the caller may read.
 
 use serde_json::{Value, json};
 
@@ -59,6 +64,11 @@ pub(crate) struct Blocked {
     pub gone: Vec<String>,
     /// The module's own references among those named (an approval's link to its mailing).
     own_named: u64,
+    /// The ids asked about (without those gone): asked again in the caller's identity to name
+    /// what the caller may read.
+    asked: Vec<String>,
+    /// Only a sample of what would be deleted was asked about (the steps ask about the rest).
+    pub sample: bool,
 }
 
 impl Blocked {
@@ -78,41 +88,78 @@ impl Blocked {
         self.total_capped |= other.total_capped;
         self.own_named += other.own_named;
         self.gone.extend(other.gone);
+        self.asked.extend(other.asked);
+        self.sample |= other.sample;
         if self.transaction.is_none() {
             self.transaction = other.transaction;
         }
     }
 
     /// Only the references whose holding object the caller may read; the others count as hidden.
-    /// `total` is the number named then: more of them (beyond those the kernel names, or hidden)
-    /// set `moreHidden`, so that the caller learns no number of what it cannot see.
+    /// The carrier's answer decides whether anything is in the way; what is named comes from the
+    /// same question asked again in the caller's identity (only when something is in the way),
+    /// since the carrier does not read everything the caller reads (a person's own object in a
+    /// room of another module), and from the carrier's names the caller may read. `total` is the
+    /// number named then: more of them (beyond those named, or hidden) set `moreHidden`, so that
+    /// the caller learns no number of what it cannot see.
     pub fn for_caller(self, host: &dyn Host) -> Result<Blocked, String> {
+        if self.is_empty() {
+            return Ok(self);
+        }
+        let mine = ask_as_caller(host, &self.asked)?;
         let mut out = Blocked {
-            more_hidden: self.more_hidden
+            more_hidden: mine.more_hidden
+                || mine.total_capped
                 || self.total_capped
-                || self.total > self.blockers.len() as u64,
+                || mine.total > mine.blockers.len() as u64,
             transaction: None,
-            hidden_settings: self.hidden_settings,
+            hidden_settings: self.hidden_settings || mine.hidden_settings,
             gone: self.gone.clone(),
+            sample: self.sample,
             ..Blocked::default()
         };
+        // ids the caller could not ask about: what the carrier counts beyond its names stays
+        // hidden
+        if mine.unasked || self.asked.is_empty() {
+            out.more_hidden |= self.more_hidden || self.total > self.blockers.len() as u64;
+        }
+        let key = |r: &Value| (r["object"].clone(), r["field"].clone(), r["target"].clone());
+        let mut named: Vec<Value> = Vec::new();
+        for r in mine.blockers {
+            if named.len() < SHOWN && !named.iter().any(|x| key(x) == key(&r)) {
+                named.push(r);
+            }
+        }
         for r in self.blockers {
+            if named.iter().any(|x| key(x) == key(&r)) {
+                continue;
+            }
             let object = r["object"].as_str().unwrap_or_default().to_string();
             if object.is_empty() || !host.may(&object, "read")? {
                 out.more_hidden = true;
                 continue;
             }
+            if named.len() < SHOWN {
+                named.push(r);
+            } else {
+                out.more_hidden = true;
+            }
+        }
+        for mut r in named {
             if out.transaction.is_none()
                 && let Some(t) = r.get("transaction").filter(|t| !t.is_null())
             {
                 out.transaction = Some(t.clone());
             }
-            let mut r = r;
             if r["clone"] == json!(true) {
-                // the caller may resolve the origin of a clone it may write
-                r["mayUnlink"] = json!(host.may(&object, "write")?);
+                let object = r["object"].as_str().unwrap_or_default().to_string();
+                r["mayUnlink"] = json!(may_unlink(host, &object)?);
             }
             out.blockers.push(r);
+        }
+        // in the way all the same (the two questions saw different moments): hidden then
+        if out.blockers.is_empty() {
+            out.more_hidden = true;
         }
         out.total = out.blockers.len() as u64;
         Ok(out)
@@ -135,6 +182,9 @@ impl Blocked {
         if let Some(t) = &self.transaction {
             v["transaction"] = t.clone();
         }
+        if self.sample {
+            v["more"] = json!(true);
+        }
         if self.hidden_settings {
             v["hiddenSettings"] = json!(true);
         }
@@ -155,7 +205,9 @@ pub(crate) fn probe_delete(host: &dyn Host, ids: &[String]) -> Result<Blocked, S
         while !page.is_empty() {
             let e = match host.blockers_as_system(&page) {
                 Ok(a) => {
-                    out.add(read(&a));
+                    let mut b = read(&a);
+                    b.asked = page.clone();
+                    out.add(b);
                     break;
                 }
                 Err(e) => e,
@@ -174,6 +226,7 @@ pub(crate) fn probe_delete(host: &dyn Host, ids: &[String]) -> Result<Blocked, S
                 }
                 Some("blockers.unavailable") => {
                     out.more_hidden = true;
+                    out.asked.extend(page.iter().cloned());
                     break;
                 }
                 _ => return Err(e),
@@ -181,6 +234,93 @@ pub(crate) fn probe_delete(host: &dyn Host, ids: &[String]) -> Result<Blocked, S
         }
     }
     Ok(out)
+}
+
+/// The answer of [`ask_as_caller`].
+#[derive(Default)]
+struct Mine {
+    blockers: Vec<Value>,
+    total: u64,
+    more_hidden: bool,
+    total_capped: bool,
+    hidden_settings: bool,
+    /// Some ids could not be asked about (the caller does not read them, or the kernel refused).
+    unasked: bool,
+}
+
+/// The kernel's `blockers` for `ids` in the caller's identity, page by page: an id the caller
+/// cannot read is left out (`unasked`); a refusal counts as hidden.
+fn ask_as_caller(host: &dyn Host, ids: &[String]) -> Result<Mine, String> {
+    let mut out = Mine::default();
+    for page in ids.chunks(PROBE_PAGE) {
+        let mut page = page.to_vec();
+        while !page.is_empty() {
+            let e = match host.blockers(&page) {
+                Ok(a) => {
+                    let b = read(&a);
+                    for r in b.blockers {
+                        if out.blockers.len() < SHOWN && !out.blockers.contains(&r) {
+                            out.blockers.push(r);
+                        }
+                    }
+                    out.total += b.total;
+                    out.more_hidden |= b.more_hidden;
+                    out.total_capped |= b.total_capped;
+                    out.hidden_settings |= b.hidden_settings;
+                    break;
+                }
+                Err(e) => e,
+            };
+            let mut unknown = None;
+            if error_id_of(&e).as_deref() == Some("object.not_found")
+                && let Some(g) = serde_json::from_str::<Value>(&e).ok().and_then(|v| {
+                    v.pointer("/params/id")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+            {
+                unknown = page.iter().position(|x| *x == g);
+            }
+            out.unasked = true;
+            match unknown {
+                Some(i) => {
+                    page.remove(i);
+                }
+                // any other refusal: what this page holds stays hidden
+                None => {
+                    out.more_hidden = true;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the caller may end a clone's link to its source: unlinking needs write at the clone,
+/// on one of its types (the link is the kernel's, of no type of the clone).
+fn may_unlink(host: &dyn Host, clone: &str) -> Result<bool, String> {
+    if host.may(clone, "write")? {
+        return Ok(true);
+    }
+    let Ok(v) = host.get(clone) else {
+        return Ok(false);
+    };
+    let types: Vec<String> = v
+        .get("parts")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| p.get("type").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    for t in types {
+        if host.may(clone, &format!("write@{t}"))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// As [`probe_delete`] for a set that holds the mailing `mailing`: every approval of it that is
@@ -250,6 +390,8 @@ pub(crate) fn read(answer: &Value) -> Blocked {
         total_capped: answer.get("total_capped").and_then(Value::as_bool) == Some(true),
         gone: Vec::new(),
         own_named: skipped,
+        asked: Vec::new(),
+        sample: false,
     }
 }
 

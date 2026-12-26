@@ -302,6 +302,18 @@ pub fn check_module_only(host: &dyn Host, params: &Value) -> Result<Value, Strin
             }
         }
         (STOPPING, "attach") => {
+            let given = values_of(params, STOPPING).cloned().unwrap_or_default();
+            if let Some(k) = given
+                .iter()
+                .find(|(k, x)| *k != "at" && *k != "final" && !x.is_null())
+                .map(|(k, _)| k)
+            {
+                return Err(error(
+                    "massmail.module_only",
+                    &format!("{STOPPING}.{k} is written by the module only"),
+                    json!({ "id": id, "hint": "give only at and final, or use the operation stop" }),
+                ));
+            }
             if let Some(v) = &view {
                 let s = state::state(v, None);
                 if s.approved() && s != State::Closed {
@@ -674,93 +686,117 @@ pub fn check_task(host: &dyn Host, params: &Value) -> Result<Value, String> {
 /// `massmail:Recipient` attached in it, and rows created in it count; a mail of a mailing that got
 /// another type (its order to send, its log) does not.
 ///
-/// The mailing of a changed object is read from the object itself only for the first of a
-/// mailing: the mails and rows of that mailing are read for the check anyway (by `mailingId`), and
-/// every other changed object among them belongs to it, so a portion of a preparation reads one
-/// object, not each of its mails.
+/// The cost stays with the order, not with the size of the mailing: only the lines recorded in
+/// this order are looked up, by a query for those lines (`line in (…)`), and checked against what
+/// is stored for them. The count is checked only at a prepared mailing ([`check_count`]: the
+/// order that marks a mailing prepared, or `skip` and `unskip` at one); a preparation of a long
+/// list marks it prepared in a call of its own, which checks the count itself. Mails and rows are
+/// written by the module only (`checkRecipient`, `checkModuleOnly`), so no one else adds a line.
 pub fn check_deliveries(host: &dyn Host, params: &Value) -> Result<Value, String> {
-    let mut known: BTreeSet<String> = BTreeSet::new();
-    let mut checked: BTreeSet<String> = BTreeSet::new();
+    let mut lines: std::collections::BTreeMap<String, BTreeSet<u64>> = Default::default();
     for c in changed(params) {
         // only mails that got their row now: created with it, or with it attached (not a mail
         // that got its order to send or its log)
         let new_row =
             c.kinds.iter().any(|k| k == "create") || c.attached.iter().any(|t| t == RECIPIENT);
-        if c.deleted || !new_row || known.contains(&c.id) {
+        if c.deleted || !new_row {
             continue;
         }
         let Ok(v) = host.get_as_system(&c.id) else {
             continue;
         };
-        let Some(m) = part(&v, RECIPIENT)
-            .or_else(|| part(&v, ROW))
-            .and_then(|r| attr_str(r, "mailingId"))
-        else {
+        let Some(r) = part(&v, RECIPIENT).or_else(|| part(&v, ROW)) else {
             continue;
         };
-        if checked.insert(m.clone()) {
-            known.extend(check_lines(host, &m)?);
+        let Some(m) = attr_str(r, "mailingId") else {
+            continue;
+        };
+        lines.entry(m).or_default().insert(attr_u64(r, "line"));
+    }
+    for (m, l) in &lines {
+        check_lines(host, m, l)?;
+        if let Ok(view) = host.get_as_system(m)
+            && let Some(p) = part(&view, PREPARED)
+            && !state::state(&view, None).approved()
+        {
+            check_count(host, m, attr_u64(p, "total"))?;
         }
     }
     Ok(json!({}))
 }
 
-/// The check of one mailing for [`check_deliveries`]; answers the ids of its mails and rows.
-fn check_lines(host: &dyn Host, m: &str) -> Result<Vec<String>, String> {
-    let mut ids = Vec::new();
-    {
-        let mut lines = Vec::new();
-        let mut mails = 0usize;
+/// Lines looked up per query of [`check_lines`].
+const LINES_PER_QUERY: usize = 100;
+
+/// No line of `lines` is recorded twice at the mailing `m`, as a mail or as a row without a mail:
+/// the mails and rows stored for those lines, read by a query for them.
+fn check_lines(host: &dyn Host, m: &str, lines: &BTreeSet<u64>) -> Result<(), String> {
+    let all: Vec<u64> = lines.iter().copied().collect();
+    for chunk in all.chunks(LINES_PER_QUERY) {
+        let set = chunk
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let w = format!("mailingId = '{m}' and line in ({set})");
+        let mut by_line: std::collections::BTreeMap<u64, BTreeSet<String>> = Default::default();
         for t in [RECIPIENT, ROW] {
-            let all = all_as_system(
-                host,
-                t,
-                &format!("mailingId = '{m}'"),
-                mailing::MAX_ROWS * 2,
-            )?
-            .ok_or_else(|| {
+            // at most two per line (a duplicate), so a bound of three per line finds any
+            let found = all_as_system(host, t, &w, 3 * chunk.len())?.ok_or_else(|| {
                 error(
-                    "massmail.list_too_large",
-                    "the mailing has more mails than the module checks",
-                    json!({ "id": m, "hint": "split the mailing" }),
+                    "massmail.duplicate_line",
+                    "lines of the list are recorded more than once",
+                    json!({ "id": m, "hint": "discard the mailing and prepare it again" }),
                 )
             })?;
-            if t == RECIPIENT {
-                mails = all.len();
-            }
-            // a row counts as known only when it is no mail as well (a mail is known by its
-            // `massmail:Recipient`)
-            ids.extend(
-                all.iter()
-                    .filter(|v| t == RECIPIENT || !has(v, RECIPIENT))
-                    .map(id_of),
-            );
-            lines.extend(
-                all.iter()
-                    .map(|v| part(v, t).map_or(0, |r| attr_u64(r, "line"))),
-            );
-        }
-        let mut seen = BTreeSet::new();
-        for line in &lines {
-            if !seen.insert(*line) {
-                return Err(error(
-                    "massmail.duplicate_line",
-                    "a line of the list is recorded twice",
-                    json!({ "id": m, "line": line, "hint": "repeat the step; the module makes one mail or row per line" }),
-                ));
+            for v in &found {
+                if let Some(r) = part(v, t) {
+                    by_line
+                        .entry(attr_u64(r, "line"))
+                        .or_default()
+                        .insert(id_of(v));
+                }
             }
         }
-        if let Ok(view) = host.get_as_system(m)
-            && let Some(p) = part(&view, PREPARED)
-            && !state::state(&view, None).approved()
-            && lines.len() as u64 != attr_u64(p, "total")
-        {
+        if let Some((line, _)) = by_line.iter().find(|(_, ids)| ids.len() > 1) {
             return Err(error(
-                "massmail.mails_mismatch",
-                "the mailing has another number of mails and rows without a mail than it has rows prepared",
-                json!({ "id": m, "mails": mails, "rows": lines.len() - mails, "total": attr_u64(p, "total"), "hint": "discard the mailing and prepare it again" }),
+                "massmail.duplicate_line",
+                "a line of the list is recorded twice",
+                json!({ "id": m, "line": line, "hint": "repeat the step; the module makes one mail or row per line" }),
             ));
         }
     }
-    Ok(ids)
+    Ok(())
+}
+
+/// A prepared mailing has as many mails and rows without a mail together as it has rows
+/// (`massmail.mails_mismatch`): counted over all of them, once per preparation (and at `skip` and
+/// `unskip`).
+pub(crate) fn check_count(host: &dyn Host, m: &str, total: u64) -> Result<(), String> {
+    let too_large = || {
+        error(
+            "massmail.list_too_large",
+            "the mailing has more mails than the module checks",
+            json!({ "id": m, "hint": "split the mailing" }),
+        )
+    };
+    let w = format!("mailingId = '{m}'");
+    let max = mailing::MAX_ROWS * 2;
+    let mails = all_as_system(host, RECIPIENT, &w, max)?
+        .ok_or_else(too_large)?
+        .len();
+    // a row counts only when it is no mail as well
+    let rows = all_as_system(host, ROW, &w, max)?
+        .ok_or_else(too_large)?
+        .iter()
+        .filter(|v| !has(v, RECIPIENT))
+        .count();
+    if (mails + rows) as u64 != total {
+        return Err(error(
+            "massmail.mails_mismatch",
+            "the mailing has another number of mails and rows without a mail than it has rows prepared",
+            json!({ "id": m, "mails": mails, "rows": rows, "total": total, "hint": "discard the mailing and prepare it again" }),
+        ));
+    }
+    Ok(())
 }

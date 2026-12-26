@@ -203,23 +203,21 @@ pub(crate) fn probe_waiting(
         return Ok(crate::references::Blocked::default());
     }
     let id = id_of(v);
-    let max = 2 * crate::mailing::MAX_ROWS;
-    let too_many = || {
-        error(
-            "massmail.too_many_open",
-            "more rows or mails of the mailing than the module reads",
-            json!({ "id": id, "max": max, "hint": "discard it without probe; it goes on in turns" }),
-        )
-    };
-    let rows =
-        all_as_system(host, DELIVERY, &format!("mailingId = '{id}'"), max)?.ok_or_else(too_many)?;
+    // a bounded sample, as `discard` asks (its turns ask about the rest before they delete)
+    let n = crate::discard::SAMPLE;
+    let f = json!({ "where": format!("mailingId = '{id}'"), "limit": n });
+    let (rows, next) = items(&host.query_as_system(DELIVERY, &f)?);
+    let mut more = next.is_some() && !rows.is_empty();
     let mut ids: Vec<String> = rows.iter().map(id_of).collect();
     let w = format!(
         "campaign = '{id}' and _frozen = false and (sendStatus = 'draft' or sendStatus = 'failed')"
     );
-    let mails = all_as_system(host, MAIL, &w, max)?.ok_or_else(too_many)?;
+    let (mails, next) = items(&host.query_as_system(MAIL, &json!({ "where": w, "limit": n }))?);
+    more |= next.is_some() && !mails.is_empty();
     ids.extend(mails.iter().filter(|m| unsent(m)).map(id_of));
-    crate::references::probe_delete(host, &ids)
+    let mut b = crate::references::probe_delete(host, &ids)?;
+    b.sample = more;
+    Ok(b)
 }
 
 /// Calls of `mail:cancelCampaign` (and of `mail:deleteCampaign`) per mailbox and mailing in one
@@ -227,7 +225,7 @@ pub(crate) fn probe_waiting(
 const CANCEL_CALLS: usize = 20;
 /// Unfrozen mails of one campaign read per try at most; with more the mailing waits (`counting`).
 pub const COUNT_MAX: usize = 2000;
-/// Mails of a campaign never sent (drafts, failed ones) deleted per try at most, 50 per order.
+/// Mails of a campaign never sent (drafts, failed ones) deleted per try at most, one per order.
 const DELETE_MAX: usize = 200;
 
 /// The attributes the upgrade writes at a mailing it left waiting: why (`upgradeWaiting`) and
@@ -311,10 +309,15 @@ fn campaign_mails_max(
 }
 
 /// Deletes up to [`DELETE_MAX`] mails of a campaign that never went out and that nothing holds
-/// ([`unsent`]), 50 per order, reading at most [`COUNT_MAX`] candidates; answers the reason to
-/// wait: [`UNSENT`] when more of them are left, else what [`refused`] answers (nothing
-/// deleted).
-fn delete_unsent(host: &dyn Host, id: &str) -> Result<Option<String>, String> {
+/// ([`unsent`]), one order each and no further one once
+/// [`STEP_MS`](crate::mailing::STEP_MS) have passed since `began`, reading at most [`COUNT_MAX`]
+/// candidates; answers the reason to wait: [`UNSENT`] when more of them are left, else what
+/// [`refused`] answers (nothing deleted).
+fn delete_unsent(
+    host: &dyn Host,
+    id: &str,
+    began: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<String>, String> {
     let w = format!(
         "campaign = '{id}' and _frozen = false and (sendStatus = 'draft' or sendStatus = 'failed')"
     );
@@ -338,12 +341,12 @@ fn delete_unsent(host: &dyn Host, id: &str) -> Result<Option<String>, String> {
     if let Some(why) = refused(host, now) {
         return Ok(Some(why));
     }
-    for part in now.chunks(50) {
-        let ops: Vec<Value> = part
-            .iter()
-            .map(|m| json!({ "op": "delete", "id": m }))
-            .collect();
-        host.order_as_system(&Value::Array(ops))?;
+    // one order per mail (each runs `mail`'s hooks), while the time of the try lasts
+    for (i, m) in now.iter().enumerate() {
+        if i > 0 && !crate::mailing::in_time(host, began, crate::mailing::STEP_MS) {
+            return Ok(Some(UNSENT.to_string()));
+        }
+        host.order_as_system(&json!([{ "op": "delete", "id": m }]))?;
     }
     Ok((found.len() > DELETE_MAX).then(|| UNSENT.to_string()))
 }
@@ -363,9 +366,11 @@ pub(crate) fn settled(
     view: &Value,
     status: &str,
 ) -> Result<Result<(), String>, String> {
+    let began = host.now();
     let approved = status == "approved";
     let renew = !approved && status != "cancelled";
     let id = id_of(view);
+    let spent = |host: &dyn Host| !crate::mailing::in_time(host, began, crate::mailing::STEP_MS);
     let read = |host: &dyn Host| campaign_mails(host, &id);
     // with more than can be counted: the mailboxes linked only, the count waits for the deleting
     let named = read(host)?.map(|c| c.boxes).unwrap_or_default();
@@ -401,14 +406,14 @@ pub(crate) fn settled(
             let mut n = 0;
             while more(&host.call_as_system("mail:cancelCampaign", &campaign)?) {
                 n += 1;
-                if n >= CANCEL_CALLS {
+                if n >= CANCEL_CALLS || spent(host) {
                     return Ok(Err("cancelling".into()));
                 }
             }
         }
     }
     // the mails of a draft that never went out: deleted, they keep the campaign from going
-    if renew && let Some(why) = delete_unsent(host, &id)? {
+    if renew && let Some(why) = delete_unsent(host, &id, began)? {
         return Ok(Err(why));
     }
     let Some(now) = read(host)? else {
@@ -431,7 +436,7 @@ pub(crate) fn settled(
                 let mut n = 0;
                 while more(&host.call_as_system("mail:deleteCampaign", &campaign)?) {
                     n += 1;
-                    if n >= CANCEL_CALLS {
+                    if n >= CANCEL_CALLS || spent(host) {
                         return Ok(Err("deleting".into()));
                     }
                 }

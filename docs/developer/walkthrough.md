@@ -272,7 +272,8 @@ not change any more.
 
 ## 7. `stepHandOver`
 
-The operations drone gives the mails their order to send, 50 per portion. By hand:
+The operations drone gives the mails their order to send, up to 50 per portion (fewer once 3
+seconds of the call are spent). By hand:
 
 ```sh
 steps stepHandOver
@@ -388,7 +389,7 @@ op discard "{\"id\": \"$MAILING\", \"then\": \"draft\"}"
 ```
 
 With `then: "delete"` the caller needs the right to delete the mailing as well. The operations
-drone removes the mails, 25 per call. By hand:
+drone removes the mails, up to 25 per call. By hand:
 
 ```sh
 steps stepDiscard

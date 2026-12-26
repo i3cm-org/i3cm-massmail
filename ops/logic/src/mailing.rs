@@ -249,6 +249,43 @@ pub(crate) fn order_expecting(
     }
 }
 
+/// The time a step of the operations drone spends at most on the writes of a portion, counted
+/// from the start of the call (the kernel ends a call, the end of its order included, after 10
+/// seconds). Every write of `mail` runs `mail`'s hooks in the same order (about a second per mail
+/// when handed over on a busy host), so a portion stops starting new ones once it is spent.
+pub const STEP_MS: i64 = 3000;
+
+/// Whether `ms` milliseconds have not passed since `began`.
+pub(crate) fn in_time(host: &dyn Host, began: chrono::DateTime<chrono::Utc>, ms: i64) -> bool {
+    (host.now() - began).num_milliseconds() < ms
+}
+
+/// Runs `groups` as orders of the carrier, one after the other, while [`STEP_MS`] have not passed
+/// since `began`, at least one: the first bound to the version `version` of `id` read before
+/// (a write in between refuses it), the others in the same order of the call. Answers how many
+/// ran.
+pub(crate) fn orders_in_time(
+    host: &dyn Host,
+    id: &str,
+    version: &Value,
+    groups: Vec<Vec<Value>>,
+    began: chrono::DateTime<chrono::Utc>,
+) -> Result<usize, String> {
+    let mut n = 0;
+    for g in groups {
+        if n > 0 && !in_time(host, began, STEP_MS) {
+            break;
+        }
+        if n == 0 {
+            order_expecting(host, id, version, g)?;
+        } else {
+            host.order_as_system(&Value::Array(g))?;
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// The template of a mailing.
 pub(crate) fn template(m: &Loaded) -> Result<Template, String> {
     let a = &m.attrs;

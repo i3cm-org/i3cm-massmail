@@ -363,6 +363,10 @@ pub(crate) fn row_error(e: &str) -> String {
     line(&format!("{id}: {d}"), 1000)
 }
 
+/// Rows of a list above which the mailing is marked prepared in a call of its own, after the
+/// last portion of rows.
+pub const APART_ROWS: usize = 500;
+
 /// One portion of the preparation of a mailing read as the carrier (`view`), written as the
 /// carrier at the version read.
 pub(crate) fn portion(
@@ -439,7 +443,14 @@ pub(crate) fn portion(
     }
     let portion = attr_u64(&p, "portion") + 1;
     let base = run_base(params, &p);
-    if at < total {
+    // a long list is marked prepared in a call of its own, which counts its mails and rows (the
+    // hook `checkDeliveries` counts them at a prepared mailing): the last portion of rows is
+    // not burdened with it
+    let apart = total > APART_ROWS;
+    if at == done && at == total && apart {
+        crate::hooks::check_count(host, &m.id, total as u64)?;
+    }
+    if at < total || (apart && at > done) {
         ops.push(json!({ "op": "update", "id": m.id, "types": { PREPARING: {
             "done": at, "total": total, "errorRows": errors, "skippedRows": skipped, "digest": digest, "portion": portion, "runBase": base, "tx": "", "input": input } } }));
     } else {
@@ -457,7 +468,7 @@ pub(crate) fn portion(
     Ok(Portion {
         done: at as u64,
         total: total as u64,
-        more: at < total,
+        more: at < total || (apart && at > done),
         list_error: None,
     })
 }
