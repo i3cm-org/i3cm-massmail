@@ -56,8 +56,10 @@ decorators `@noClone` and `@notClonable`): a clone of a mailing is a draft, see 
   mail is left out as a part of another object's clone). The cloned assets belong to the clone:
   `ownerId` is not taken over, and the new hook `onAssetCloned` sets it to the mailing or
   letterhead the asset hangs at (the carrier gets `write` on `massmail:Asset` for it); the
-  module counts an asset only when it also hangs at its owner. A mailing of an older version that
-  keeps its list as content is not cloned. Should a clone carry a type of the state or an
+  module counts an asset only when it also hangs at its owner (a mailing prepared before with an
+  asset that names it but does not hang at it reads as changed and is prepared again). A mailing
+  that carries content (such as the list of an older version) is not cloned; clone a mailing into
+  the room `massmail` (`sameRoomsAs` of the source). Should a clone carry a type of the state or an
   attribute of an older version all the same (also as values given with the clone), the create
   hook (with `clonedFrom`) refuses it (`massmail.module_only`), also for the carrier; so does the
   hook of `massmail:Recipient` for a clone of a mail.

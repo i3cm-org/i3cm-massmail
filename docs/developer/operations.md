@@ -839,10 +839,23 @@ prepares with its attachments and images, and the source neither counts the copi
 fingerprint. The module counts an asset only when `ownerId` names the mailing or letterhead and
 the asset hangs at it.
 
-A mailing of version 0.3.0 and earlier keeps its list as its content, also after the upgrade
-made it a draft with a `massmail:RecipientList` (the kernel removes no content, and a replaced
-content stays in the object's history). A clone would carry the recipients along, so such a
-mailing is not cloned (`massmail.module_only`); create a new mailing and take its list in.
+A mailing that carries content is not cloned (`massmail.module_only`): a clone would carry the
+content along. A mailing of version 0.3.0 and earlier keeps its list as its content, also after
+the upgrade made it a draft with a `massmail:RecipientList` (the kernel removes no content, and a
+replaced content stays in the object's history), and content uploaded to a mailing counts the
+same; create a new mailing and take its list in. A source the module cannot read is refused as
+well.
+
+Clone a mailing into its own room, the module's room `massmail` (with `room` or `sameRoomsAs` of
+the source):
+
+```json
+{"op": "clone", "id": "<mailing id>", "ref": "copy", "sameRoomsAs": "<mailing id>"}
+```
+
+A clone into another room is refused: by the kernel (`rights.denied`, the module's profiles give
+rights in the room `massmail`), or, once the mailing has assets, with `object.not_found` from the
+module's carrier, which sets the owner of the cloned assets only in that room.
 
 The hooks guard this as well: the create hook of the mailing, which gets `clonedFrom`, refuses a
 clone that carries a type of the state (`massmail:Preparing`, `Prepared`, `Discarding`,

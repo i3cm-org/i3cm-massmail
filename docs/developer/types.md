@@ -22,7 +22,7 @@ letterhead. `massmail:RecipientList`, `massmail:Progress`, `massmail:Approval` a
 `massmail:Recipient` cannot be cloned (`@notClonable`): a mail carrying `massmail:Recipient` is
 refused when it is cloned itself (`object.no_clone`) and left out when it is a part of another
 object's clone, so a prepared mail never becomes a mail outside the approval of its mailing. A
-mailing of version 0.3.0 and earlier that still keeps its list as content is not cloned.
+mailing that carries content (such as the list of version 0.3.0 and earlier) is not cloned.
 
 | Type | What it is |
 |---|---|

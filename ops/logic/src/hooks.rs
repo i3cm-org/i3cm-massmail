@@ -124,16 +124,18 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // makes: it carries no state of its source, neither one of this version nor an older one
     if on(params) == "create" && params.get("clonedFrom").is_some_and(|c| !c.is_null()) {
         let id = str_param(params, "id").unwrap_or_default();
-        // a mailing of an older version keeps its list as its content (the kernel removes no
-        // content): its clone would carry the recipients, so it is not cloned
+        // a mailing that carries content (the list of an older version, which the kernel does
+        // not remove, or content uploaded to the mailing) is not cloned: its clone would carry
+        // it along; a source the carrier cannot read is refused as well (fail closed)
         let source = str_param(params, "clonedFrom").unwrap_or_default();
-        if host
+        let carries = host
             .get_as_system(&source)
-            .is_ok_and(|v| v.get("content").is_some_and(|c| c.is_object()))
-        {
+            .map(|v| v.get("content").is_some_and(|c| !c.is_null()))
+            .unwrap_or(true);
+        if carries {
             return Err(error(
                 "massmail.module_only",
-                "a mailing that keeps a list of an older version as its content is not cloned",
+                "a mailing that carries content is not cloned",
                 json!({ "id": id, "hint": "create a new mailing and take its list in" }),
             ));
         }

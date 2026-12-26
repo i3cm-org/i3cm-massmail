@@ -6212,4 +6212,11 @@ fn a_mailing_that_keeps_an_old_list_as_content_is_not_cloned() {
         err_id(&h.run_as_system("checkMailing", &p).unwrap_err()),
         "massmail.module_only"
     );
+    // a source the module cannot read is refused as well
+    let mut p = p;
+    p["clonedFrom"] = json!("gone");
+    assert_eq!(
+        err_id(&h.run("checkMailing", &p).unwrap_err()),
+        "massmail.module_only"
+    );
 }
