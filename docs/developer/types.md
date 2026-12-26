@@ -12,6 +12,15 @@ and `Closed`. [operations.md](operations.md#the-state-of-a-mailing) has the tabl
 subtypes are written by the module only (hook `checkModuleOnly`), with a few exceptions named at
 each.
 
+**Cloning** (see [operations.md](operations.md#cloning)): a clone of a mailing is a draft. It
+takes over the template and the settings, the mailbox, the letterhead and the assets (parts,
+cloned along); it leaves out the list (`list` is `@noClone`), every subtype of the state (`@noClone`), the link of
+`Approved` to its approval, the rows without a mail and the rows of version 0.3.0 and earlier
+(`@notClonable`, left out as parts), and the attributes of version 0.3.0 and earlier.
+`massmail:RecipientList`, `massmail:Progress`, `massmail:Approval` and `massmail:Recipient`
+cannot be cloned (`@notClonable`): a clone of a mail carrying `massmail:Recipient` is refused
+(`object.no_clone`), so a prepared mail never becomes a mail outside the approval of its mailing.
+
 | Type | What it is |
 |---|---|
 | [`massmail:Mailing`](#massmailmailing) | The template, the settings, the mailbox, the letterhead and the list |

@@ -407,13 +407,8 @@ upgrade from an older version asks before it deletes the rows and the mails of a
 live reference points to one of them the mailing waits (reason `referenced`), and the upgrade
 goes on with the others.
 
-**A clone of a mailing starts as a draft.** With a kernel that clones objects, the create hook
-of a mailing that gets `clonedFrom` refuses a clone that carries a type of the state
-(`massmail:Preparing`, `Prepared`, `Discarding`, `Approved`, `HandOver`, `Stopping`, `Closed`) or
-an attribute of an older version (`status` and the others listed at the mailing), with
-`massmail.module_only`, also for the module's carrier; and a mail carrying `massmail:Recipient`
-is never cloned (`massmail.module_only`): it would be a mail outside the approval of its mailing.
-A kernel without cloning never gives `clonedFrom`, and nothing changes.
+A clone of a mailing starts as a draft and holds its source while it is open; see
+[cloning](#cloning).
 
 What the module itself refers to holds nothing extra: a row left out names its reason as text
 (`skipped`), not as a reference, and a mail made by the module refers to the campaign only, not to
@@ -824,6 +819,25 @@ are written for this: a hook on a type lets an update pass that does not write t
 
 The first four are the work of the operations drone, one per kind of work. When the drone locks
 from them, the kernel leaves out objects that wait for a retry or failed for good.
+
+## Cloning
+
+The kernel clones objects (`{"op": "clone"}`, kernel 0.13.0-beta.1). A clone of a mailing is a
+draft: it has the template and the settings, the mailbox, the letterhead and the assets of its
+source, and its link `clonedFrom` to the source; it has no list, no state (no subtype of the
+state, so no approval and nothing prepared), no rows and none of the attributes of version 0.3.0
+and earlier. Take a list in for it (`acceptList`) to prepare it. Lists, the progress object,
+approvals and mails carrying `massmail:Recipient` cannot be cloned (`object.no_clone`): a
+prepared mail never becomes a mail outside the approval of its mailing.
+
+The hooks guard this as well: the create hook of the mailing, which gets `clonedFrom`, refuses a
+clone that carries a type of the state (`massmail:Preparing`, `Prepared`, `Discarding`,
+`Approved`, `HandOver`, `Stopping`, `Closed`) or an attribute of an older version (`status` and
+the others listed at the mailing), and the hook of `massmail:Recipient` refuses any clone that
+carries it; both with `massmail.module_only`, also for the module's carrier.
+
+An open clone keeps its source: deleting the source waits until the clone's `clonedFrom` is
+unlinked at the clone ([references](#references-protect-what-is-deleted)).
 
 ## Errors
 

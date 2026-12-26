@@ -16,6 +16,9 @@ delete the campaign). Requires `tasks` 0.8.0-alpha.1 or later (tested with 0.8.0
 with 0.7 the last portion of a preparation by the drone fails). Nothing of existing data is
 changed.
 
+Objects of the module are cloned as the kernel 0.13.0-beta.1 clones (`{"op": "clone"}`, with the
+decorators `@noClone` and `@notClonable`): a clone of a mailing is a draft, see below.
+
 ### Changed
 
 - **A portion of the preparation also ends after 4 seconds.** Besides 25 rows and 8 MiB, a
@@ -46,10 +49,13 @@ changed.
   version whose rows, or mails that never went out, a live reference from outside points to
   waits (reason `referenced`, or `error:<error id>` when the kernel would not delete a row for
   another reason) and nothing of it is deleted; the upgrade goes on with the others.
-- **A clone of a mailing starts as a draft.** For a kernel that clones: a clone (create with
-  `clonedFrom`) that carries a type of the state or an attribute of an older version is refused
-  (`massmail.module_only`), also for the carrier, and so is a clone of a mail carrying
-  `massmail:Recipient`. A kernel without cloning never gives `clonedFrom`.
+- **A clone of a mailing is a draft.** It takes over the template and the settings, the
+  mailbox, the letterhead and the assets; not the list, the state, the link to an approval, the
+  rows or the attributes of an older version. Lists, the progress object, approvals and mails
+  carrying `massmail:Recipient` cannot be cloned (`object.no_clone`). Should a clone carry a type
+  of the state or an attribute of an older version all the same, the create hook (with
+  `clonedFrom`) refuses it (`massmail.module_only`), also for the carrier; so does the hook of
+  `massmail:Recipient` for a clone of a mail.
 - **Lists go only when nothing else points to them.** When a list is replaced (by `acceptList`
   or linked directly) every other list taken in for the mailing is deleted, and when a mailing is deleted
   its lists and progress object go with it, each only when the kernel says nothing else live points
