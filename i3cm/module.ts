@@ -90,7 +90,8 @@ export const profiles: Profile[] = [
   { name: "keeper", assign: "account",
     selfService: "only the carrier system holds this profile; module code writes with it after its own checks", rights: [
     { sign: "+", art: ["read", "write", "delete", "freeze"], types: ["massmail:Mailing", "massmail:RecipientList"], room: "massmail" },
-    { sign: "+", art: ["read"], types: ["massmail:Letterhead", "massmail:Asset", "massmail:Approval", "massmail:PreparingFailure", "massmail:DiscardingFailure", "massmail:HandOverFailure", "massmail:StoppingFailure"], room: "massmail" },
+    { sign: "+", art: ["read", "write"], types: ["massmail:Asset"], room: "massmail" },
+    { sign: "+", art: ["read"], types: ["massmail:Letterhead", "massmail:Approval", "massmail:PreparingFailure", "massmail:DiscardingFailure", "massmail:HandOverFailure", "massmail:StoppingFailure"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["massmail:Progress", "massmail:Delivery", "massmail:Row", "massmail:Preparing", "massmail:Prepared", "massmail:Discarding", "massmail:Approved", "massmail:HandOver", "massmail:Stopping", "massmail:Closed"], room: "massmail" },
     { sign: "+", art: ["freeze"], types: ["massmail:Prepared", "massmail:Approved", "massmail:Closed"], room: "massmail" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["tasks:Task"], room: "massmail" },
@@ -170,6 +171,7 @@ export const operations: OperationDef[] = [
   { name: "syncTask", impersonates: ["system"], hookOnly: true },
   { name: "onStopping", impersonates: ["system"], hookOnly: true },
   { name: "onDeleted", impersonates: ["system"], hookOnly: true },
+  { name: "onAssetCloned", impersonates: ["system"], hookOnly: true },
   { name: "checkTask", impersonates: ["system"], hookOnly: true },
   { name: "checkDeliveries", impersonates: ["system"], hookOnly: true },
 ];
@@ -201,6 +203,8 @@ export const schedules: ScheduleDef[] = [
  * - `syncTask` (after): the task follows the state.
  * - `onStopping` (after): pauses or resumes the campaign at `mail`.
  * - `onDeleted` (after): a deleted mailing takes its list and progress with it.
+ * - `onAssetCloned` (after create, with `clonedFrom`): a cloned asset names the mailing or
+ *   letterhead it hangs at as its `ownerId` (`ownerId` is not taken over by a clone).
  * - `checkTask`, `checkDeliveries` (transaction): the task fits the state; one mail or row
  *   without a mail per line, as many as the list has rows.
  * - `upgradeStock` (lifecycle `upgrade`): mailings of older versions into this form.
@@ -230,6 +234,7 @@ export const hooks: HookDef[] = [
   { type: "massmail:Mailing", on: "link", end: "list", phase: "after", op: "syncTask" },
   { type: "massmail:Mailing", on: "unlink", end: "list", phase: "after", op: "syncTask" },
   { type: "massmail:Mailing", on: "delete", phase: "after", op: "onDeleted" },
+  { type: "massmail:Asset", on: "create", phase: "after", op: "onAssetCloned" },
   { type: "massmail:Mailing", phase: "transaction", op: "checkTask" },
   { type: "massmail:Preparing", on: "create", phase: "before", op: "checkModuleOnly" },
   { type: "massmail:Preparing", on: "update", phase: "before", op: "checkModuleOnly" },

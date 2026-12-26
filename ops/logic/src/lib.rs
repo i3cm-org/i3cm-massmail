@@ -132,6 +132,7 @@ pub fn operation(name: &str) -> Option<Op> {
         "syncTask" => hooks::sync_task,
         "onStopping" => hooks::on_stopping,
         "onDeleted" => hooks::on_deleted,
+        "onAssetCloned" => hooks::on_asset_cloned,
         "checkTask" => hooks::check_task,
         "checkDeliveries" => hooks::check_deliveries,
         // gone: answer with the way instead

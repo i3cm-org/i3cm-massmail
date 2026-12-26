@@ -52,10 +52,15 @@ decorators `@noClone` and `@notClonable`): a clone of a mailing is a draft, see 
 - **A clone of a mailing is a draft.** It takes over the template and the settings, the
   mailbox, the letterhead and the assets; not the list, the state, the link to an approval, the
   rows or the attributes of an older version. Lists, the progress object, approvals and mails
-  carrying `massmail:Recipient` cannot be cloned (`object.no_clone`). Should a clone carry a type
-  of the state or an attribute of an older version all the same, the create hook (with
-  `clonedFrom`) refuses it (`massmail.module_only`), also for the carrier; so does the hook of
-  `massmail:Recipient` for a clone of a mail.
+  carrying `massmail:Recipient` cannot be cloned (`object.no_clone` when cloned themselves; such a
+  mail is left out as a part of another object's clone). The cloned assets belong to the clone:
+  `ownerId` is not taken over, and the new hook `onAssetCloned` sets it to the mailing or
+  letterhead the asset hangs at (the carrier gets `write` on `massmail:Asset` for it); the
+  module counts an asset only when it also hangs at its owner. A mailing of an older version that
+  keeps its list as content is not cloned. Should a clone carry a type of the state or an
+  attribute of an older version all the same (also as values given with the clone), the create
+  hook (with `clonedFrom`) refuses it (`massmail.module_only`), also for the carrier; so does the
+  hook of `massmail:Recipient` for a clone of a mail.
 - **Lists go only when nothing else points to them.** When a list is replaced (by `acceptList`
   or linked directly) every other list taken in for the mailing is deleted, and when a mailing is deleted
   its lists and progress object go with it, each only when the kernel says nothing else live points

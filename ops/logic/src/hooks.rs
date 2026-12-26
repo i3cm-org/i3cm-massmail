@@ -124,6 +124,19 @@ pub fn check_mailing(host: &dyn Host, params: &Value) -> Result<Value, String> {
     // makes: it carries no state of its source, neither one of this version nor an older one
     if on(params) == "create" && params.get("clonedFrom").is_some_and(|c| !c.is_null()) {
         let id = str_param(params, "id").unwrap_or_default();
+        // a mailing of an older version keeps its list as its content (the kernel removes no
+        // content): its clone would carry the recipients, so it is not cloned
+        let source = str_param(params, "clonedFrom").unwrap_or_default();
+        if host
+            .get_as_system(&source)
+            .is_ok_and(|v| v.get("content").is_some_and(|c| c.is_object()))
+        {
+            return Err(error(
+                "massmail.module_only",
+                "a mailing that keeps a list of an older version as its content is not cloned",
+                json!({ "id": id, "hint": "create a new mailing and take its list in" }),
+            ));
+        }
         let old = values_of(params, MAILING).and_then(|v| {
             LEGACY_ATTRS
                 .iter()
@@ -551,6 +564,33 @@ pub fn on_deleted(host: &dyn Host, params: &Value) -> Result<Value, String> {
     }
     if !ops.is_empty() {
         host.order_as_system(&Value::Array(ops))?;
+    }
+    Ok(json!({}))
+}
+
+/// `onAssetCloned` (after `create` of `massmail:Asset`): a clone of an asset (`clonedFrom`; also
+/// one cloned along with its mailing or letterhead) names the mailing or letterhead it hangs at as
+/// its `ownerId`, which a clone does not take over. Without it the clone would name the source's
+/// owner: the clone would not find its assets, and the source would count them as its own. An
+/// asset that hangs at nothing is left without `ownerId`, which the kernel refuses at the end of
+/// the order (`value.required`).
+pub fn on_asset_cloned(host: &dyn Host, params: &Value) -> Result<Value, String> {
+    if params.get("clonedFrom").is_none_or(Value::is_null) {
+        return Ok(json!({}));
+    }
+    let id = str_param(params, "id").unwrap_or_default();
+    let v = host.get_as_system(&id)?;
+    let owner = refs(&v, "mailing")
+        .into_iter()
+        .chain(refs(&v, "letterhead"))
+        .next();
+    if let Some(o) = owner {
+        let now = part(&v, ASSET).and_then(|a| attr_str(a, "ownerId"));
+        if now.as_deref() != Some(o.as_str()) {
+            host.order_as_system(
+                &json!([{ "op": "update", "id": id, "types": { ASSET: { "ownerId": o } } }]),
+            )?;
+        }
     }
     Ok(json!({}))
 }

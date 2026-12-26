@@ -802,6 +802,7 @@ are written for this: a hook on a type lets an update pass that does not write t
 | `syncTask` | *after* update, attach, detach at `massmail:Mailing`, and link and unlink of `mailbox`, `letterhead`, `list` | Brings the [task](#tasks) in step. When a writer detaches `Preparing` from a mailing with mails already made, it attaches `Discarding` with `then: "draft"`. When a writer attaches `Discarding`, it detaches `Preparing` and writes the module's attributes of `Discarding`. When a writer links a list to a draft directly, it attaches `Preparing`, as `acceptList` does |
 | `onStopping` | *after* create and delete of `massmail:Stopping` | Attaching pauses the campaign at `mail`, detaching by a person resumes it; nothing at a closed mailing |
 | `onDeleted` | *after* delete of `massmail:Mailing` | The list and the progress object of the mailing are deleted with it (not a frozen list) |
+| `onAssetCloned` | *after* create of `massmail:Asset` with `clonedFrom` | The cloned asset gets as `ownerId` the mailing or letterhead it hangs at (a clone does not take `ownerId` over) |
 | `checkTask` | transaction, `massmail:Mailing` | The task fits the state (`massmail.task_mismatch`) |
 | `checkDeliveries` | transaction, `massmail:Recipient` created or attached, `massmail:Row` created | No line of a mailing's list is recorded twice, as a mail or as a row without a mail (`massmail.duplicate_line`), and a prepared, not yet approved mailing has as many mails and rows together as `Prepared.total` (`massmail.mails_mismatch`). Only mails created in the order, or with `massmail:Recipient` attached in it, and rows created in it are looked at: a mail that got its order to send or its send log is not |
 | `upgradeStock` | lifecycle `upgrade` | Brings mailings of older versions into this form, see [the upgrade](#the-upgrade-from-030) |
@@ -827,14 +828,28 @@ draft: it has the template and the settings, the mailbox, the letterhead and the
 source, and its link `clonedFrom` to the source; it has no list, no state (no subtype of the
 state, so no approval and nothing prepared), no rows and none of the attributes of version 0.3.0
 and earlier. Take a list in for it (`acceptList`) to prepare it. Lists, the progress object,
-approvals and mails carrying `massmail:Recipient` cannot be cloned (`object.no_clone`): a
-prepared mail never becomes a mail outside the approval of its mailing.
+approvals and mails carrying `massmail:Recipient` cannot be cloned: such a mail is refused when it
+is cloned itself (`object.no_clone`) and left out when it is a part of another object's clone, so
+a prepared mail never becomes a mail outside the approval of its mailing.
+
+The assets cloned along belong to the clone: a clone does not take `ownerId` over, and the hook
+`onAssetCloned` sets it to the mailing or letterhead the cloned asset hangs at; the same holds for
+the assets of a cloned letterhead, and an asset cloned alone stays with its whole. So the clone
+prepares with its attachments and images, and the source neither counts the copies nor changes its
+fingerprint. The module counts an asset only when `ownerId` names the mailing or letterhead and
+the asset hangs at it.
+
+A mailing of version 0.3.0 and earlier keeps its list as its content, also after the upgrade
+made it a draft with a `massmail:RecipientList` (the kernel removes no content, and a replaced
+content stays in the object's history). A clone would carry the recipients along, so such a
+mailing is not cloned (`massmail.module_only`); create a new mailing and take its list in.
 
 The hooks guard this as well: the create hook of the mailing, which gets `clonedFrom`, refuses a
 clone that carries a type of the state (`massmail:Preparing`, `Prepared`, `Discarding`,
 `Approved`, `HandOver`, `Stopping`, `Closed`) or an attribute of an older version (`status` and
-the others listed at the mailing), and the hook of `massmail:Recipient` refuses any clone that
-carries it; both with `massmail.module_only`, also for the module's carrier.
+the others listed at the mailing; also when they come as values given with the clone), and the
+hook of `massmail:Recipient` refuses any clone that carries it; both with `massmail.module_only`,
+also for the module's carrier.
 
 An open clone keeps its source: deleting the source waits until the clone's `clonedFrom` is
 unlinked at the clone ([references](#references-protect-what-is-deleted)).

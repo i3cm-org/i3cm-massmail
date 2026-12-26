@@ -20,12 +20,13 @@ export class Letterhead {
  * the template names by `name`, default), `attachment` (attached to every mail) or `file`
  * (attached to the mails whose row names it in the `attachmentColumn`). `ownerId` is the id of the
  * mailing or letterhead, and the asset is linked to it (`mailing` or `letterhead`); only assets
- * with both count.
+ * with both count. A clone does not take `ownerId` over: the hook `onAssetCloned` sets it to the
+ * mailing or letterhead the cloned asset hangs at.
  */
 @ns("massmail")
 @hasContent()
 export class Asset {
-  @indexed ownerId!: string;
+  @indexed @noClone ownerId!: string;
   @indexed name!: string;
   role?: Enum<"asset" | "attachment" | "file">;
   @partOf mailing?: Ref<Mailing, "assets">;

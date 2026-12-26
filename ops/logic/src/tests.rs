@@ -6075,3 +6075,141 @@ fn the_drone_goes_on_after_a_short_way_stopped_by_time() {
     assert_eq!(recipients_of(&h, &id).len(), prepare::SHORT_ROWS);
     assert_eq!(state_of(&h, &id), "checked");
 }
+
+/// An asset of `owner` (linked over `end`) with content, as a client adds one.
+fn put_asset(h: &Fake, id: &str, owner: &str, end: &str, name: &str, role: &str) {
+    h.put(
+        id,
+        MODULE_ROOM,
+        ASSET,
+        json!({ "ownerId": owner, "name": name, "role": role }),
+    );
+    h.edit(id, |o| {
+        o.content = Some((
+            b"%PDF-1.4 x".to_vec(),
+            "application/pdf".into(),
+            name.into(),
+        ));
+        o.refs.insert(end.into(), vec![owner.into()]);
+    });
+}
+
+/// The kernel's clone of an asset: its values (`ownerId` of the source, as a kernel without the
+/// mark would take it over), hanging at `whole`; then the create hook with `clonedFrom`.
+fn clone_asset(h: &Fake, from: &str, id: &str, whole: &str, end: &str) {
+    let a = h.attrs(from, ASSET);
+    put_asset(
+        h,
+        id,
+        a["ownerId"].as_str().unwrap(),
+        end,
+        a["name"].as_str().unwrap(),
+        a["role"].as_str().unwrap(),
+    );
+    h.edit(id, |o| {
+        o.refs.insert(end.into(), vec![whole.into()]);
+    });
+    h.run(
+        "onAssetCloned",
+        &json!({ "on": "create", "phase": "after", "type": ASSET, "id": id, "clonedFrom": from,
+            "op": { "op": "create", "types": { ASSET: { "name": a["name"], "role": a["role"] } } } }),
+    )
+    .unwrap();
+}
+
+fn fingerprint(h: &Fake, id: &str) -> String {
+    let m = mailing::load(h, id, true).unwrap();
+    mailing::input_fingerprint(h, &m).unwrap()
+}
+
+fn attachments(h: &Fake, id: &str) -> usize {
+    let m = mailing::load(h, id, true).unwrap();
+    entry::inputs(h, &m, true).unwrap().attachments.len()
+}
+
+#[test]
+fn a_cloned_asset_belongs_to_the_clone_and_leaves_the_source_as_it_was() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    put_asset(&h, "img1", &id, "mailing", "logo2.png", "asset");
+    put_asset(&h, "att1", &id, "mailing", "agenda.pdf", "attachment");
+    let source = fingerprint(&h, &id);
+    assert_eq!(attachments(&h, &id), 1);
+    // the clone of the mailing, with its assets cloned along
+    let cl = new_mailing(&h, &mailing_params());
+    let bare = fingerprint(&h, &cl);
+    clone_asset(&h, "img1", "img1c", &cl, "mailing");
+    clone_asset(&h, "att1", "att1c", &cl, "mailing");
+    assert_eq!(h.attrs("img1c", ASSET)["ownerId"], json!(cl));
+    assert_eq!(h.attrs("att1c", ASSET)["ownerId"], json!(cl));
+    assert_eq!(attachments(&h, &cl), 1);
+    assert_ne!(fingerprint(&h, &cl), bare);
+    // the source neither counts the copies nor changes
+    assert_eq!(fingerprint(&h, &id), source);
+    assert_eq!(attachments(&h, &id), 1);
+    // an asset that names an owner it does not hang at counts for nobody
+    put_asset(&h, "stray", &id, "mailing", "stray.pdf", "attachment");
+    h.edit("stray", |o| {
+        o.refs.insert("mailing".into(), vec![cl.clone()]);
+    });
+    assert_eq!(fingerprint(&h, &id), source);
+    assert_eq!(attachments(&h, &id), 1);
+}
+
+#[test]
+fn a_cloned_letterhead_takes_its_assets_along() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    let source = fingerprint(&h, &id);
+    let lh = h.view("lh1").unwrap();
+    h.put(
+        "lh2",
+        MODULE_ROOM,
+        LETTERHEAD,
+        part(&lh, LETTERHEAD).cloned().map(Value::Object).unwrap(),
+    );
+    clone_asset(&h, "as0", "as0c", "lh2", "letterhead");
+    clone_asset(&h, "as1", "as1c", "lh2", "letterhead");
+    assert_eq!(h.attrs("as0c", ASSET)["ownerId"], json!("lh2"));
+    assert_eq!(fingerprint(&h, &id), source);
+    // a mailing of the clone finds the assets of its letterhead
+    let other = new_mailing(&h, &mailing_params());
+    h.edit(&other, |o| {
+        o.refs.insert("letterhead".into(), vec!["lh2".into()]);
+    });
+    let m = mailing::load(&h, &other, true).unwrap();
+    let fp_clone = mailing::input_fingerprint(&h, &m).unwrap();
+    h.edit("as0c", |o| {
+        o.version += 1;
+    });
+    assert_ne!(fingerprint(&h, &other), fp_clone);
+    // a create that is no clone is left alone
+    h.run(
+        "onAssetCloned",
+        &json!({ "on": "create", "phase": "after", "type": ASSET, "id": "as0c", "clonedFrom": null }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_mailing_that_keeps_an_old_list_as_content_is_not_cloned() {
+    let h = Fake::new();
+    let id = new_mailing(&h, &mailing_params());
+    h.edit(&id, |o| {
+        o.content = Some((
+            b"to\na@example.org\n".to_vec(),
+            "text/csv".into(),
+            "list.csv".into(),
+        ));
+    });
+    let p = json!({ "on": "create", "phase": "before", "type": MAILING, "id": "cl1",
+        "clonedFrom": id, "op": { "op": "create", "types": { MAILING: { "name": "Copy", "subject": "s", "body": "b" } } } });
+    assert_eq!(
+        err_id(&h.run("checkMailing", &p).unwrap_err()),
+        "massmail.module_only"
+    );
+    assert_eq!(
+        err_id(&h.run_as_system("checkMailing", &p).unwrap_err()),
+        "massmail.module_only"
+    );
+}

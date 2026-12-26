@@ -17,9 +17,12 @@ takes over the template and the settings, the mailbox, the letterhead and the as
 cloned along); it leaves out the list (`list` is `@noClone`), every subtype of the state (`@noClone`), the link of
 `Approved` to its approval, the rows without a mail and the rows of version 0.3.0 and earlier
 (`@notClonable`, left out as parts), and the attributes of version 0.3.0 and earlier.
-`massmail:RecipientList`, `massmail:Progress`, `massmail:Approval` and `massmail:Recipient`
-cannot be cloned (`@notClonable`): a clone of a mail carrying `massmail:Recipient` is refused
-(`object.no_clone`), so a prepared mail never becomes a mail outside the approval of its mailing.
+The cloned assets belong to the clone (`ownerId` is set anew), and so do those of a cloned
+letterhead. `massmail:RecipientList`, `massmail:Progress`, `massmail:Approval` and
+`massmail:Recipient` cannot be cloned (`@notClonable`): a mail carrying `massmail:Recipient` is
+refused when it is cloned itself (`object.no_clone`) and left out when it is a part of another
+object's clone, so a prepared mail never becomes a mail outside the approval of its mailing. A
+mailing of version 0.3.0 and earlier that still keeps its list as content is not cloned.
 
 | Type | What it is |
 |---|---|
@@ -116,11 +119,13 @@ The frame every mail of a mailing is put into. **Later milestone:** replaced by 
 ## `massmail:Asset`
 
 A file a mailing or letterhead uses, as content. It counts only when `ownerId` is the id of the
-mailing or letterhead and the asset is linked to it.
+mailing or letterhead and the asset is linked to it. A clone does not take `ownerId` over: the
+hook `onAssetCloned` sets it to the mailing or letterhead the cloned asset hangs at (the clone of
+its whole, or the same whole for an asset cloned alone).
 
 | Attribute | Type | Meaning |
 |---|---|---|
-| `ownerId` | string, indexed | Id of the mailing or letterhead |
+| `ownerId` | string, indexed, not cloned | Id of the mailing or letterhead |
 | `name` | string, indexed | The name the template uses (`logo.png`, `style.css`) or the value of the attachment column |
 | `role` | `asset` \| `attachment` \| `file` | Used by the template (default), attached to every mail, or attached where the row names it |
 | `mailing`, `letterhead` | part of | The owner |

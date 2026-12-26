@@ -357,17 +357,26 @@ pub(crate) fn input_fingerprint(host: &dyn Host, m: &Loaded) -> Result<String, S
     for owner in
         std::iter::once(m.id.as_str()).chain(m.letterhead.as_ref().map(|(l, _, _)| l.as_str()))
     {
-        let found =
-            all_as_system(host, ASSET, &format!("ownerId = '{owner}'"), 500)?.ok_or_else(|| {
-                error(
-                    "massmail.too_many_parts",
-                    "more than 500 assets",
-                    json!({ "id": owner, "hint": "use fewer assets" }),
-                )
-            })?;
+        // as the preparation reads them: `ownerId` names the owner and the asset hangs at it
+        let f =
+            json!({ "where": format!("ownerId = '{owner}'"), "limit": 500, "references": true });
+        let (found, next) = items(&host.query_as_system(ASSET, &f)?);
+        if next.is_some() {
+            return Err(error(
+                "massmail.too_many_parts",
+                "more than 500 assets",
+                json!({ "id": owner, "hint": "use fewer assets" }),
+            ));
+        }
         assets.extend(
             found
                 .iter()
+                .filter(|a| {
+                    refs(a, "mailing")
+                        .iter()
+                        .chain(refs(a, "letterhead").iter())
+                        .any(|r| r == owner)
+                })
                 .map(|a| json!([id_of(a), version_of(a)]).to_string()),
         );
     }
