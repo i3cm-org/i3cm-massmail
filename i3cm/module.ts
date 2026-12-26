@@ -13,7 +13,8 @@ import type {
  * mailing while a person has to act on it. Kernel 0.13.0-beta.1 or later (it protects referenced
  * objects and answers the host function `blockers`).
  */
-export const module = { name: "massmail", requires: ["base", "mail", "tasks"], version: "0.5.0", minKernel: "0.13.0-beta.1" };
+export const module = { name: "massmail", requires: ["base", "mail", "tasks"], version: "0.5.0", minKernel: "0.13.0-beta.1",
+  kernelFeatures: ["blockers"] };
 export const rooms: string[] = ["massmail"];
 
 /**

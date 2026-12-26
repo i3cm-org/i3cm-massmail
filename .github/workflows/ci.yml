@@ -22,11 +22,10 @@ jobs:
       tag-runner: github                 # tag builds on GitHub-hosted runners (see i3cm-org/.github)
       rust-toolchain: stable
       typecat: true
-      # the kernel the module is built against: a pre-release commit on the kernel's main that
-      # protects referenced objects, offers the host function blockers (WIT i3cm:module@0.13.0
-      # in ops/wit) and clones objects (@noClone, @notClonable); it will be released as
-      # 0.13.0-beta.1, the minKernel in i3cm/module.ts, and is pinned here until that tag exists
-      kernel-ref: ac43f37e1797445fc5768099f4a10969916b1707
+      # the kernel the module is built against: the first release that protects referenced
+      # objects, offers the host function blockers (WIT i3cm:module@0.13.0 in ops/wit) and clones
+      # objects (@noClone, @notClonable), the minKernel in i3cm/module.ts
+      kernel-ref: b331ed393f59414ad431afbaf63e63691a972e31  # tag v0.13.0-beta.1
       # the required module tasks (0.8.0-alpha.1 or later): the published package of the release
       # the module is tested with
       module-deps: |

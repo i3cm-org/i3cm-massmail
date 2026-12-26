@@ -8,8 +8,7 @@ link `clonedFrom` to its source counts like any reference. The module asks befor
 question to the kernel as its carrier (the host function `blockers` of WIT `i3cm:module@0.13.0`,
 which only reads and never aborts the order: what would hold these objects if they were deleted
 now). Requires kernel 0.13.0-beta.1 or later (`minKernel`); the component is built against the
-WIT of that kernel. Until 0.13.0-beta.1 is tagged, the CI builds and tests against a pinned
-commit of the kernel before that release. Requires the version of `mail` for kernel 0.13.0-beta.1:
+WIT of that kernel, and the kernel feature `blockers` (`kernelFeatures`). Requires the version of `mail` for kernel 0.13.0-beta.1:
 the one whose `deleteCampaign` unlinks the campaign from the mails left before it deletes the
 campaign (an older `mail` leaves cancelled mails pointing to it, and the kernel then refuses to
 delete the campaign). Requires `tasks` 0.8.0-alpha.1 or later (tested with 0.8.0-alpha.2;
